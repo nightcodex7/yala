@@ -35,6 +35,7 @@ body:
       description: "Where should this feature work?"
       options:
         - label: "Android"
+        - label: "iOS"
 
   - type: textarea
     id: examples

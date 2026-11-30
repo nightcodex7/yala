@@ -26,6 +26,7 @@ body:
       description: "On which platform did you encounter the bug?"
       options:
         - label: Android
+        - label: iOS
     validations:
       required: true
 
