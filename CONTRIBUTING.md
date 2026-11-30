@@ -27,7 +27,7 @@ All contributions to this repository must be licensed under the **GNU General Pu
 
 ### Prerequisites
 
-- Flutter SDK (version 3.47.1 recommended; 3.27.0 or higher supported)
+- Flutter SDK (version 3.47.1 recommended; 3.32.0 or higher required for Dart `^3.8.1`)
 - Dart SDK (version 3.8.1 or higher)
 - OpenJDK 21 (17 or higher supported for Android builds)
 - Git
@@ -252,7 +252,7 @@ For feature requests, include:
 flutter test
 
 # Run specific test file
-flutter test test/widget_test.dart
+flutter test test/localization_test.dart
 
 # Run with coverage
 flutter test --coverage

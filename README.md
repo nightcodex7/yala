@@ -1,7 +1,7 @@
 # YALA (Yet Another LuCI App): OpenWrt & LuCI Router Manager
 
 <div align="center">
-  <img src="assets/images/app_logo_transparent.png" width="120" alt="YALA OpenWrt & LuCI Router Manager Logo" />
+  <img src="assets/images/app_logo.png" width="120" alt="YALA OpenWrt & LuCI Router Manager Logo" />
   <h2>Open-Source OpenWrt & LuCI Client for Android and iOS</h2>
 
   [![Version](https://img.shields.io/github/v/release/nightcodex7/yala?style=for-the-badge&logo=github&color=blue&label=Version)](https://github.com/nightcodex7/yala/releases/latest)
@@ -14,17 +14,9 @@
 
   <br>
 
-  <a href="https://play.google.com/store/apps/details?id=com.nightcode.luci&referrer=utm_source%3Dgithub%26utm_medium%3Dreadme%26utm_campaign%3Dplay_badge">
-    <img src="store-badges/google.webp" alt="Get it on Google Play" height="60" />
-  </a>
-  &nbsp;&nbsp;
-  <a href="https://f-droid.org/packages/com.nightcode.luci/">
-    <img src="store-badges/fdroid.webp" alt="Get it on F-Droid" height="60" />
-  </a>
-  &nbsp;&nbsp;
-  <a href="https://github.com/nightcodex7/yala/releases/latest">
-    <img src="store-badges/github.webp" alt="Get it on GitHub" height="60" />
-  </a>
+  <p>
+    <a href="https://play.google.com/store/apps/details?id=com.nightcode.luci&referrer=utm_source%3Dgithub%26utm_medium%3Dreadme%26utm_campaign%3Dplay_badge"><img src="store-badges/google.webp" alt="Get it on Google Play" height="60" /></a>&nbsp;&nbsp;<a href="https://f-droid.org/packages/com.nightcode.luci/"><img src="store-badges/fdroid.webp" alt="Get it on F-Droid" height="60" /></a>&nbsp;&nbsp;<a href="https://github.com/nightcodex7/yala/releases/latest"><img src="store-badges/github.webp" alt="Get it on GitHub" height="60" /></a>
+  </p>
 
   <p>
     <a href="https://github.com/nightcodex7/yala/releases/tag/v2.8.14-beta-ipa">
@@ -63,7 +55,7 @@ Use YALA on your home LAN or over VPN to watch live wired and wireless client tr
 
 ### Mobile & Tablet Form Factors
 
-- **Phones:** Android (8.0 Oreo through Android 16) and iPhone (iOS 15.0+).
+- **Phones:** Android (7.0 Nougat through Android 16) and iPhone (iOS 15.0+).
 - **Tablets & iPads:** Multi-column adaptive layouts for Android tablets and iPadOS split views.
 - **Foldables & ChromeOS:** Hinge/fold-aware layouts for foldable phones and Chromebook Android runtimes, plus Android XR support.
 
@@ -422,6 +414,7 @@ yala/
 │   ├── utils/                 # Security guardrails, HTTP client managers & platform utilities
 │   ├── widgets/               # Shared UI widgets, gauges, preflight dialogs & charts
 │   └── main.dart              # Application entry point & LicenseRegistry setup
+├── scripts/                   # F-Droid changelog sync & release scripts
 ├── store-badges/              # Store and release download badges
 ├── test/                      # Unit, widget, and integration tests
 ├── pubspec.yaml               # Flutter package specification & dependencies
@@ -479,7 +472,7 @@ apk add rpcd-mod-luci rpcd-mod-iwinfo luci-mod-status
 
 ### Prerequisites
 
-- **Flutter SDK:** 3.47.1+ (minimum 3.27.0+)
+- **Flutter SDK:** 3.47.1+ (minimum 3.32.0+ for Dart `^3.8.1`)
 - **Dart SDK:** 3.8.1+
 - **JDK:** OpenJDK 21 (17+ supported)
 - **Android SDK:** API level 36/37 (`compileSdk 37`, `targetSdk 36`)
