@@ -317,6 +317,19 @@ This project follows [Semantic Versioning](https://semver.org/):
 - [ ] Changelog is updated
 - [ ] Version is bumped
 - [ ] Release notes are prepared
+- [ ] F-Droid ABI changelogs are synced (`sh scripts/fdroid_changelog.sh --check`)
+
+### F-Droid Per-Release Changelogs
+
+F-Droid builds three per-ABI APKs for every `version: X.Y.Z+N` in `pubspec.yaml` using version codes `N*10+1` (`armeabi-v7a`), `N*10+2` (`arm64-v8a`), and `N*10+3` (`x86_64`), and reads `fastlane/metadata/android/en-US/changelogs/<versionCode>.txt` rather than `<N>.txt`:
+
+1. Write plain-text UTF-8 release notes (no Markdown headings, max **500 bytes**) in `fastlane/metadata/android/en-US/changelogs/<N>.txt`.
+2. Generate the ABI-split changelogs and update `default.txt`:
+   ```sh
+   sh scripts/fdroid_changelog.sh
+   ```
+   This creates `<N>1.txt`, `<N>2.txt`, and `<N>3.txt`, overwrites `default.txt`, and enforces the 500-byte limit.
+3. Commit all updated changelog files before tagging the release. The `Release` workflow runs `sh scripts/fdroid_changelog.sh --check` and fails if any file is missing, oversized, or out of sync.
 
 ## Getting Help
 
