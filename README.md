@@ -1,8 +1,8 @@
-<!-- # YALA (Yet Another LuCI App): OpenWrt & LuCI Router Manager -->
+# YALA (Yet Another LuCI App): OpenWrt & LuCI Router Manager
 
 <div align="center">
-  <img src="assets/images/app_logo_transparent.png" width="120" alt="YALA OpenWrt & LuCI Router Manager Logo" />
-  <h2>YALA (Yet Another LuCI App)</h2>
+  <img src="assets/images/app_logo.png" width="112" alt="YALA OpenWrt & LuCI Router Manager Logo" />
+  <h2>Open-Source OpenWrt & LuCI Client for Android and iOS</h2>
 
   [![Version](https://img.shields.io/github/v/release/nightcodex7/yala?style=for-the-badge&logo=github&color=blue&label=Version)](https://github.com/nightcodex7/yala/releases/latest)
   [![Downloads](https://img.shields.io/github/downloads/nightcodex7/yala/total.svg?style=for-the-badge&logo=github&color=blue)](https://github.com/nightcodex7/yala/releases)
