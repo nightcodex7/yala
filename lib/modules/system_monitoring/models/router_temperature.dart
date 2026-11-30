@@ -236,6 +236,10 @@ class RouterTemperature {
   bool get needsNativeHandler =>
       hasPhysicalSensors && !isHandlerInstalled && !isSupported;
 
+  /// Whether hardware sensors and RPC handler exist, but sensors are currently offline or inactive.
+  bool get areSensorsOffline =>
+      hasPhysicalSensors && isHandlerInstalled && !isSupported;
+
   /// Whether hardware physically lacks thermal sensors.
   bool get isHardwareUnsupported => !hasPhysicalSensors && !isSupported;
 
@@ -596,6 +600,26 @@ class RouterTemperature {
             }
           }
         }
+      }
+    } else if (sensorsMap is List) {
+      for (int i = 0; i < sensorsMap.length; i++) {
+        final item = sensorsMap[i];
+        if (item is! Map) continue;
+        final temp = normalizeTemperature(item['temp']);
+        if (temp == null) continue;
+        final label = item['label']?.toString();
+        final rawName = item['name']?.toString() ?? label ?? 'Sensor';
+        final id =
+            item['id']?.toString() ?? item['item']?.toString() ?? 'sensor$i';
+        sensors.add(
+          ThermalSensor(
+            id: id,
+            name: humanizeSensorName(rawName, id, label: label),
+            rawName: rawName,
+            type: 'sensor',
+            value: temp,
+          ),
+        );
       }
     }
 

@@ -88,6 +88,327 @@ class FirewallDefaultPolicy {
   }
 }
 
+/// Hardware flow offloading readiness inferred from router probes & netdevs.
+enum HardwareOffloadSupport {
+  supportedFull,
+  supportedWiredOnly,
+  unsupported,
+  unknown,
+}
+
+/// Read-only runtime probe snapshot for firewall flow offloading capabilities.
+class FlowOffloadingRuntimeProbe {
+  final bool? luciOffloadingSupported;
+  final bool? hasPpeDebugfs;
+  final bool? hasHwOffloadModule;
+  final bool? wedEnabled;
+  final bool? flowtablePresent;
+  final bool? flowtableHwFlagActive;
+  final int? residualHwBoundFlows;
+  final bool probeRestricted;
+
+  const FlowOffloadingRuntimeProbe({
+    this.luciOffloadingSupported,
+    this.hasPpeDebugfs,
+    this.hasHwOffloadModule,
+    this.wedEnabled,
+    this.flowtablePresent,
+    this.flowtableHwFlagActive,
+    this.residualHwBoundFlows,
+    this.probeRestricted = false,
+  });
+
+  const FlowOffloadingRuntimeProbe.mockFull()
+    : luciOffloadingSupported = true,
+      hasPpeDebugfs = true,
+      hasHwOffloadModule = true,
+      wedEnabled = true,
+      flowtablePresent = false,
+      flowtableHwFlagActive = false,
+      residualHwBoundFlows = 0,
+      probeRestricted = false;
+
+  const FlowOffloadingRuntimeProbe.failed({this.probeRestricted = true})
+    : luciOffloadingSupported = null,
+      hasPpeDebugfs = null,
+      hasHwOffloadModule = null,
+      wedEnabled = null,
+      flowtablePresent = null,
+      flowtableHwFlagActive = null,
+      residualHwBoundFlows = null;
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is FlowOffloadingRuntimeProbe &&
+        other.luciOffloadingSupported == luciOffloadingSupported &&
+        other.hasPpeDebugfs == hasPpeDebugfs &&
+        other.hasHwOffloadModule == hasHwOffloadModule &&
+        other.wedEnabled == wedEnabled &&
+        other.flowtablePresent == flowtablePresent &&
+        other.flowtableHwFlagActive == flowtableHwFlagActive &&
+        other.residualHwBoundFlows == residualHwBoundFlows &&
+        other.probeRestricted == probeRestricted;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+    luciOffloadingSupported,
+    hasPpeDebugfs,
+    hasHwOffloadModule,
+    wedEnabled,
+    flowtablePresent,
+    flowtableHwFlagActive,
+    residualHwBoundFlows,
+    probeRestricted,
+  );
+}
+
+/// Router-specific context for accurately presenting Routing & Flow Offloading
+/// capabilities, traffic paths, and conflicting services (SQM, yala-qos, nlbwmon).
+class FlowOffloadingContext {
+  final HardwareOffloadSupport hwSupport;
+  final bool sqmInstalled;
+  final bool sqmEnabled;
+  final bool throttlingInstalled;
+  final int activeThrottlingCount;
+  final bool nlbwmonInstalled;
+  final bool hasWireless;
+  final bool hasTunnelInterfaces;
+  final List<String> tunnelInterfaces;
+  final bool? wedEnabled;
+  final bool? flowtablePresent;
+  final bool? flowtableHwFlagActive;
+  final int residualHwBoundFlows;
+  final bool probeRestricted;
+
+  const FlowOffloadingContext({
+    this.hwSupport = HardwareOffloadSupport.unknown,
+    this.sqmInstalled = false,
+    this.sqmEnabled = false,
+    this.throttlingInstalled = false,
+    this.activeThrottlingCount = 0,
+    this.nlbwmonInstalled = false,
+    this.hasWireless = false,
+    this.hasTunnelInterfaces = false,
+    this.tunnelInterfaces = const [],
+    this.wedEnabled,
+    this.flowtablePresent,
+    this.flowtableHwFlagActive,
+    this.residualHwBoundFlows = 0,
+    this.probeRestricted = false,
+  });
+
+  bool get hasAnyAffectedService =>
+      sqmInstalled || throttlingInstalled || nlbwmonInstalled;
+
+  static bool _isTruthy(dynamic val) {
+    return val == true || val == 1 || val == '1' || val == 'true';
+  }
+
+  static bool _hasServiceKey(Map? map, String serviceName) {
+    return map != null && map.containsKey(serviceName);
+  }
+
+  static bool _isTunnelDevName(String name) {
+    final lower = name.toLowerCase();
+    return lower.startsWith('tailscale') ||
+        lower.startsWith('wg') ||
+        lower.startsWith('tun') ||
+        lower.startsWith('tap') ||
+        lower.startsWith('he6') ||
+        lower.startsWith('6in4') ||
+        lower.startsWith('sit') ||
+        lower.startsWith('gre');
+  }
+
+  static bool _isWirelessDevName(String name) {
+    final lower = name.toLowerCase();
+    return lower.startsWith('phy') ||
+        lower.startsWith('wlan') ||
+        lower.startsWith('ath') ||
+        lower.startsWith('ra') ||
+        lower.startsWith('wl');
+  }
+
+  /// Synthesizes [FlowOffloadingContext] synchronously from already-loaded
+  /// dashboard telemetry and optional [runtimeProbe] results.
+  factory FlowOffloadingContext.fromDashboardData(
+    Map<String, dynamic>? dashboardData, {
+    FirewallOverview? overview,
+    RouterCapabilities? capabilities,
+    int activeThrottlingCount = 0,
+    FlowOffloadingRuntimeProbe? runtimeProbe,
+  }) {
+    final initScripts = dashboardData?['initScripts'] as Map?;
+    final services = dashboardData?['services'] as Map?;
+    final rawSqm = dashboardData?['sqm'];
+    final networkDevices = dashboardData?['networkDevices'] as Map?;
+    final interfaceDump = dashboardData?['interfaceDump'] as Map?;
+    final wireless = dashboardData?['wireless'] as Map?;
+    final wirelessStations = dashboardData?['wirelessStations'] as Map?;
+    final tailscale = dashboardData?['tailscale'] as Map?;
+    final wireguard = dashboardData?['wireguard'] as Map?;
+
+    // 1. SQM detection: require init/service entry OR non-empty UCI queue sections
+    //    so broken dangling S50sqm symlinks or empty 1-byte /etc/config/sqm files
+    //    do not trigger false SQM conflicts.
+    bool sqmHasQueues = false;
+    bool sqmQueueEnabled = false;
+    if (rawSqm is Map) {
+      final sqmValues = rawSqm['values'] is Map
+          ? rawSqm['values'] as Map
+          : rawSqm;
+      for (final val in sqmValues.values) {
+        if (val is Map &&
+            (val['.type'] == 'queue' ||
+                val['interface'] != null ||
+                val['download'] != null ||
+                val['qdisc'] != null)) {
+          sqmHasQueues = true;
+          if (_isTruthy(val['enabled'])) {
+            sqmQueueEnabled = true;
+          }
+        }
+      }
+    }
+    final sqmInstalled =
+        _hasServiceKey(initScripts, 'sqm') ||
+        _hasServiceKey(services, 'sqm') ||
+        sqmHasQueues;
+
+    // 2. Bandwidth Monitoring (nlbwmon) & Throttling (yala-qos)
+    final nlbwmonInstalled =
+        _hasServiceKey(initScripts, 'nlbwmon') ||
+        _hasServiceKey(services, 'nlbwmon');
+    final throttlingInstalled =
+        activeThrottlingCount > 0 ||
+        _hasServiceKey(initScripts, 'yala-qos') ||
+        _hasServiceKey(services, 'yala-qos');
+
+    // 3. Wireless & Tunnel interface detection + conduit hw-tc-offload check
+    bool hasWireless =
+        (wireless != null && wireless.isNotEmpty) ||
+        (wirelessStations != null && wirelessStations.isNotEmpty);
+    final tunnelNames = <String>{};
+    bool? conduitHwTcOffload;
+
+    if (networkDevices != null) {
+      networkDevices.forEach((rawKey, rawVal) {
+        final devName = rawKey.toString();
+        if (_isWirelessDevName(devName)) {
+          hasWireless = true;
+        }
+        if (rawVal is! Map) return;
+        final devtype = rawVal['devtype']?.toString().toLowerCase() ?? '';
+        final hwTc = rawVal['hw-tc-offload'];
+        if (devtype == 'ethernet' && hwTc is bool) {
+          if (hwTc) {
+            conduitHwTcOffload = true;
+          } else {
+            conduitHwTcOffload ??= false;
+          }
+        }
+        if (devtype == 'tunnel' || _isTunnelDevName(devName)) {
+          if (rawVal['present'] != false && rawVal['up'] != false) {
+            tunnelNames.add(devName);
+          }
+        }
+      });
+    }
+
+    final ifaces = interfaceDump?['interface'];
+    if (ifaces is List) {
+      for (final item in ifaces) {
+        if (item is! Map) continue;
+        final dev =
+            item['l3_device']?.toString() ??
+            item['device']?.toString() ??
+            item['interface']?.toString() ??
+            '';
+        final proto = item['proto']?.toString().toLowerCase() ?? '';
+        final up = item['up'] == true;
+        if (!up) continue;
+        if (_isTunnelDevName(dev) ||
+            proto == 'wireguard' ||
+            proto == '6in4' ||
+            proto == '6to4' ||
+            proto == 'gre') {
+          if (dev.isNotEmpty) tunnelNames.add(dev);
+        }
+      }
+    }
+
+    if (tailscale != null &&
+        (tailscale['running'] == true || tailscale['configured'] == true)) {
+      if (tunnelNames.every((n) => !n.toLowerCase().contains('tailscale'))) {
+        tunnelNames.add('tailscale0');
+      }
+    }
+    if (wireguard != null && wireguard.isNotEmpty) {
+      for (final key in wireguard.keys) {
+        final kStr = key.toString();
+        if (kStr.isNotEmpty) tunnelNames.add(kStr);
+      }
+    }
+
+    final sortedTunnels = tunnelNames.toList()..sort();
+    final hasTunnels = sortedTunnels.isNotEmpty;
+
+    // 4. Hardware offload support classification
+    final bool? luciOffload = runtimeProbe?.luciOffloadingSupported;
+    final bool? hasPpe = runtimeProbe?.hasPpeDebugfs;
+    final bool? hwMod = runtimeProbe?.hasHwOffloadModule;
+    final bool? wedEnabled = runtimeProbe?.wedEnabled;
+    final hwRequested = overview?.defaultPolicy.flowOffloadingHw ?? false;
+
+    HardwareOffloadSupport hwSupport;
+    if (luciOffload == false) {
+      hwSupport = HardwareOffloadSupport.unsupported;
+    } else if (hasPpe == true) {
+      if ((hasWireless && wedEnabled != true) || hasTunnels) {
+        hwSupport = HardwareOffloadSupport.supportedWiredOnly;
+      } else {
+        hwSupport = HardwareOffloadSupport.supportedFull;
+      }
+    } else if (hasPpe == false) {
+      if (conduitHwTcOffload == false ||
+          (hwRequested &&
+              runtimeProbe?.flowtablePresent == true &&
+              runtimeProbe?.flowtableHwFlagActive == false)) {
+        hwSupport = HardwareOffloadSupport.unsupported;
+      } else if (conduitHwTcOffload == true && hwMod == true) {
+        if ((hasWireless && wedEnabled != true) || hasTunnels) {
+          hwSupport = HardwareOffloadSupport.supportedWiredOnly;
+        } else {
+          hwSupport = HardwareOffloadSupport.supportedFull;
+        }
+      } else {
+        hwSupport = HardwareOffloadSupport.unknown;
+      }
+    } else {
+      hwSupport = HardwareOffloadSupport.unknown;
+    }
+
+    return FlowOffloadingContext(
+      hwSupport: hwSupport,
+      sqmInstalled: sqmInstalled,
+      sqmEnabled: sqmQueueEnabled,
+      throttlingInstalled: throttlingInstalled,
+      activeThrottlingCount: activeThrottlingCount,
+      nlbwmonInstalled: nlbwmonInstalled,
+      hasWireless: hasWireless,
+      hasTunnelInterfaces: hasTunnels,
+      tunnelInterfaces: sortedTunnels,
+      wedEnabled: wedEnabled,
+      flowtablePresent: runtimeProbe?.flowtablePresent,
+      flowtableHwFlagActive: runtimeProbe?.flowtableHwFlagActive,
+      residualHwBoundFlows: runtimeProbe?.residualHwBoundFlows ?? 0,
+      probeRestricted: runtimeProbe?.probeRestricted ?? false,
+    );
+  }
+}
+
 /// Firewall zone definition (e.g., LAN, WAN).
 class FirewallZone {
   final String name;

@@ -5,7 +5,10 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/cupertino.dart' show cupertinoTextSelectionControls;
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -30,29 +33,607 @@ class SshConsoleScreen extends ConsumerStatefulWidget {
   ConsumerState<SshConsoleScreen> createState() => _SshConsoleScreenState();
 }
 
-class _SshConsoleScreenState extends ConsumerState<SshConsoleScreen> {
+class _SshConsoleScreenState extends ConsumerState<SshConsoleScreen>
+    with WidgetsBindingObserver {
+  static const double _bottomScrollThreshold = 48.0;
+  static const Duration _tapMaxDuration = Duration(milliseconds: 280);
+  static const Duration _flingGuardWindow = Duration(milliseconds: 140);
+  static const double _handleTouchPadding = 10.0;
+
+  final GlobalKey _terminalStackKey = GlobalKey();
+  final GlobalKey<TerminalViewState> _terminalViewKey =
+      GlobalKey<TerminalViewState>();
   final FocusNode _terminalFocusNode = FocusNode();
   final TerminalController _terminalController = TerminalController();
+  final ScrollController _scrollController = ScrollController();
+  final OverlayPortalController _toolbarController = OverlayPortalController();
+
   bool _noteDismissed = false;
+  bool _softKeyboardEnabled = false;
+  bool _isScrolledUp = false;
+  double _lastBottomInset = 0.0;
+
+  // Selection handle & context menu tracking
+  bool _isPointerDown = false;
+  bool _isDraggingHandle = false;
+  bool _showSelectionToolbar = false;
+  bool _clipboardHasText = false;
+  CellOffset? _dragFixedAnchor;
+  Offset _dragPointerOffset = Offset.zero;
+
+  // Pointer & scroll tracking so scrolling, fling-braking, and long-press
+  // selection never accidentally pop up the software keyboard.
+  int? _activePointer;
+  Offset? _pointerDownPos;
+  DateTime? _pointerDownTime;
+  bool _dragOrMultiTouchExceeded = false;
+  bool _wasScrollingAtDown = false;
+  bool _wasSelectingAtDown = false;
+  bool _wasKeyboardOpenAtDown = false;
+  bool _wasDragScrollActive = false;
+  DateTime? _lastUserScrollAt;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _terminalFocusNode.addListener(_onFocusChange);
+    _scrollController.addListener(_onScrollPositionChanged);
+    _terminalController.addListener(_onSelectionChanged);
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _terminalFocusNode.removeListener(_onFocusChange);
     _terminalFocusNode.dispose();
+    _scrollController.removeListener(_onScrollPositionChanged);
+    _scrollController.dispose();
+    _terminalController.removeListener(_onSelectionChanged);
     _terminalController.dispose();
     super.dispose();
   }
 
+  @override
+  void didChangeMetrics() {
+    final view = View.maybeOf(context);
+    if (view == null || !mounted) return;
+    final bottomInset = view.viewInsets.bottom;
+    if (_lastBottomInset > 0 && bottomInset == 0 && _softKeyboardEnabled) {
+      setState(() => _softKeyboardEnabled = false);
+    }
+    _lastBottomInset = bottomInset;
+  }
+
   void _onFocusChange() {
+    if (!_terminalFocusNode.hasFocus && _softKeyboardEnabled && mounted) {
+      setState(() => _softKeyboardEnabled = false);
+      return;
+    }
     if (mounted) {
       setState(() {});
     }
+  }
+
+  bool get _isNearBottom {
+    if (!_scrollController.hasClients) return true;
+    final pos = _scrollController.position;
+    if (!pos.hasContentDimensions) return true;
+    return (pos.maxScrollExtent - pos.pixels) <= _bottomScrollThreshold;
+  }
+
+  void _onScrollPositionChanged() {
+    final scrolledUp = !_isNearBottom;
+    final hasSelection = _terminalController.selection != null;
+    if ((scrolledUp != _isScrolledUp || hasSelection) && mounted) {
+      setState(() => _isScrolledUp = scrolledUp);
+    }
+  }
+
+  void _onSelectionChanged() {
+    final sel = _terminalController.selection;
+    if (sel == null) {
+      _showSelectionToolbar = false;
+    } else if (!_isPointerDown && !_isDraggingHandle) {
+      _showSelectionToolbar = true;
+      unawaited(_refreshClipboardStatus());
+    }
+    if (mounted) {
+      setState(() {});
+    }
+    _syncToolbarOverlay();
+  }
+
+  void _syncToolbarOverlay() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final shouldShow =
+          _terminalController.selection != null &&
+          _showSelectionToolbar &&
+          !_isDraggingHandle;
+      if (shouldShow) {
+        if (!_toolbarController.isShowing) {
+          _toolbarController.show();
+        }
+      } else {
+        if (_toolbarController.isShowing) {
+          _toolbarController.hide();
+        }
+      }
+    });
+  }
+
+  Future<void> _refreshClipboardStatus() async {
+    try {
+      final hasStrings = await Clipboard.hasStrings();
+      if (mounted && hasStrings != _clipboardHasText) {
+        setState(() => _clipboardHasText = hasStrings);
+      }
+    } catch (_) {
+      // Clipboard queries may fail in restricted sandboxes/tests; default safely.
+    }
+  }
+
+  TextSelectionControls _selectionControlsFor(TargetPlatform platform) {
+    if (platform == TargetPlatform.iOS || platform == TargetPlatform.macOS) {
+      return cupertinoTextSelectionControls;
+    }
+    return materialTextSelectionControls;
+  }
+
+  int _lastNonEmptyBufferRow(Terminal terminal) {
+    final lines = terminal.buffer.lines;
+    for (int i = lines.length - 1; i >= 0; i--) {
+      if (lines[i].getText().trimRight().isNotEmpty) {
+        return i;
+      }
+    }
+    return math.min(
+      terminal.buffer.absoluteCursorY,
+      math.max(0, lines.length - 1),
+    );
+  }
+
+  bool _isEntireOutputSelected(BufferRange sel, Terminal terminal) {
+    final norm = sel.normalized;
+    final lastRow = _lastNonEmptyBufferRow(terminal);
+    return norm.begin.y == 0 &&
+        norm.begin.x == 0 &&
+        norm.end.y >= lastRow &&
+        norm.end.x >= terminal.viewWidth;
+  }
+
+  void _selectAllOutput(Terminal terminal) {
+    final lastRow = _lastNonEmptyBufferRow(terminal);
+    final endX = terminal.viewWidth;
+    _showSelectionToolbar = true;
+    _terminalController.setSelection(
+      terminal.buffer.createAnchor(0, 0),
+      terminal.buffer.createAnchor(endX, lastRow),
+      mode: SelectionMode.line,
+    );
+    unawaited(_refreshClipboardStatus());
+  }
+
+  Future<void> _copySelectedText(Terminal terminal, BufferRange sel) async {
+    final text = terminal.buffer.getText(sel);
+    await Clipboard.setData(ClipboardData(text: text));
+    unawaited(HapticFeedback.selectionClick());
+    _terminalController.clearSelection();
+  }
+
+  Future<void> _pasteToTerminal(Terminal terminal) async {
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final text = data?.text;
+    if (text != null && text.isNotEmpty) {
+      terminal.paste(text);
+    }
+    _terminalController.clearSelection();
+  }
+
+  void _updateSelectionFromHandleDrag({
+    required Terminal terminal,
+    required Offset globalPosition,
+    required bool isStartHandle,
+  }) {
+    final rt = _terminalViewKey.currentState?.renderTerminal;
+    final anchor = _dragFixedAnchor;
+    if (rt == null || !rt.attached || !rt.hasSize || anchor == null) return;
+
+    final cellHeight = rt.cellSize.height;
+    final localPos = rt.globalToLocal(globalPosition + _dragPointerOffset);
+    final rawCell = rt.getCellOffset(
+      Offset(
+        localPos.dx,
+        localPos.dy.clamp(
+          0.0,
+          math.max(0.0, rt.size.height - cellHeight * 0.1),
+        ),
+      ),
+    );
+    final viewWidth = math.max(1, terminal.viewWidth);
+    final maxRow = math.max(0, terminal.buffer.lines.length - 1);
+
+    if (isStartHandle) {
+      CellOffset nextBegin = rawCell;
+      if (nextBegin.y > anchor.y ||
+          (nextBegin.y == anchor.y && nextBegin.x >= anchor.x)) {
+        if (anchor.x > 0) {
+          nextBegin = CellOffset(anchor.x - 1, anchor.y);
+        } else if (anchor.y > 0) {
+          nextBegin = CellOffset(viewWidth - 1, anchor.y - 1);
+        } else {
+          nextBegin = const CellOffset(0, 0);
+        }
+      }
+      _terminalController.setSelection(
+        terminal.buffer.createAnchorFromOffset(nextBegin),
+        terminal.buffer.createAnchorFromOffset(anchor),
+        mode: SelectionMode.line,
+      );
+    } else {
+      CellOffset nextEnd = CellOffset(
+        (rawCell.x + 1).clamp(1, viewWidth),
+        rawCell.y,
+      );
+      if (nextEnd.y < anchor.y ||
+          (nextEnd.y == anchor.y && nextEnd.x <= anchor.x)) {
+        if (anchor.x < viewWidth) {
+          nextEnd = CellOffset(anchor.x + 1, anchor.y);
+        } else if (anchor.y < maxRow) {
+          nextEnd = CellOffset(1, anchor.y + 1);
+        } else {
+          nextEnd = CellOffset(viewWidth, anchor.y);
+        }
+      }
+      _terminalController.setSelection(
+        terminal.buffer.createAnchorFromOffset(anchor),
+        terminal.buffer.createAnchorFromOffset(nextEnd),
+        mode: SelectionMode.line,
+      );
+    }
+  }
+
+  void _finishHandleDrag() {
+    setState(() {
+      _isDraggingHandle = false;
+      _dragFixedAnchor = null;
+      _dragPointerOffset = Offset.zero;
+      _showSelectionToolbar = _terminalController.selection != null;
+    });
+    _syncToolbarOverlay();
+    unawaited(_refreshClipboardStatus());
+  }
+
+  List<Widget> _buildSelectionHandles(BuildContext context, Terminal terminal) {
+    final sel = _terminalController.selection;
+    if (sel == null) return const <Widget>[];
+
+    final rt = _terminalViewKey.currentState?.renderTerminal;
+    final stackObj = _terminalStackKey.currentContext?.findRenderObject();
+    if (rt == null ||
+        !rt.attached ||
+        !rt.hasSize ||
+        stackObj is! RenderBox ||
+        !stackObj.attached ||
+        !stackObj.hasSize) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _terminalController.selection != null) {
+          setState(() {});
+        }
+      });
+      return const <Widget>[];
+    }
+
+    final norm = sel.normalized;
+    final linesLen = terminal.buffer.lines.length;
+    if (norm.begin.y < 0 ||
+        norm.end.y < 0 ||
+        norm.begin.y >= linesLen ||
+        norm.end.y >= linesLen) {
+      return const <Widget>[];
+    }
+
+    final cellHeight = rt.cellSize.height;
+    final controls = _selectionControlsFor(Theme.of(context).platform);
+
+    Widget? buildSingleHandle({
+      required Key key,
+      required CellOffset cell,
+      required TextSelectionHandleType type,
+      required bool isStartHandle,
+      required CellOffset fixedAnchor,
+    }) {
+      final vertexInTerminal = rt.getOffset(cell) + Offset(0, cellHeight);
+      final vertexInStack = stackObj.globalToLocal(
+        rt.localToGlobal(vertexInTerminal),
+      );
+      if (vertexInStack.dy < cellHeight * 0.4 ||
+          vertexInStack.dy > stackObj.size.height + 2) {
+        return null;
+      }
+
+      final clampedX = vertexInStack.dx.clamp(0.0, stackObj.size.width);
+      final anchor = controls.getHandleAnchor(type, cellHeight);
+
+      return Positioned(
+        left: clampedX - anchor.dx - _handleTouchPadding,
+        top: vertexInStack.dy - anchor.dy - _handleTouchPadding,
+        child: GestureDetector(
+          key: key,
+          behavior: HitTestBehavior.opaque,
+          onPanStart: (details) {
+            final targetCell = isStartHandle
+                ? cell
+                : CellOffset(math.max(0, cell.x - 1), cell.y);
+            final targetGlobal = rt.localToGlobal(
+              rt.getOffset(targetCell) +
+                  Offset(rt.cellSize.width * 0.5, cellHeight * 0.5),
+            );
+            setState(() {
+              _isDraggingHandle = true;
+              _showSelectionToolbar = false;
+              _dragFixedAnchor = fixedAnchor;
+              _dragPointerOffset = targetGlobal - details.globalPosition;
+            });
+            _syncToolbarOverlay();
+          },
+          onPanUpdate: (details) => _updateSelectionFromHandleDrag(
+            terminal: terminal,
+            globalPosition: details.globalPosition,
+            isStartHandle: isStartHandle,
+          ),
+          onPanEnd: (_) => _finishHandleDrag(),
+          onPanCancel: _finishHandleDrag,
+          child: Padding(
+            padding: const EdgeInsets.all(_handleTouchPadding),
+            child: controls.buildHandle(context, type, cellHeight),
+          ),
+        ),
+      );
+    }
+
+    final handles = <Widget>[];
+    final startHandle = buildSingleHandle(
+      key: const ValueKey('ssh_selection_handle_start'),
+      cell: norm.begin,
+      type: TextSelectionHandleType.left,
+      isStartHandle: true,
+      fixedAnchor: norm.end,
+    );
+    if (startHandle != null) handles.add(startHandle);
+
+    final endHandle = buildSingleHandle(
+      key: const ValueKey('ssh_selection_handle_end'),
+      cell: norm.end,
+      type: TextSelectionHandleType.right,
+      isStartHandle: false,
+      fixedAnchor: norm.begin,
+    );
+    if (endHandle != null) handles.add(endHandle);
+    return handles;
+  }
+
+  Widget _buildSelectionToolbarOverlay(
+    BuildContext overlayContext,
+    SshConsoleController consoleController,
+    SshSessionStatus sessionStatus,
+  ) {
+    final sel = _terminalController.selection;
+    final rt = _terminalViewKey.currentState?.renderTerminal;
+    if (sel == null ||
+        !_showSelectionToolbar ||
+        _isDraggingHandle ||
+        rt == null ||
+        !rt.attached ||
+        !rt.hasSize) {
+      return const SizedBox.shrink();
+    }
+
+    final norm = sel.normalized;
+    final linesLen = consoleController.terminal.buffer.lines.length;
+    if (norm.begin.y < 0 ||
+        norm.end.y < 0 ||
+        norm.begin.y >= linesLen ||
+        norm.end.y >= linesLen) {
+      return const SizedBox.shrink();
+    }
+
+    final cellHeight = rt.cellSize.height;
+    final maxWidth = rt.size.width;
+    final maxHeight = rt.size.height;
+
+    final rawStart = rt.getOffset(norm.begin) + Offset(0, cellHeight);
+    final rawEnd = rt.getOffset(norm.end) + Offset(0, cellHeight);
+    final startPoint = Offset(
+      rawStart.dx.clamp(0.0, maxWidth),
+      rawStart.dy.clamp(cellHeight, maxHeight),
+    );
+    final endPoint = Offset(
+      rawEnd.dx.clamp(0.0, maxWidth),
+      rawEnd.dy.clamp(cellHeight, maxHeight),
+    );
+
+    final baseAnchors = TextSelectionToolbarAnchors.fromSelection(
+      renderBox: rt,
+      startGlyphHeight: cellHeight,
+      endGlyphHeight: cellHeight,
+      selectionEndpoints: [
+        TextSelectionPoint(startPoint, TextDirection.ltr),
+        TextSelectionPoint(endPoint, TextDirection.ltr),
+      ],
+    );
+    final anchors = TextSelectionToolbarAnchors(
+      primaryAnchor: baseAnchors.primaryAnchor.translate(0, -6),
+      secondaryAnchor: baseAnchors.secondaryAnchor?.translate(0, 26),
+    );
+
+    final terminal = consoleController.terminal;
+    final hasAnyText =
+        terminal.buffer.lines.length > 0 &&
+        (_lastNonEmptyBufferRow(terminal) > 0 ||
+            terminal.buffer.lines[0].getText().trimRight().isNotEmpty);
+
+    final buttonItems = <ContextMenuButtonItem>[
+      if (!sel.isCollapsed)
+        ContextMenuButtonItem(
+          type: ContextMenuButtonType.copy,
+          onPressed: () => unawaited(_copySelectedText(terminal, sel)),
+        ),
+      if (sessionStatus.isConnected && _clipboardHasText)
+        ContextMenuButtonItem(
+          type: ContextMenuButtonType.paste,
+          onPressed: () => unawaited(_pasteToTerminal(terminal)),
+        ),
+      if (hasAnyText && !_isEntireOutputSelected(sel, terminal))
+        ContextMenuButtonItem(
+          type: ContextMenuButtonType.selectAll,
+          onPressed: () => _selectAllOutput(terminal),
+        ),
+    ];
+
+    if (buttonItems.isEmpty) {
+      return const SizedBox.shrink();
+    }
+
+    return AdaptiveTextSelectionToolbar.buttonItems(
+      buttonItems: buttonItems,
+      anchors: anchors,
+    );
+  }
+
+  void _scrollToBottom() {
+    if (!_scrollController.hasClients) return;
+    final pos = _scrollController.position;
+    if (!pos.hasContentDimensions) return;
+    unawaited(
+      pos.animateTo(
+        pos.maxScrollExtent,
+        duration: const Duration(milliseconds: 180),
+        curve: Curves.easeOut,
+      ),
+    );
+  }
+
+  void _showSoftKeyboard() {
+    if (!mounted) return;
+    if (!_softKeyboardEnabled) {
+      setState(() => _softKeyboardEnabled = true);
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_softKeyboardEnabled) return;
+      _terminalFocusNode.requestFocus();
+      _terminalViewKey.currentState?.requestKeyboard();
+    });
+  }
+
+  void _hideSoftKeyboard({bool unfocus = true}) {
+    if (_softKeyboardEnabled && mounted) {
+      setState(() => _softKeyboardEnabled = false);
+    }
+    _terminalViewKey.currentState?.closeKeyboard();
+    if (unfocus && _terminalFocusNode.hasFocus) {
+      _terminalFocusNode.unfocus();
+    }
+  }
+
+  bool _onTerminalScrollNotification(ScrollNotification notification) {
+    if (notification.metrics.axis != Axis.vertical) return false;
+
+    if (notification is ScrollStartNotification &&
+        notification.dragDetails != null) {
+      _wasDragScrollActive = true;
+      _dragOrMultiTouchExceeded = true;
+      _lastUserScrollAt = DateTime.now();
+      if (_softKeyboardEnabled) {
+        _hideSoftKeyboard();
+      }
+      if (_showSelectionToolbar && mounted) {
+        setState(() => _showSelectionToolbar = false);
+        _syncToolbarOverlay();
+      }
+    } else if (notification is ScrollUpdateNotification) {
+      if (notification.dragDetails != null || _wasDragScrollActive) {
+        _lastUserScrollAt = DateTime.now();
+      }
+    } else if (notification is ScrollEndNotification) {
+      if (_wasDragScrollActive) {
+        _lastUserScrollAt = DateTime.now();
+      }
+      _wasDragScrollActive = false;
+    }
+    return false;
+  }
+
+  void _resetPointerTracking() {
+    _isPointerDown = false;
+    _activePointer = null;
+    _pointerDownPos = null;
+    _pointerDownTime = null;
+    _dragOrMultiTouchExceeded = false;
+    _wasScrollingAtDown = false;
+    _wasSelectingAtDown = false;
+    _wasKeyboardOpenAtDown = false;
+  }
+
+  void _handleTerminalPointerDown(PointerDownEvent event) {
+    _isPointerDown = true;
+    if (_activePointer != null) {
+      _dragOrMultiTouchExceeded = true;
+      return;
+    }
+    final now = DateTime.now();
+    final isPosScrolling =
+        _scrollController.hasClients &&
+        _scrollController.position.isScrollingNotifier.value;
+    final recentUserScroll =
+        _lastUserScrollAt != null &&
+        now.difference(_lastUserScrollAt!) < _flingGuardWindow;
+
+    _activePointer = event.pointer;
+    _pointerDownPos = event.position;
+    _pointerDownTime = now;
+    _dragOrMultiTouchExceeded = false;
+    _wasKeyboardOpenAtDown = _softKeyboardEnabled;
+    _wasSelectingAtDown = _terminalController.selection != null;
+    _wasScrollingAtDown =
+        _wasDragScrollActive || isPosScrolling || recentUserScroll;
+  }
+
+  void _handleTerminalPointerMove(PointerMoveEvent event) {
+    if (event.pointer != _activePointer || _pointerDownPos == null) return;
+    if ((event.position - _pointerDownPos!).distance > kTouchSlop) {
+      _dragOrMultiTouchExceeded = true;
+    }
+  }
+
+  void _handleTerminalPointerUp(PointerUpEvent event) {
+    if (event.pointer != _activePointer) return;
+    final downTime = _pointerDownTime;
+    final movedTooFar = _dragOrMultiTouchExceeded;
+    final wasScrolling = _wasScrollingAtDown;
+    final wasSelecting = _wasSelectingAtDown;
+    final wasKeyboardOpen = _wasKeyboardOpenAtDown;
+    _resetPointerTracking();
+
+    if (_terminalController.selection != null && !_isDraggingHandle) {
+      setState(() => _showSelectionToolbar = true);
+      _syncToolbarOverlay();
+      unawaited(_refreshClipboardStatus());
+      return;
+    }
+
+    if (wasKeyboardOpen || movedTooFar || wasScrolling || wasSelecting) {
+      return;
+    }
+    if (!_isNearBottom) {
+      return;
+    }
+    if (downTime != null &&
+        DateTime.now().difference(downTime) > _tapMaxDuration) {
+      return;
+    }
+    _showSoftKeyboard();
   }
 
   void _copyAll(String text) {
@@ -65,6 +646,7 @@ class _SshConsoleScreenState extends ConsumerState<SshConsoleScreen> {
   }
 
   Future<void> _clearBuffer(SshConsoleController controller) async {
+    _hideSoftKeyboard();
     final l10n = AppLocalizations.of(context);
     final confirmed = await showDialog<bool>(
       context: context,
@@ -84,6 +666,7 @@ class _SshConsoleScreenState extends ConsumerState<SshConsoleScreen> {
     );
 
     if (confirmed == true) {
+      _terminalController.clearSelection();
       controller.clearBuffer();
     }
   }
@@ -225,6 +808,7 @@ class _SshConsoleScreenState extends ConsumerState<SshConsoleScreen> {
     SshConsoleController controller,
     AppLocalizations? l10n,
   ) {
+    _hideSoftKeyboard();
     SavedCommandsSheet.show(
       context,
       commands: commands,
@@ -458,48 +1042,125 @@ class _SshConsoleScreenState extends ConsumerState<SshConsoleScreen> {
 
           // Interactive VT100 / xterm Terminal View
           Expanded(
-            child: Container(
-              color: theme.colorScheme.surface,
-              width: double.infinity,
-              height: double.infinity,
-              child: TerminalView(
-                controller.terminal,
-                controller: _terminalController,
-                focusNode: _terminalFocusNode,
-                autofocus: true,
-                autoResize: true,
-                deleteDetection: true,
-                cursorType: TerminalCursorType.block,
-                keyboardType: TextInputType.emailAddress,
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 10,
-                  vertical: 8,
-                ),
-                theme: TerminalTheme(
-                  cursor: theme.colorScheme.primary,
-                  selection: theme.colorScheme.primary.withValues(alpha: 0.35),
-                  foreground: theme.colorScheme.onSurface,
-                  background: theme.colorScheme.surface,
-                  black: const Color(0XFF1E1E1E),
-                  red: const Color(0XFFCD3131),
-                  green: const Color(0XFF0DBC79),
-                  yellow: const Color(0XFFE5E510),
-                  blue: const Color(0XFF2472C8),
-                  magenta: const Color(0XFFBC3FBC),
-                  cyan: const Color(0XFF11A8CD),
-                  white: const Color(0XFFE5E5E5),
-                  brightBlack: const Color(0XFF666666),
-                  brightRed: const Color(0XFFF14C4C),
-                  brightGreen: const Color(0XFF23D18B),
-                  brightYellow: const Color(0XFFF5F543),
-                  brightBlue: const Color(0XFF3B8EEA),
-                  brightMagenta: const Color(0XFFD670D6),
-                  brightCyan: const Color(0XFF29B8DB),
-                  brightWhite: const Color(0XFFFFFFFF),
-                  searchHitBackground: const Color(0XFFFFFF2B),
-                  searchHitBackgroundCurrent: const Color(0XFF31FF26),
-                  searchHitForeground: const Color(0XFF000000),
-                ),
+            child: OverlayPortal(
+              controller: _toolbarController,
+              overlayChildBuilder: (overlayCtx) =>
+                  _buildSelectionToolbarOverlay(
+                    overlayCtx,
+                    controller,
+                    state.sessionStatus,
+                  ),
+              child: Stack(
+                key: _terminalStackKey,
+                clipBehavior: Clip.none,
+                children: [
+                  ClipRect(
+                    child: Container(
+                      color: theme.colorScheme.surface,
+                      width: double.infinity,
+                      height: double.infinity,
+                      child: Listener(
+                        behavior: HitTestBehavior.translucent,
+                        onPointerDown: _handleTerminalPointerDown,
+                        onPointerMove: _handleTerminalPointerMove,
+                        onPointerUp: _handleTerminalPointerUp,
+                        onPointerCancel: (_) => _resetPointerTracking(),
+                        child: NotificationListener<ScrollNotification>(
+                          onNotification: _onTerminalScrollNotification,
+                          child: TerminalView(
+                            controller.terminal,
+                            key: _terminalViewKey,
+                            controller: _terminalController,
+                            scrollController: _scrollController,
+                            focusNode: _terminalFocusNode,
+                            autofocus: false,
+                            readOnly: !_softKeyboardEnabled,
+                            autoResize: true,
+                            deleteDetection: true,
+                            cursorType: TerminalCursorType.block,
+                            keyboardType: TextInputType.emailAddress,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 8,
+                            ),
+                            theme: TerminalTheme(
+                              cursor: theme.colorScheme.primary,
+                              selection: theme.colorScheme.primary.withValues(
+                                alpha: 0.35,
+                              ),
+                              foreground: theme.colorScheme.onSurface,
+                              background: theme.colorScheme.surface,
+                              black: const Color(0XFF1E1E1E),
+                              red: const Color(0XFFCD3131),
+                              green: const Color(0XFF0DBC79),
+                              yellow: const Color(0XFFE5E510),
+                              blue: const Color(0XFF2472C8),
+                              magenta: const Color(0XFFBC3FBC),
+                              cyan: const Color(0XFF11A8CD),
+                              white: const Color(0XFFE5E5E5),
+                              brightBlack: const Color(0XFF666666),
+                              brightRed: const Color(0XFFF14C4C),
+                              brightGreen: const Color(0XFF23D18B),
+                              brightYellow: const Color(0XFFF5F543),
+                              brightBlue: const Color(0XFF3B8EEA),
+                              brightMagenta: const Color(0XFFD670D6),
+                              brightCyan: const Color(0XFF29B8DB),
+                              brightWhite: const Color(0XFFFFFFFF),
+                              searchHitBackground: const Color(0XFFFFFF2B),
+                              searchHitBackgroundCurrent: const Color(
+                                0XFF31FF26,
+                              ),
+                              searchHitForeground: const Color(0XFF000000),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                  ..._buildSelectionHandles(context, controller.terminal),
+                  if (_isScrolledUp)
+                    Positioned(
+                      right: 12,
+                      bottom: 12,
+                      child: Material(
+                        elevation: 3,
+                        borderRadius: BorderRadius.circular(20),
+                        color: theme.colorScheme.secondaryContainer.withValues(
+                          alpha: 0.92,
+                        ),
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(20),
+                          onTap: _scrollToBottom,
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 7,
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.arrow_downward_rounded,
+                                  size: 16,
+                                  color: theme.colorScheme.onSecondaryContainer,
+                                ),
+                                const SizedBox(width: 6),
+                                Text(
+                                  l10n?.sshTerminalScrollToBottom ??
+                                      'Jump to bottom',
+                                  style: theme.textTheme.labelMedium?.copyWith(
+                                    color:
+                                        theme.colorScheme.onSecondaryContainer,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
               ),
             ),
           ),
@@ -616,21 +1277,21 @@ class _SshConsoleScreenState extends ConsumerState<SshConsoleScreen> {
                     const SizedBox(width: 6),
                     // Keyboard toggle button
                     Tooltip(
-                      message: _terminalFocusNode.hasFocus
-                          ? 'Hide Keyboard'
-                          : 'Show Keyboard',
+                      message: _softKeyboardEnabled
+                          ? (l10n?.sshTerminalHideKeyboard ?? 'Hide Keyboard')
+                          : (l10n?.sshTerminalShowKeyboard ?? 'Show Keyboard'),
                       child: IconButton(
                         icon: Icon(
-                          _terminalFocusNode.hasFocus
+                          _softKeyboardEnabled
                               ? Icons.keyboard_hide_outlined
                               : Icons.keyboard_outlined,
                           size: 20,
                         ),
                         onPressed: () {
-                          if (_terminalFocusNode.hasFocus) {
-                            _terminalFocusNode.unfocus();
+                          if (_softKeyboardEnabled) {
+                            _hideSoftKeyboard();
                           } else {
-                            _terminalFocusNode.requestFocus();
+                            _showSoftKeyboard();
                           }
                         },
                       ),

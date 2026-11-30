@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import 'dart:async';
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -37,6 +38,8 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
   PackageManagerOverview? _overview;
   bool _isLoading = true;
   bool _isUpdatingLists = false;
+  bool _isBulkUpgrading = false;
+  int _loadEpoch = 0;
   String? _errorMessage;
   bool _isPermissionDenied = false;
 
@@ -101,7 +104,8 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
     super.dispose();
   }
 
-  Future<void> _loadPackages({bool silent = false}) async {
+  Future<bool> _loadPackages({bool silent = false}) async {
+    final epoch = ++_loadEpoch;
     if (!silent) {
       setState(() {
         _isLoading = true;
@@ -113,33 +117,38 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
     try {
       final appState = ref.read(appStateProvider);
       final res = await appState.fetchPackageManagerOverview();
-      if (mounted) {
-        setState(() {
-          _isLoading = false;
-          if (res.isSuccess && res.data != null) {
-            _overview = res.data;
-            _recomputeFilteredPackages();
-            if (_overview != null &&
-                _overview!.activeManager !=
-                    appState.capabilities?.packageEngine) {
-              appState.updatePackageEngine(_overview!.activeManager);
-            }
-          } else {
-            _errorMessage =
-                res.errorMessage ??
-                'Could not read package overview from router.';
-            _isPermissionDenied =
-                res.isPermissionDenied ||
-                (res.errorMessage != null &&
-                    (res.errorMessage!.contains('code 6') ||
-                        res.errorMessage!.toLowerCase().contains(
-                          'permission denied',
-                        )));
+      if (!mounted || epoch != _loadEpoch) return false;
+      final l10n = AppLocalizations.of(context);
+      final isOk = res.isSuccess && res.data != null;
+      setState(() {
+        _isLoading = false;
+        if (isOk) {
+          _overview = res.data;
+          _errorMessage = null;
+          _isPermissionDenied = false;
+          _recomputeFilteredPackages();
+          if (_overview != null &&
+              _overview!.activeManager !=
+                  appState.capabilities?.packageEngine) {
+            appState.updatePackageEngine(_overview!.activeManager);
           }
-        });
-      }
+        } else {
+          _errorMessage =
+              res.errorMessage ??
+              (l10n?.pkgOverviewLoadError ??
+                  'Could not read package overview from router.');
+          _isPermissionDenied =
+              res.isPermissionDenied ||
+              (res.errorMessage != null &&
+                  (res.errorMessage!.contains('code 6') ||
+                      res.errorMessage!.toLowerCase().contains(
+                        'permission denied',
+                      )));
+        }
+      });
+      return isOk;
     } catch (e) {
-      if (mounted) {
+      if (mounted && epoch == _loadEpoch) {
         setState(() {
           _isLoading = false;
           _errorMessage = e.toString();
@@ -148,6 +157,7 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
               e.toString().contains('code 6');
         });
       }
+      return false;
     }
   }
 
@@ -217,7 +227,8 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
                         const SizedBox(width: 10),
                         Expanded(
                           child: Text(
-                            'The router\'s root filesystem is mounted read-only because there is no space left in the flash overlay partition (/overlay).\n\nTo resolve this:\n• Free up flash space or remove unused packages\n• Run "firstboot" via SSH to reset the overlay\n• Use Extroot (USB drive) for expanded storage',
+                            l10n?.pkgOverlayReadOnlyAdvice ??
+                                'The router\'s root filesystem is mounted read-only because there is no space left in the flash overlay partition (/overlay).\n\nTo resolve this:\n• Free up flash space or remove unused packages\n• Run "firstboot" via SSH to reset the overlay\n• Use Extroot (USB drive) for expanded storage',
                             style: TextStyle(
                               fontSize: 12,
                               color: LuciStatusColors.warningText(context),
@@ -231,7 +242,7 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
                 ],
                 if (exitCode != null) ...[
                   Text(
-                    'Exit code: $exitCode',
+                    l10n?.pkgCmdExitCode(exitCode) ?? 'Exit code: $exitCode',
                     style: TextStyle(
                       color: isError
                           ? theme.colorScheme.error
@@ -250,7 +261,9 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
                     borderRadius: BorderRadius.circular(8),
                   ),
                   child: Text(
-                    output.isNotEmpty ? output : 'No output returned.',
+                    output.isNotEmpty
+                        ? output
+                        : (l10n?.pkgCmdNoOutput ?? 'No output returned.'),
                     style: const TextStyle(
                       fontFamily: 'monospace',
                       fontSize: 12,
@@ -265,10 +278,12 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
             if (output.isNotEmpty)
               TextButton.icon(
                 icon: const Icon(Icons.copy_rounded, size: 14),
-                label: const Text('Copy Log'),
+                label: Text(l10n?.pkgBtnCopyLog ?? 'Copy Log'),
                 onPressed: () {
                   Clipboard.setData(ClipboardData(text: output));
-                  context.showToastSuccess('Log copied to clipboard');
+                  context.showToastSuccess(
+                    l10n?.pkgLogCopiedToast ?? 'Log copied to clipboard',
+                  );
                 },
               ),
             TextButton(
@@ -282,6 +297,7 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
   }
 
   Future<void> _handleUpdateLists() async {
+    if (_isUpdatingLists || _isBulkUpgrading) return;
     final appState = ref.read(appStateProvider);
     final l10n = AppLocalizations.of(context);
 
@@ -300,20 +316,34 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
       actionKey: 'pkg_update_lists',
     );
 
-    final res = await appState.updatePackageLists();
+    try {
+      final res = await appState.updatePackageLists();
+      if (!mounted) return;
 
-    if (mounted) {
-      setState(() => _isUpdatingLists = false);
       if (res.isSuccess) {
-        context.showToastSuccess(
-          l10n?.pkgBtnUpdateLists ?? 'Lists Updated',
-          subtitle:
-              l10n?.pkgListsUpdatedSuccess ??
-              'Package lists updated successfully.',
-          actionKey: 'pkg_update_lists',
-        );
-        await _loadPackages(silent: true);
+        final reloaded = await _loadPackages(silent: true);
+        if (!mounted) return;
+        setState(() => _isUpdatingLists = false);
+        if (reloaded) {
+          context.showToastSuccess(
+            l10n?.pkgBtnUpdateLists ?? 'Lists Updated',
+            subtitle:
+                l10n?.pkgListsUpdatedSuccess ??
+                'Package lists updated successfully.',
+            actionKey: 'pkg_update_lists',
+          );
+        } else {
+          context.showToastError(
+            l10n?.pkgListsUpdateFailed ?? 'Update Failed',
+            subtitle:
+                _errorMessage ??
+                (l10n?.pkgOverviewLoadError ??
+                    'Could not read package overview from router.'),
+            actionKey: 'pkg_update_lists',
+          );
+        }
       } else {
+        setState(() => _isUpdatingLists = false);
         context.showToastError(
           l10n?.pkgListsUpdateFailed ?? 'Update Failed',
           subtitle: res.userFriendlyPackageError,
@@ -321,10 +351,16 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
         );
         _showCommandOutputDialog(
           title: l10n?.pkgExecutionOutputTitle ?? 'Package Manager Output',
-          output: res.errorMessage ?? 'Command failed',
+          output:
+              res.errorMessage ??
+              (l10n?.pkgListsUpdateFailed ?? 'Command failed'),
           exitCode: res.errorCode,
           isError: true,
         );
+      }
+    } finally {
+      if (mounted && _isUpdatingLists) {
+        setState(() => _isUpdatingLists = false);
       }
     }
   }
@@ -419,21 +455,24 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
 
     if (mounted) {
       if (res.isSuccess) {
+        await _loadPackages(silent: true);
+        if (!mounted) return;
         context.showToastSuccess(
           l10n?.pkgInstalledSuccess(target) ??
               '$target installed successfully.',
           actionKey: 'pkg_install_$target',
         );
-        await _loadPackages(silent: true);
       } else {
         context.showToastError(
-          'Installation Failed',
+          l10n?.pkgInstallFailedToast ?? 'Installation Failed',
           subtitle: res.userFriendlyPackageError,
           actionKey: 'pkg_install_$target',
         );
         _showCommandOutputDialog(
           title: l10n?.pkgExecutionOutputTitle ?? 'Installation Output',
-          output: res.errorMessage ?? 'Failed to install $target',
+          output:
+              res.errorMessage ??
+              (l10n?.pkgInstallFailedToast ?? 'Installation Failed'),
           exitCode: res.errorCode,
           isError: true,
         );
@@ -558,6 +597,8 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
 
     if (mounted) {
       if (res.isSuccess) {
+        await _loadPackages(silent: true);
+        if (!mounted) return;
         context.showToastSuccess(
           l10n?.pkgMgrToastRemoved ?? 'Package Removed',
           subtitle:
@@ -565,16 +606,17 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
               '${pkg.name} uninstalled successfully.',
           actionKey: actionKey,
         );
-        await _loadPackages(silent: true);
       } else {
         context.showToastError(
-          'Uninstall Failed',
+          l10n?.pkgUninstallFailedToast ?? 'Uninstall Failed',
           subtitle: res.userFriendlyPackageError,
           actionKey: actionKey,
         );
         _showCommandOutputDialog(
           title: l10n?.pkgExecutionOutputTitle ?? 'Package Removal Output',
-          output: res.errorMessage ?? 'Failed to remove ${pkg.name}',
+          output:
+              res.errorMessage ??
+              (l10n?.pkgUninstallFailedToast ?? 'Uninstall Failed'),
           exitCode: res.errorCode,
           isError: true,
         );
@@ -635,21 +677,24 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
 
     if (mounted) {
       if (res.isSuccess) {
+        await _loadPackages(silent: true);
+        if (!mounted) return;
         context.showToastSuccess(
           l10n?.pkgInstalledSuccess(pkg.name) ??
               '${pkg.name} installed successfully.',
           actionKey: actionKey,
         );
-        await _loadPackages(silent: true);
       } else {
         context.showToastError(
-          'Installation Failed',
+          l10n?.pkgInstallFailedToast ?? 'Installation Failed',
           subtitle: res.userFriendlyPackageError,
           actionKey: actionKey,
         );
         _showCommandOutputDialog(
           title: l10n?.pkgExecutionOutputTitle ?? 'Installation Output',
-          output: res.errorMessage ?? 'Failed to install ${pkg.name}',
+          output:
+              res.errorMessage ??
+              (l10n?.pkgInstallFailedToast ?? 'Installation Failed'),
           exitCode: res.errorCode,
           isError: true,
         );
@@ -711,25 +756,365 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
 
     if (mounted) {
       if (res.isSuccess) {
+        await _loadPackages(silent: true);
+        if (!mounted) return;
         context.showToastSuccess(
           l10n?.pkgUpgradedSuccess(pkg.name) ??
               '${pkg.name} upgraded successfully.',
           actionKey: actionKey,
         );
-        await _loadPackages(silent: true);
       } else {
         context.showToastError(
-          'Upgrade Failed',
+          l10n?.pkgUpgradeFailedToast ?? 'Upgrade Failed',
           subtitle: res.userFriendlyPackageError,
           actionKey: actionKey,
         );
         _showCommandOutputDialog(
           title: l10n?.pkgExecutionOutputTitle ?? 'Upgrade Output',
-          output: res.errorMessage ?? 'Failed to upgrade ${pkg.name}',
+          output:
+              res.errorMessage ??
+              (l10n?.pkgUpgradeFailedToast ?? 'Upgrade Failed'),
           exitCode: res.errorCode,
           isError: true,
         );
       }
+    }
+  }
+
+  Future<void> _handleUpgradeExceptCorePressed(
+    List<OpenWrtPackage> allUpdates,
+  ) async {
+    if (_isUpdatingLists || _isBulkUpgrading || allUpdates.isEmpty) return;
+    final appState = ref.read(appStateProvider);
+    final l10n = AppLocalizations.of(context);
+
+    if (appState.isMissingRpcPackages) {
+      await RpcPermissionsDialog.show(
+        context,
+        actionName: l10n?.pkgBtnUpgradeExceptCore ?? 'Upgrade Except Core',
+      );
+      return;
+    }
+
+    final nonCorePackages = allUpdates
+        .where((p) => !PackageController.isCriticalPackage(p.name))
+        .toList();
+    if (nonCorePackages.isEmpty) return;
+
+    final skippedCoreCount = allUpdates.length - nonCorePackages.length;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogCtx) => AlertDialog(
+        actionsOverflowButtonSpacing: 8,
+        actionsOverflowDirection: VerticalDirection.down,
+        title: Text(
+          l10n?.pkgConfirmBulkUpgradeTitle(nonCorePackages.length) ??
+              'Upgrade ${nonCorePackages.length} Package(s)?',
+        ),
+        content: SingleChildScrollView(
+          child: Text(
+            skippedCoreCount > 0
+                ? (l10n?.pkgConfirmBulkNonCoreBody(
+                        nonCorePackages.length,
+                        skippedCoreCount,
+                      ) ??
+                      'Upgrade ${nonCorePackages.length} non-core package(s) now? Core system packages ($skippedCoreCount) will be skipped safely.')
+                : (l10n?.pkgConfirmBulkAllSafeBody(nonCorePackages.length) ??
+                      'Upgrade ${nonCorePackages.length} package(s) now?'),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogCtx).pop(false),
+            child: Text(l10n?.actionCancel ?? 'Cancel'),
+          ),
+          FilledButton(
+            key: const Key('confirm_bulk_noncore_upgrade_btn'),
+            onPressed: () => Navigator.of(dialogCtx).pop(true),
+            child: Text(l10n?.pkgActionUpgrade ?? 'Upgrade'),
+          ),
+        ],
+      ),
+    );
+
+    if (confirmed == true && mounted) {
+      await _runBulkUpgrade(allUpdates, includeCore: false);
+    }
+  }
+
+  Future<void> _handleUpgradeAllPressed(List<OpenWrtPackage> allUpdates) async {
+    if (_isUpdatingLists || _isBulkUpgrading || allUpdates.isEmpty) return;
+    final appState = ref.read(appStateProvider);
+    final l10n = AppLocalizations.of(context);
+
+    if (appState.isMissingRpcPackages) {
+      await RpcPermissionsDialog.show(
+        context,
+        actionName: l10n?.pkgBtnUpgradeAll ?? 'Upgrade All',
+      );
+      return;
+    }
+
+    final corePackages = allUpdates
+        .where((p) => PackageController.isCriticalPackage(p.name))
+        .toList();
+    final nonCorePackages = allUpdates
+        .where((p) => !PackageController.isCriticalPackage(p.name))
+        .toList();
+
+    if (corePackages.isEmpty) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dialogCtx) => AlertDialog(
+          actionsOverflowButtonSpacing: 8,
+          actionsOverflowDirection: VerticalDirection.down,
+          title: Text(
+            l10n?.pkgConfirmBulkUpgradeTitle(allUpdates.length) ??
+                'Upgrade ${allUpdates.length} Package(s)?',
+          ),
+          content: SingleChildScrollView(
+            child: Text(
+              l10n?.pkgConfirmBulkAllSafeBody(allUpdates.length) ??
+                  'Upgrade ${allUpdates.length} package(s) now?',
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogCtx).pop(false),
+              child: Text(l10n?.actionCancel ?? 'Cancel'),
+            ),
+            FilledButton(
+              key: const Key('confirm_bulk_all_safe_upgrade_btn'),
+              onPressed: () => Navigator.of(dialogCtx).pop(true),
+              child: Text(l10n?.pkgBtnUpgradeAll ?? 'Upgrade All'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed == true && mounted) {
+        await _runBulkUpgrade(allUpdates, includeCore: true);
+      }
+      return;
+    }
+
+    final choice = await _showCoreUpgradeAdvisoryDialog(
+      corePackages: corePackages,
+      nonCoreCount: nonCorePackages.length,
+    );
+    if (!mounted || choice == null) return;
+
+    switch (choice) {
+      case _CoreUpgradeChoice.nonCoreOnly:
+        if (nonCorePackages.isNotEmpty) {
+          await _runBulkUpgrade(allUpdates, includeCore: false);
+        }
+        break;
+      case _CoreUpgradeChoice.allAnyway:
+        await _runBulkUpgrade(allUpdates, includeCore: true);
+        break;
+    }
+  }
+
+  Future<_CoreUpgradeChoice?> _showCoreUpgradeAdvisoryDialog({
+    required List<OpenWrtPackage> corePackages,
+    required int nonCoreCount,
+  }) {
+    final previewNames = corePackages.take(4).map((p) => p.name).join(', ');
+    final overflowCount = corePackages.length - 4;
+    final formattedList = overflowCount > 0
+        ? '$previewNames +$overflowCount'
+        : previewNames;
+
+    return showDialog<_CoreUpgradeChoice>(
+      context: context,
+      builder: (dialogCtx) {
+        final l10n = AppLocalizations.of(dialogCtx);
+        final theme = Theme.of(dialogCtx);
+        final colorScheme = theme.colorScheme;
+        return AlertDialog(
+          actionsOverflowButtonSpacing: 8,
+          actionsOverflowDirection: VerticalDirection.down,
+          title: Row(
+            children: [
+              Icon(
+                Icons.warning_amber_rounded,
+                color: LuciStatusColors.warningColor(dialogCtx),
+                size: 24,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  l10n?.pkgCoreUpgradeWarnTitle ?? 'Core Package Warning',
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  l10n?.pkgCoreUpgradeWarnBody(corePackages.length) ??
+                      'Upgrading ${corePackages.length} core system package(s) manually is not recommended. Live core updates may cause dependency mismatches or break network and LuCI access.\n\nUse Firmware Upgrade for core updates instead.',
+                  style: TextStyle(
+                    fontSize: 13,
+                    height: 1.4,
+                    color: colorScheme.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 8,
+                  ),
+                  decoration: BoxDecoration(
+                    color: colorScheme.surfaceContainerHighest.withValues(
+                      alpha: 0.65,
+                    ),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(
+                      color: colorScheme.outlineVariant.withValues(alpha: 0.5),
+                    ),
+                  ),
+                  child: Text(
+                    l10n?.pkgCoreUpgradeAffectedList(formattedList) ??
+                        'Core packages: $formattedList',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                      color: colorScheme.onSurface,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: colorScheme.primaryContainer.withValues(alpha: 0.5),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(
+                      color: colorScheme.primary.withValues(alpha: 0.35),
+                    ),
+                  ),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Icon(
+                        nonCoreCount > 0
+                            ? Icons.recommend_rounded
+                            : Icons.info_outline_rounded,
+                        size: 18,
+                        color: colorScheme.primary,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          nonCoreCount > 0
+                              ? (l10n?.pkgCoreUpgradeRecommendedHint(
+                                      nonCoreCount,
+                                    ) ??
+                                    'Recommended: Upgrade the $nonCoreCount non-core package(s) safely instead.')
+                              : (l10n?.pkgCoreUpgradeOnlyCoreHint ??
+                                    'All pending updates are core system packages. A firmware upgrade is recommended instead.'),
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: colorScheme.onPrimaryContainer,
+                            height: 1.35,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            if (nonCoreCount > 0)
+              FilledButton(
+                key: const Key('core_warn_upgrade_except_core_btn'),
+                onPressed: () =>
+                    Navigator.of(dialogCtx).pop(_CoreUpgradeChoice.nonCoreOnly),
+                child: _buildFlexibleButtonContent(
+                  Icons.verified_user_outlined,
+                  l10n?.pkgBtnUpgradeExceptCoreRecommended ??
+                      'Upgrade Except Core (Recommended)',
+                ),
+              ),
+            OutlinedButton(
+              key: const Key('core_warn_upgrade_all_anyway_btn'),
+              style: OutlinedButton.styleFrom(
+                foregroundColor: LuciStatusColors.errorText(dialogCtx),
+                side: BorderSide(
+                  color: LuciStatusColors.errorBorder(dialogCtx),
+                ),
+              ),
+              onPressed: () =>
+                  Navigator.of(dialogCtx).pop(_CoreUpgradeChoice.allAnyway),
+              child: _buildFlexibleButtonContent(
+                Icons.upgrade_rounded,
+                l10n?.pkgBtnUpgradeAllAnyway ?? 'Upgrade All Anyway',
+              ),
+            ),
+            TextButton(
+              key: const Key('core_warn_cancel_btn'),
+              onPressed: () => Navigator.of(dialogCtx).pop(),
+              child: Text(l10n?.actionCancel ?? 'Cancel'),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  Future<void> _runBulkUpgrade(
+    List<OpenWrtPackage> allUpdates, {
+    required bool includeCore,
+  }) async {
+    if (!mounted || _isBulkUpgrading) return;
+    setState(() => _isBulkUpgrading = true);
+
+    PackageBulkUpgradeProgress? finalSummary;
+    try {
+      final appState = ref.read(appStateProvider);
+      final targetCount = PackageController.orderPackagesForUpgrade(
+        includeCore
+            ? allUpdates
+            : allUpdates
+                  .where((p) => !PackageController.isCriticalPackage(p.name))
+                  .toList(),
+      ).length;
+
+      finalSummary = await showDialog<PackageBulkUpgradeProgress>(
+        context: context,
+        barrierDismissible: false,
+        builder: (_) => _BulkUpgradeProgressDialog(
+          totalPackages: targetCount,
+          runUpgrade: ({required isCancelled, required onProgress}) =>
+              appState.upgradePackagesBatch(
+                allUpdates,
+                includeCore: includeCore,
+                isCancelled: isCancelled,
+                onProgress: onProgress,
+              ),
+        ),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _isBulkUpgrading = false);
+      }
+    }
+
+    if (mounted && finalSummary != null && finalSummary.succeededCount > 0) {
+      await _loadPackages(silent: true);
     }
   }
 
@@ -818,9 +1203,9 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
                                       color: Colors.red.withValues(alpha: 0.1),
                                       borderRadius: BorderRadius.circular(4),
                                     ),
-                                    child: const Text(
-                                      'CORE',
-                                      style: TextStyle(
+                                    child: Text(
+                                      l10n?.pkgBadgeCore ?? 'CORE',
+                                      style: const TextStyle(
                                         fontSize: 10,
                                         fontWeight: FontWeight.bold,
                                         color: Colors.red,
@@ -869,7 +1254,7 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
                   ),
                   const SizedBox(height: 12),
                   Text(
-                    'Description',
+                    l10n?.pkgDetailsDescription ?? 'Description',
                     style: TextStyle(
                       fontSize: 12,
                       fontWeight: FontWeight.bold,
@@ -1158,7 +1543,7 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
                 ElevatedButton.icon(
                   onPressed: () async {
                     context.showToastInfo(
-                      'Capabilities Probe',
+                      l10n?.reprobeCapabilities ?? 'Re-probe Capabilities',
                       subtitle:
                           l10n?.pkgReProbingCapabilities ??
                           'Re-probing router capabilities...',
@@ -1577,8 +1962,10 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
                       _buildPackageList(
                         packages: filteredAvailable,
                         emptyMessage: _searchQuery.isNotEmpty
-                            ? 'No available packages matching "$_searchQuery".'
-                            : 'No repository packages available. Tap "Update lists..." to refresh feeds.',
+                            ? (l10n?.pkgAvailableNoMatching(_searchQuery) ??
+                                  'No available packages matching "$_searchQuery".')
+                            : (l10n?.pkgAvailableEmpty ??
+                                  'No repository packages available. Tap "Update lists..." to refresh feeds.'),
                         actionType: _PackageActionType.install,
                       ),
 
@@ -1586,9 +1973,18 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
                       _buildPackageList(
                         packages: filteredUpgradable,
                         emptyMessage: _searchQuery.isNotEmpty
-                            ? 'No updates matching "$_searchQuery".'
-                            : 'All packages are up to date.',
+                            ? (l10n?.pkgUpdatesNoMatching(_searchQuery) ??
+                                  'No updates matching "$_searchQuery".')
+                            : (l10n?.pkgUpdatesEmpty ??
+                                  'All packages are up to date.'),
                         actionType: _PackageActionType.upgrade,
+                        header: upgradableList.isNotEmpty
+                            ? _buildUpdatesActionHeader(
+                                upgradableList,
+                                l10n,
+                                isRpcMissing,
+                              )
+                            : null,
                       ),
                     ],
                   ),
@@ -1621,33 +2017,213 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
     );
   }
 
+  Widget _buildUpdatesActionHeader(
+    List<OpenWrtPackage> allUpdates,
+    AppLocalizations? l10n,
+    bool isRpcMissing,
+  ) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    final coreCount = allUpdates
+        .where((p) => PackageController.isCriticalPackage(p.name))
+        .length;
+    final nonCoreCount = allUpdates.length - coreCount;
+    final isBusy = _isUpdatingLists || _isBulkUpgrading;
+
+    final String subtitleText;
+    if (coreCount > 0 && nonCoreCount > 0) {
+      subtitleText =
+          l10n?.pkgUpdatesCoreSplit(nonCoreCount, coreCount) ??
+          '$nonCoreCount non-core • $coreCount core';
+    } else if (coreCount > 0 && nonCoreCount == 0) {
+      subtitleText =
+          l10n?.pkgUpdatesOnlyCoreNotice ??
+          'Only core package updates are available';
+    } else {
+      subtitleText = '';
+    }
+
+    return Card(
+      margin: EdgeInsets.zero,
+      elevation: 1,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(16),
+        side: BorderSide(
+          color: colorScheme.outlineVariant.withValues(alpha: 0.45),
+        ),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(
+                  Icons.system_update_rounded,
+                  size: 20,
+                  color: colorScheme.primary,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        l10n?.pkgUpdatesAvailableCount(allUpdates.length) ??
+                            '${allUpdates.length} update(s) available',
+                        style: const TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      if (subtitleText.isNotEmpty) ...[
+                        const SizedBox(height: 2),
+                        Text(
+                          subtitleText,
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            color: colorScheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                FilledButton(
+                  key: const Key('pkg_upgrade_except_core_btn'),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: isRpcMissing
+                        ? colorScheme.surfaceContainerHighest
+                        : null,
+                    foregroundColor: isRpcMissing
+                        ? colorScheme.onSurfaceVariant
+                        : null,
+                  ),
+                  onPressed: isBusy
+                      ? null
+                      : (isRpcMissing
+                            ? () => RpcPermissionsDialog.show(
+                                context,
+                                actionName:
+                                    l10n?.pkgBtnUpgradeExceptCore ??
+                                    'Upgrade Except Core',
+                              )
+                            : (nonCoreCount > 0
+                                  ? () => _handleUpgradeExceptCorePressed(
+                                      allUpdates,
+                                    )
+                                  : null)),
+                  child: _buildFlexibleButtonContent(
+                    isRpcMissing
+                        ? Icons.lock_outline_rounded
+                        : Icons.verified_user_outlined,
+                    '${l10n?.pkgBtnUpgradeExceptCore ?? 'Upgrade Except Core'} ($nonCoreCount)',
+                    iconColor: isRpcMissing
+                        ? LuciStatusColors.warningColor(context)
+                        : null,
+                  ),
+                ),
+                OutlinedButton(
+                  key: const Key('pkg_upgrade_all_btn'),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: isRpcMissing
+                        ? colorScheme.onSurfaceVariant
+                        : (coreCount > 0
+                              ? LuciStatusColors.warningText(context)
+                              : colorScheme.primary),
+                    side: BorderSide(
+                      color: isRpcMissing
+                          ? colorScheme.outlineVariant
+                          : (coreCount > 0
+                                ? LuciStatusColors.warningBorder(context)
+                                : colorScheme.outline),
+                    ),
+                  ),
+                  onPressed: isBusy
+                      ? null
+                      : (isRpcMissing
+                            ? () => RpcPermissionsDialog.show(
+                                context,
+                                actionName:
+                                    l10n?.pkgBtnUpgradeAll ?? 'Upgrade All',
+                              )
+                            : () => _handleUpgradeAllPressed(allUpdates)),
+                  child: _buildFlexibleButtonContent(
+                    isRpcMissing
+                        ? Icons.lock_outline_rounded
+                        : Icons.upgrade_rounded,
+                    '${l10n?.pkgBtnUpgradeAll ?? 'Upgrade All'} (${allUpdates.length})',
+                    iconColor: isRpcMissing
+                        ? LuciStatusColors.warningColor(context)
+                        : (coreCount > 0
+                              ? LuciStatusColors.warningColor(context)
+                              : null),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _buildPackageList({
     required List<OpenWrtPackage> packages,
     required String emptyMessage,
     required _PackageActionType actionType,
+    Widget? header,
   }) {
     if (packages.isEmpty) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24.0),
-          child: Text(
-            emptyMessage,
-            textAlign: TextAlign.center,
-            style: TextStyle(
-              color: Theme.of(context).colorScheme.onSurfaceVariant,
-              fontSize: 13,
+      return Column(
+        children: [
+          if (header != null)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+              child: header,
+            ),
+          Expanded(
+            child: Center(
+              child: Padding(
+                padding: const EdgeInsets.all(24.0),
+                child: Text(
+                  emptyMessage,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    fontSize: 13,
+                  ),
+                ),
+              ),
             ),
           ),
-        ),
+        ],
       );
     }
 
+    final hasHeader = header != null;
     return ListView.builder(
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 80),
-      itemCount: packages.length,
+      itemCount: packages.length + (hasHeader ? 1 : 0),
       itemBuilder: (context, index) {
-        final pkg = packages[index];
-        return _buildPackageItem(pkg, actionType);
+        if (hasHeader) {
+          if (index == 0) {
+            return Padding(
+              padding: const EdgeInsets.only(bottom: 12),
+              child: header,
+            );
+          }
+          return _buildPackageItem(packages[index - 1], actionType);
+        }
+        return _buildPackageItem(packages[index], actionType);
       },
     );
   }
@@ -1872,9 +2448,9 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
                               color: Colors.red.withValues(alpha: 0.1),
                               borderRadius: BorderRadius.circular(4),
                             ),
-                            child: const Text(
-                              'CORE',
-                              style: TextStyle(
+                            child: Text(
+                              l10n?.pkgBadgeCore ?? 'CORE',
+                              style: const TextStyle(
                                 fontSize: 9,
                                 fontWeight: FontWeight.bold,
                                 color: Colors.red,
@@ -1911,3 +2487,655 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
 }
 
 enum _PackageActionType { install, uninstall, upgrade }
+
+enum _CoreUpgradeChoice { nonCoreOnly, allAnyway }
+
+Widget _buildFlexibleButtonContent(
+  IconData icon,
+  String label, {
+  Color? iconColor,
+}) {
+  return Row(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      Icon(icon, size: 17, color: iconColor),
+      const SizedBox(width: 8),
+      Flexible(child: Text(label, softWrap: true)),
+    ],
+  );
+}
+
+/// Self-contained modal dialog driving bulk package upgrades with a bounded,
+/// collapsible live console output stream and an error-resilient final summary.
+class _BulkUpgradeProgressDialog extends StatefulWidget {
+  final int totalPackages;
+  final Future<PackageBulkUpgradeProgress> Function({
+    required bool Function() isCancelled,
+    required void Function(PackageBulkUpgradeProgress progress) onProgress,
+  })
+  runUpgrade;
+
+  const _BulkUpgradeProgressDialog({
+    required this.totalPackages,
+    required this.runUpgrade,
+  });
+
+  @override
+  State<_BulkUpgradeProgressDialog> createState() =>
+      _BulkUpgradeProgressDialogState();
+}
+
+class _BulkUpgradeProgressDialogState
+    extends State<_BulkUpgradeProgressDialog> {
+  final ScrollController _consoleScrollController = ScrollController();
+  late PackageBulkUpgradeProgress _progress;
+  bool _consoleExpanded = false;
+  bool _cancelRequested = false;
+  bool _userScrolledConsoleUp = false;
+  bool _disposed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _progress = PackageBulkUpgradeProgress(
+      totalCount: widget.totalPackages,
+      completedCount: 0,
+      currentIndex: 0,
+    );
+    Future.microtask(_start);
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _consoleScrollController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _start() async {
+    if (_disposed || !mounted) return;
+    try {
+      final result = await widget.runUpgrade(
+        isCancelled: () => _cancelRequested || _disposed,
+        onProgress: _handleProgress,
+      );
+      if (!_disposed && mounted) {
+        setState(() {
+          _progress = result;
+        });
+        _scrollConsoleToBottom();
+      }
+    } catch (e) {
+      if (!_disposed && mounted) {
+        final l10n = AppLocalizations.of(context);
+        setState(() {
+          _progress = PackageBulkUpgradeProgress(
+            totalCount: _progress.totalCount,
+            completedCount: _progress.completedCount,
+            currentIndex: _progress.currentIndex,
+            consoleOutput: '${_progress.consoleOutput}\n[ERROR] $e'.trimLeft(),
+            itemResults: _progress.itemResults,
+            isFinished: true,
+            stoppedDueToFatalError: true,
+          );
+        });
+        if (context.mounted) {
+          context.showToastError(
+            l10n?.pkgUpgradeSummaryWithErrors ?? 'Completed with Errors',
+            subtitle: e.toString(),
+          );
+        }
+      }
+    }
+  }
+
+  void _handleProgress(PackageBulkUpgradeProgress progress) {
+    if (_disposed || !mounted) return;
+    setState(() {
+      _progress = progress;
+    });
+    _scrollConsoleToBottom();
+  }
+
+  void _scrollConsoleToBottom() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_disposed ||
+          !mounted ||
+          !_consoleExpanded ||
+          _userScrolledConsoleUp ||
+          !_consoleScrollController.hasClients) {
+        return;
+      }
+      try {
+        _consoleScrollController.jumpTo(
+          _consoleScrollController.position.maxScrollExtent,
+        );
+      } catch (_) {}
+    });
+  }
+
+  void _requestStop() {
+    if (_disposed || !mounted || _cancelRequested || _progress.isFinished) {
+      return;
+    }
+    setState(() {
+      _cancelRequested = true;
+    });
+  }
+
+  void _copyConsoleLog() {
+    final text = _progress.consoleOutput.trim();
+    if (text.isEmpty) return;
+    Clipboard.setData(ClipboardData(text: text));
+    final l10n = AppLocalizations.of(context);
+    context.showToastSuccess(
+      l10n?.pkgLogCopiedToast ?? 'Log copied to clipboard',
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    final screenHeight = MediaQuery.sizeOf(context).height;
+
+    final isFinished = _progress.isFinished;
+    final hasFailures = _progress.failedCount > 0;
+    final wasStopped = _progress.isCancelled && !hasFailures;
+
+    final IconData headerIcon;
+    final Color headerColor;
+    final String headerTitle;
+    if (!isFinished) {
+      headerIcon = Icons.system_update_alt_rounded;
+      headerColor = colorScheme.primary;
+      headerTitle = l10n?.pkgUpgradeProgressTitle ?? 'Upgrading Packages';
+    } else if (hasFailures || _progress.stoppedDueToFatalError) {
+      headerIcon = Icons.error_outline_rounded;
+      headerColor = colorScheme.error;
+      headerTitle =
+          l10n?.pkgUpgradeSummaryWithErrors ?? 'Completed with Errors';
+    } else if (wasStopped) {
+      headerIcon = Icons.pause_circle_outline_rounded;
+      headerColor = LuciStatusColors.warningColor(context);
+      headerTitle = l10n?.pkgUpgradeSummaryStopped ?? 'Upgrade Stopped';
+    } else {
+      headerIcon = Icons.check_circle_outline_rounded;
+      headerColor = LuciStatusColors.connectedColor(context);
+      headerTitle =
+          l10n?.pkgUpgradeSummaryAllSuccess ?? 'All Upgrades Completed';
+    }
+
+    final String subtitleText;
+    if (!isFinished) {
+      if (_cancelRequested || _progress.isStopping) {
+        subtitleText =
+            l10n?.pkgUpgradeStoppingStatus ??
+            'Stopping after current package...';
+      } else if (_progress.currentPackage != null) {
+        subtitleText =
+            l10n?.pkgUpgradeStepStatus(
+              _progress.currentIndex,
+              _progress.totalCount,
+              _progress.currentPackage!.name,
+            ) ??
+            'Upgrading ${_progress.currentIndex} of ${_progress.totalCount}: ${_progress.currentPackage!.name}';
+      } else {
+        subtitleText = '${_progress.completedCount} / ${_progress.totalCount}';
+      }
+    } else {
+      subtitleText = '${_progress.completedCount} / ${_progress.totalCount}';
+    }
+
+    return PopScope(
+      canPop: isFinished,
+      child: Dialog(
+        insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxWidth: 460,
+            maxHeight: screenHeight * 0.85,
+          ),
+          child: Padding(
+            padding: const EdgeInsets.all(20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    if (!isFinished)
+                      SizedBox(
+                        width: 22,
+                        height: 22,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2.5,
+                          color: colorScheme.primary,
+                        ),
+                      )
+                    else
+                      Icon(headerIcon, size: 24, color: headerColor),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            headerTitle,
+                            style: theme.textTheme.titleMedium?.copyWith(
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            subtitleText,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(4),
+                  child: LinearProgressIndicator(
+                    value: _progress.totalCount > 0
+                        ? _progress.progressFraction
+                        : (isFinished ? 1.0 : null),
+                    minHeight: 6,
+                    backgroundColor: colorScheme.surfaceContainerHighest,
+                    color: hasFailures
+                        ? colorScheme.error
+                        : colorScheme.primary,
+                  ),
+                ),
+                if (isFinished) ...[
+                  const SizedBox(height: 10),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: [
+                      _buildStatBadge(
+                        label:
+                            l10n?.pkgUpgradeStatUpgraded(
+                              _progress.succeededCount,
+                            ) ??
+                            '${_progress.succeededCount} Upgraded',
+                        bgColor: LuciStatusColors.successBg(context),
+                        borderColor: LuciStatusColors.successBorder(context),
+                        textColor: LuciStatusColors.successText(context),
+                      ),
+                      if (_progress.failedCount > 0)
+                        _buildStatBadge(
+                          label:
+                              l10n?.pkgUpgradeStatFailed(
+                                _progress.failedCount,
+                              ) ??
+                              '${_progress.failedCount} Failed',
+                          bgColor: colorScheme.errorContainer,
+                          borderColor: colorScheme.error.withValues(alpha: 0.4),
+                          textColor: colorScheme.onErrorContainer,
+                        ),
+                      if (_progress.skippedCount > 0)
+                        _buildStatBadge(
+                          label:
+                              l10n?.pkgUpgradeStatSkipped(
+                                _progress.skippedCount,
+                              ) ??
+                              '${_progress.skippedCount} Skipped',
+                          bgColor: LuciStatusColors.warningBg(context),
+                          borderColor: LuciStatusColors.warningBorder(context),
+                          textColor: LuciStatusColors.warningText(context),
+                        ),
+                    ],
+                  ),
+                ],
+                const SizedBox(height: 12),
+                Flexible(
+                  child: SingleChildScrollView(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        if (isFinished &&
+                            _progress.hasStorageOrMemoryIssue) ...[
+                          Container(
+                            margin: const EdgeInsets.only(bottom: 10),
+                            padding: const EdgeInsets.all(10),
+                            decoration: BoxDecoration(
+                              color: LuciStatusColors.warningBg(context),
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(
+                                color: LuciStatusColors.warningBorder(context),
+                              ),
+                            ),
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Icon(
+                                  Icons.warning_amber_rounded,
+                                  size: 18,
+                                  color: LuciStatusColors.warningColor(context),
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                    l10n?.pkgUpgradeStorageOrMemNotice ??
+                                        'Stopped early because router storage is full, read-only, or out of memory.',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      height: 1.35,
+                                      color: LuciStatusColors.warningText(
+                                        context,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                        if (isFinished && _progress.failedItems.isNotEmpty) ...[
+                          Text(
+                            l10n?.pkgUpgradeFailedListTitle ??
+                                'Failed Packages',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.bold,
+                              color: LuciStatusColors.errorText(context),
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          ..._progress.failedItems.map(
+                            (item) => Container(
+                              margin: const EdgeInsets.only(bottom: 6),
+                              padding: const EdgeInsets.all(10),
+                              decoration: BoxDecoration(
+                                color: LuciStatusColors.errorBg(context),
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border.all(
+                                  color: LuciStatusColors.errorBorder(context),
+                                ),
+                              ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Row(
+                                    children: [
+                                      Expanded(
+                                        child: Text(
+                                          item.package.name,
+                                          style: TextStyle(
+                                            fontSize: 12.5,
+                                            fontWeight: FontWeight.bold,
+                                            color: LuciStatusColors.errorText(
+                                              context,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                      if (item.exitCode != null)
+                                        Text(
+                                          'exit ${item.exitCode}',
+                                          style: TextStyle(
+                                            fontSize: 10.5,
+                                            fontWeight: FontWeight.w600,
+                                            color: LuciStatusColors.errorText(
+                                              context,
+                                            ),
+                                          ),
+                                        ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    item.errorMessage ??
+                                        (l10n?.pkgUpgradeFailedDefault ??
+                                            'Upgrade failed'),
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      color: colorScheme.onSurface,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                        ],
+                        Container(
+                          decoration: BoxDecoration(
+                            color: colorScheme.surfaceContainerLow,
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(
+                              color: colorScheme.outlineVariant.withValues(
+                                alpha: 0.5,
+                              ),
+                            ),
+                          ),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Semantics(
+                                button: true,
+                                expanded: _consoleExpanded,
+                                child: InkWell(
+                                  key: const Key('pkg_upgrade_console_toggle'),
+                                  borderRadius: BorderRadius.circular(12),
+                                  onTap: () {
+                                    setState(() {
+                                      _consoleExpanded = !_consoleExpanded;
+                                      if (_consoleExpanded) {
+                                        _userScrolledConsoleUp = false;
+                                      }
+                                    });
+                                    if (_consoleExpanded) {
+                                      _scrollConsoleToBottom();
+                                    }
+                                  },
+                                  child: ConstrainedBox(
+                                    constraints: const BoxConstraints(
+                                      minHeight: 48,
+                                    ),
+                                    child: Padding(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 12,
+                                        vertical: 8,
+                                      ),
+                                      child: Row(
+                                        children: [
+                                          Icon(
+                                            Icons.terminal_rounded,
+                                            size: 16,
+                                            color: colorScheme.primary,
+                                          ),
+                                          const SizedBox(width: 8),
+                                          Expanded(
+                                            child: Text(
+                                              l10n?.pkgUpgradeConsoleTitle ??
+                                                  'Console Output',
+                                              style: const TextStyle(
+                                                fontSize: 12.5,
+                                                fontWeight: FontWeight.w600,
+                                              ),
+                                            ),
+                                          ),
+                                          Icon(
+                                            _consoleExpanded
+                                                ? Icons.expand_less_rounded
+                                                : Icons.expand_more_rounded,
+                                            size: 20,
+                                            color: colorScheme.onSurfaceVariant,
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              if (_consoleExpanded)
+                                Padding(
+                                  padding: const EdgeInsets.fromLTRB(
+                                    10,
+                                    0,
+                                    10,
+                                    10,
+                                  ),
+                                  child: Container(
+                                    height: math.min(
+                                      200.0,
+                                      math.max(96.0, screenHeight * 0.28),
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: const Color(0xFF111318),
+                                      borderRadius: BorderRadius.circular(8),
+                                    ),
+                                    child: Theme(
+                                      data: theme.copyWith(
+                                        scrollbarTheme: ScrollbarThemeData(
+                                          thumbColor: WidgetStatePropertyAll(
+                                            const Color(
+                                              0xFF8B949E,
+                                            ).withValues(alpha: 0.75),
+                                          ),
+                                          radius: const Radius.circular(4),
+                                          thickness:
+                                              const WidgetStatePropertyAll(5),
+                                        ),
+                                      ),
+                                      child: Scrollbar(
+                                        controller: _consoleScrollController,
+                                        thumbVisibility: true,
+                                        interactive: true,
+                                        child: NotificationListener<ScrollNotification>(
+                                          onNotification: (notification) {
+                                            if (notification
+                                                    is ScrollUpdateNotification &&
+                                                notification.metrics.axis ==
+                                                    Axis.vertical) {
+                                              final metrics =
+                                                  notification.metrics;
+                                              final atBottom =
+                                                  metrics.pixels >=
+                                                  metrics.maxScrollExtent - 16;
+                                              _userScrolledConsoleUp =
+                                                  !atBottom;
+                                            }
+                                            return false;
+                                          },
+                                          child: SingleChildScrollView(
+                                            key: const Key(
+                                              'pkg_upgrade_console_scroll',
+                                            ),
+                                            controller:
+                                                _consoleScrollController,
+                                            primary: false,
+                                            physics:
+                                                const ClampingScrollPhysics(),
+                                            padding: const EdgeInsets.all(10),
+                                            child: SizedBox(
+                                              width: double.infinity,
+                                              child: SelectionArea(
+                                                child: Text(
+                                                  _progress
+                                                          .consoleOutput
+                                                          .isNotEmpty
+                                                      ? _progress.consoleOutput
+                                                      : '# ${l10n?.pkgUpgradeConsoleInitializing ?? 'Initializing...'}',
+                                                  softWrap: true,
+                                                  style: const TextStyle(
+                                                    fontFamily: 'monospace',
+                                                    fontSize: 11.5,
+                                                    height: 1.4,
+                                                    color: Color(0xFFE6EDF3),
+                                                  ),
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 14),
+                Wrap(
+                  alignment: WrapAlignment.end,
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    if (!isFinished)
+                      OutlinedButton.icon(
+                        key: const Key('pkg_upgrade_stop_btn'),
+                        onPressed: _cancelRequested ? null : _requestStop,
+                        icon: const Icon(Icons.stop_circle_outlined, size: 17),
+                        label: Text(
+                          _cancelRequested
+                              ? (l10n?.pkgBtnStopping ?? 'Stopping...')
+                              : (l10n?.pkgBtnStopUpgrade ?? 'Stop'),
+                        ),
+                      )
+                    else ...[
+                      if (_progress.consoleOutput.trim().isNotEmpty)
+                        TextButton.icon(
+                          key: const Key('pkg_upgrade_copy_log_btn'),
+                          onPressed: _copyConsoleLog,
+                          icon: const Icon(Icons.copy_rounded, size: 16),
+                          label: Text(l10n?.pkgBtnCopyLog ?? 'Copy Log'),
+                        ),
+                      FilledButton(
+                        key: const Key('pkg_upgrade_done_btn'),
+                        onPressed: () => Navigator.of(context).pop(_progress),
+                        child: Text(l10n?.pkgBtnDone ?? 'Done'),
+                      ),
+                    ],
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildStatBadge({
+    required String label,
+    required Color bgColor,
+    required Color borderColor,
+    required Color textColor,
+  }) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+      decoration: BoxDecoration(
+        color: bgColor,
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(color: borderColor),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(
+          fontSize: 11.5,
+          fontWeight: FontWeight.w700,
+          color: textColor,
+        ),
+      ),
+    );
+  }
+}

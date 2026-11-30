@@ -50,6 +50,26 @@ class LuciColors {
   /// Upload / Transmit (TX) throughput color harmonized with active theme
   static Color txColor(BuildContext context) =>
       tx.harmonizeWith(Theme.of(context).colorScheme.primary);
+
+  /// Brightness-aware Download / Receive (RX) throughput color calibrated for
+  /// WCAG AA contrast across light and dark card surfaces.
+  static Color accessibleRx(BuildContext context) {
+    final theme = Theme.of(context);
+    final base = theme.brightness == Brightness.dark
+        ? const Color(0xFFFB923C)
+        : const Color(0xFFC2410C);
+    return base.harmonizeWith(theme.colorScheme.primary);
+  }
+
+  /// Brightness-aware Upload / Transmit (TX) throughput color calibrated for
+  /// WCAG AA contrast across light and dark card surfaces.
+  static Color accessibleTx(BuildContext context) {
+    final theme = Theme.of(context);
+    final base = theme.brightness == Brightness.dark
+        ? const Color(0xFF60A5FA)
+        : const Color(0xFF1D4ED8);
+    return base.harmonizeWith(theme.colorScheme.primary);
+  }
 }
 
 /// Semantic status colors calibrated for WCAG AA contrast on dark surfaces.

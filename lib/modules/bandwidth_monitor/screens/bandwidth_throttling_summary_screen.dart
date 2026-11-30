@@ -11,6 +11,7 @@ import 'package:yet_another_luci_app/widgets/client_speed_limit_dialog.dart';
 import 'package:yet_another_luci_app/widgets/luci_app_bar.dart';
 import 'package:yet_another_luci_app/widgets/luci_refresh_components.dart';
 import 'package:yet_another_luci_app/widgets/luci_toast.dart';
+import 'package:yet_another_luci_app/widgets/throttling_preflight_helper.dart';
 
 /// Summary screen displaying all clients with active speed throttling
 /// for the currently selected router profile.
@@ -27,6 +28,7 @@ class BandwidthThrottlingSummaryScreen extends ConsumerStatefulWidget {
 class _BandwidthThrottlingSummaryScreenState
     extends ConsumerState<BandwidthThrottlingSummaryScreen> {
   late Future<List<Map<String, dynamic>>> _throttledFuture;
+  BandwidthThrottlingPrerequisites? _prereqs;
   bool _isProcessing = false;
 
   String? get _effectiveRouterId =>
@@ -38,13 +40,76 @@ class _BandwidthThrottlingSummaryScreenState
     _refresh();
   }
 
-  void _refresh([String? targetRouterId]) {
+  void _refresh([String? targetRouterId, bool forceRefreshPrereqs = false]) {
     final appState = ref.read(appStateProvider);
     final rKey =
         targetRouterId ?? widget.routerId ?? appState.selectedRouter?.id;
     setState(() {
       _throttledFuture = appState.fetchThrottledClients(routerId: rKey);
     });
+    appState
+        .checkBandwidthThrottlingPrerequisites(
+          routerId: rKey,
+          forceRefresh: forceRefreshPrereqs,
+        )
+        .then((res) {
+          if (mounted) {
+            setState(() => _prereqs = res);
+          }
+        });
+  }
+
+  Future<void> _handleInstallPackages() async {
+    final appState = ref.read(appStateProvider);
+    final rKey = _effectiveRouterId;
+    final current =
+        appState.getCachedThrottlingPrerequisites(routerId: rKey) ?? _prereqs;
+    if (_isProcessing || current == null) return;
+
+    setState(() => _isProcessing = true);
+    final installed = await showThrottlingPackageInstallFlow(
+      context,
+      appState,
+      current,
+      routerId: rKey,
+    );
+    if (installed && mounted) {
+      await appState.reapplyClientSpeedLimits(
+        routerId: rKey,
+        context: mounted ? context : null,
+      );
+      if (mounted) {
+        _refresh(rKey, false);
+      }
+    }
+    if (mounted) {
+      setState(() => _isProcessing = false);
+    }
+  }
+
+  Future<void> _handleDisableOffloading() async {
+    if (_isProcessing) return;
+    final appState = ref.read(appStateProvider);
+    final rKey = _effectiveRouterId;
+    setState(() => _isProcessing = true);
+
+    final disabled = await disableThrottlingFlowOffloading(
+      context,
+      appState,
+      routerId: rKey,
+    );
+    if (disabled && mounted) {
+      await appState.reapplyClientSpeedLimits(
+        routerId: rKey,
+        context: mounted ? context : null,
+      );
+      if (mounted) {
+        _refresh(rKey, false);
+      }
+    }
+    if (mounted) {
+      setState(() => _isProcessing = false);
+    }
   }
 
   Future<void> _removeLimit(String mac, String displayName) async {
@@ -103,6 +168,7 @@ class _BandwidthThrottlingSummaryScreenState
         context.showToastError(
           postL10n?.bandwidthThrottlingRemoveFailed ??
               'Failed to remove speed limit',
+          subtitle: appState.lastSpeedLimitError,
         );
       }
     }
@@ -253,6 +319,20 @@ class _BandwidthThrottlingSummaryScreenState
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
     final router = ref.watch(appStateProvider.select((s) => s.selectedRouter));
+    final effectivePrereqs =
+        ref.watch(
+          appStateProvider.select(
+            (s) => s.getCachedThrottlingPrerequisites(
+              routerId: _effectiveRouterId,
+            ),
+          ),
+        ) ??
+        _prereqs;
+    final hasPrereqBanners =
+        effectivePrereqs != null &&
+        !effectivePrereqs.probeFailed &&
+        (effectivePrereqs.hasMissingRequiredPackages ||
+            effectivePrereqs.hasAnyFlowOffloading);
 
     ref.listen<String?>(appStateProvider.select((s) => s.selectedRouter?.id), (
       prev,
@@ -305,12 +385,12 @@ class _BandwidthThrottlingSummaryScreenState
           IconButton(
             icon: const Icon(Icons.refresh_rounded),
             tooltip: l10n?.actionRefresh ?? 'Refresh',
-            onPressed: _refresh,
+            onPressed: () => _refresh(null, true),
           ),
         ],
       ),
       body: LuciPullToRefresh(
-        onRefresh: () async => _refresh(),
+        onRefresh: () async => _refresh(null, true),
         child: FutureBuilder<List<Map<String, dynamic>>>(
           future: _throttledFuture,
           builder: (context, snapshot) {
@@ -321,12 +401,40 @@ class _BandwidthThrottlingSummaryScreenState
             final items = snapshot.data ?? [];
 
             if (items.isEmpty) {
+              if (hasPrereqBanners) {
+                return SingleChildScrollView(
+                  physics: const AlwaysScrollableScrollPhysics(),
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      ThrottlingPreflightBanners(
+                        prerequisites: effectivePrereqs,
+                        isBusy: _isProcessing,
+                        onInstallPackages: _handleInstallPackages,
+                        onDisableOffloading: _handleDisableOffloading,
+                      ),
+                      const SizedBox(height: 24),
+                      _buildEmptyState(context, router),
+                    ],
+                  ),
+                );
+              }
               return _buildEmptyState(context, router);
             }
 
             return ListView(
               padding: const EdgeInsets.all(16),
               children: [
+                if (hasPrereqBanners) ...[
+                  ThrottlingPreflightBanners(
+                    prerequisites: effectivePrereqs,
+                    isBusy: _isProcessing,
+                    onInstallPackages: _handleInstallPackages,
+                    onDisableOffloading: _handleDisableOffloading,
+                  ),
+                  const SizedBox(height: 12),
+                ],
                 _buildHeaderSummaryCard(context, items),
                 const SizedBox(height: 16),
                 Text(

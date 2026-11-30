@@ -9,6 +9,7 @@ import 'package:yet_another_luci_app/models/router.dart' as model;
 import 'package:yet_another_luci_app/services/router_service.dart';
 import 'package:yet_another_luci_app/widgets/luci_app_bar.dart';
 import 'package:yet_another_luci_app/widgets/luci_toast.dart';
+import 'package:yet_another_luci_app/widgets/router_discovery_sheet.dart';
 import 'package:yet_another_luci_app/utils/url_parser.dart';
 import 'package:yet_another_luci_app/utils/os_platform_integration.dart';
 import 'package:yet_another_luci_app/utils/logger.dart';
@@ -438,13 +439,35 @@ class _ManageRoutersScreenState extends ConsumerState<ManageRoutersScreen> {
     }
   }
 
-  Future<void> _showAddRouterDialog(
+  Future<void> _openRouterDiscovery(
     BuildContext context,
     AppState appState,
   ) async {
+    final discovered = await RouterDiscoverySheet.show(context);
+    if (discovered == null || !context.mounted) return;
+    final initialName =
+        (discovered.label != null &&
+            discovered.label!.isNotEmpty &&
+            discovered.label != 'OpenWrt / LuCI')
+        ? discovered.label
+        : null;
+    await _showAddRouterDialog(
+      context,
+      appState,
+      initialAddress: discovered.formattedAddress,
+      initialName: initialName,
+    );
+  }
+
+  Future<void> _showAddRouterDialog(
+    BuildContext context,
+    AppState appState, {
+    String? initialAddress,
+    String? initialName,
+  }) async {
     final l10n = AppLocalizations.of(context);
-    final nameController = TextEditingController();
-    final ipController = TextEditingController();
+    final nameController = TextEditingController(text: initialName ?? '');
+    final ipController = TextEditingController(text: initialAddress ?? '');
     final userController = TextEditingController(text: 'root');
     final passController = TextEditingController();
     final formKey = GlobalKey<FormState>();
@@ -791,6 +814,12 @@ class _ManageRoutersScreenState extends ConsumerState<ManageRoutersScreen> {
         actions: [
           if (!appState.reviewerModeEnabled) ...[
             IconButton(
+              key: const ValueKey('manage_routers_find_btn'),
+              icon: const Icon(Icons.wifi_find_rounded),
+              tooltip: l10n?.discoverRoutersTitle ?? 'Find Routers on Network',
+              onPressed: () => _openRouterDiscovery(context, appState),
+            ),
+            IconButton(
               icon: const Icon(Icons.file_download_outlined),
               tooltip:
                   l10n?.manageRouterImportTooltip ??
@@ -948,6 +977,36 @@ class _ManageRoutersScreenState extends ConsumerState<ManageRoutersScreen> {
                                       _importProfiles(context, appState),
                                 ),
                               ),
+                              if (!appState.reviewerModeEnabled) ...[
+                                const SizedBox(height: 12),
+                                SizedBox(
+                                  width: double.infinity,
+                                  child: OutlinedButton.icon(
+                                    key: const ValueKey(
+                                      'manage_routers_empty_find_btn',
+                                    ),
+                                    icon: const Icon(
+                                      Icons.wifi_find_rounded,
+                                      size: 20,
+                                    ),
+                                    label: Text(
+                                      l10n?.discoverRoutersTitle ??
+                                          'Find Routers on Network',
+                                    ),
+                                    style: OutlinedButton.styleFrom(
+                                      padding: const EdgeInsets.symmetric(
+                                        vertical: 14,
+                                        horizontal: 20,
+                                      ),
+                                      shape: RoundedRectangleBorder(
+                                        borderRadius: BorderRadius.circular(12),
+                                      ),
+                                    ),
+                                    onPressed: () =>
+                                        _openRouterDiscovery(context, appState),
+                                  ),
+                                ),
+                              ],
                             ],
                           ),
                         ),
@@ -1148,6 +1207,41 @@ class _ManageRoutersScreenState extends ConsumerState<ManageRoutersScreen> {
                             ),
                           ),
                         ),
+                        if (!appState.reviewerModeEnabled) ...[
+                          const SizedBox(height: 12),
+                          Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 16.0,
+                            ),
+                            child: SizedBox(
+                              width: double.infinity,
+                              child: OutlinedButton.icon(
+                                key: const ValueKey(
+                                  'manage_routers_list_find_btn',
+                                ),
+                                icon: const Icon(
+                                  Icons.wifi_find_rounded,
+                                  size: 20,
+                                ),
+                                label: Text(
+                                  l10n?.discoverRoutersTitle ??
+                                      'Find Routers on Network',
+                                ),
+                                style: OutlinedButton.styleFrom(
+                                  padding: const EdgeInsets.symmetric(
+                                    vertical: 14,
+                                    horizontal: 20,
+                                  ),
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(12),
+                                  ),
+                                ),
+                                onPressed: () =>
+                                    _openRouterDiscovery(context, appState),
+                              ),
+                            ),
+                          ),
+                        ],
                         if (routers.isNotEmpty) ...[
                           const SizedBox(height: 12),
                           Padding(

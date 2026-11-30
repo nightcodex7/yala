@@ -109,6 +109,7 @@ void main() {
 
   tearDown(() {
     appState.clearFreeDiskSpaceForTesting();
+    appState.setFlowOffloadingProbeForTesting(null);
   });
 
   group('FirewallSecurityScreen Simple UX Tests', () {
@@ -893,6 +894,168 @@ void main() {
         // STAGED badge appears
         expect(find.text('STAGED'), findsOneWidget);
         expect(find.textContaining('Original: ENABLED'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      '16. Flow Offloading card reflects router-specific MediaTek wired-only PPE, WED disabled, residual PPE flows, and yala-qos/nlbwmon impacts without false SQM notice',
+      (tester) async {
+        final uci = _buildSampleUciFirewall();
+        appState.setDashboardDataForTesting({
+          'uciFirewallConfig': uci,
+          'initScripts': {'firewall': {}, 'nlbwmon': {}, 'yala-qos': {}},
+          'services': {'nlbwmon': {}, 'yala-qos': {}},
+          'sqm': <String, dynamic>{},
+          'networkDevices': {
+            'eth0': {'devtype': 'ethernet', 'hw-tc-offload': true},
+            'wan': {'devtype': 'dsa', 'hw-tc-offload': true},
+            'lan1': {'devtype': 'dsa', 'hw-tc-offload': true},
+            'tailscale0': {
+              'devtype': 'none',
+              'hw-tc-offload': false,
+              'up': true,
+            },
+          },
+          'wireless': {'radio0': {}},
+          'tailscale': {'configured': true, 'running': true},
+        });
+        appState.setCapabilitiesForTesting(RouterCapabilities.mock());
+        appState.setFlowOffloadingProbeForTesting(
+          const FlowOffloadingRuntimeProbe(
+            luciOffloadingSupported: true,
+            hasPpeDebugfs: true,
+            hasHwOffloadModule: true,
+            wedEnabled: false,
+            flowtablePresent: false,
+            flowtableHwFlagActive: false,
+            residualHwBoundFlows: 2,
+            probeRestricted: false,
+          ),
+        );
+
+        await tester.pumpWidget(
+          _wrapWidget(
+            overrides: [appStateProvider.overrideWith((ref) => appState)],
+            child: const FirewallSecurityScreen(),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.scrollUntilVisible(
+          find.text('Routing & Flow Offloading'),
+          120.0,
+        );
+        await tester.scrollUntilVisible(
+          find.textContaining('MediaTek WED is disabled'),
+          80.0,
+        );
+
+        expect(
+          find.textContaining(
+            'Hardware offload supported on wired Ethernet ports only.',
+          ),
+          findsOneWidget,
+        );
+        expect(find.textContaining('MediaTek WED is disabled'), findsOneWidget);
+        expect(
+          find.textContaining(
+            'VPN/tunnel traffic (tailscale0) stays on software path.',
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.textContaining('2 existing flow(s) remain hardware-bound'),
+          findsOneWidget,
+        );
+
+        // Toggle Software and Hardware Flow Offloading ON
+        final switches = find.byType(Switch);
+        await tester.ensureVisible(switches.at(0));
+        await tester.tap(switches.at(0));
+        await tester.pumpAndSettle();
+        await tester.ensureVisible(switches.at(1));
+        await tester.tap(switches.at(1));
+        await tester.pumpAndSettle();
+
+        await tester.scrollUntilVisible(
+          find.textContaining('Per-client Bandwidth Throttling (yala-qos)'),
+          80.0,
+        );
+
+        expect(
+          find.textContaining(
+            'Per-client Bandwidth Throttling (yala-qos) is bypassed',
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.textContaining('Bandwidth statistics (nlbwmon) may undercount'),
+          findsOneWidget,
+        );
+        // SQM is NOT installed on this router, so no SQM bullet is shown
+        expect(find.textContaining('SQM shaping cannot control'), findsNothing);
+        expect(find.textContaining('residual'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      '17. Flow Offloading card reports unsupported hardware engine accurately and distinguishes SW vs HW impact header',
+      (tester) async {
+        final uci = _buildSampleUciFirewall();
+        appState.setDashboardDataForTesting({
+          'uciFirewallConfig': uci,
+          'initScripts': {'firewall': {}},
+          'networkDevices': {
+            'eth0': {'devtype': 'ethernet', 'hw-tc-offload': false},
+            'wan': {'devtype': 'dsa', 'hw-tc-offload': true},
+          },
+        });
+        appState.setCapabilitiesForTesting(RouterCapabilities.mock());
+        appState.setFlowOffloadingProbeForTesting(
+          const FlowOffloadingRuntimeProbe(
+            luciOffloadingSupported: true,
+            hasPpeDebugfs: false,
+            hasHwOffloadModule: true,
+          ),
+        );
+
+        await tester.pumpWidget(
+          _wrapWidget(
+            overrides: [appStateProvider.overrideWith((ref) => appState)],
+            child: const FirewallSecurityScreen(),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.scrollUntilVisible(
+          find.textContaining('No chipset hardware offload engine detected'),
+          120.0,
+        );
+        expect(
+          find.textContaining('No chipset hardware offload engine detected'),
+          findsOneWidget,
+        );
+
+        // Turn Software Flow Offloading ON (Hardware stays OFF)
+        final switches = find.byType(Switch);
+        await tester.ensureVisible(switches.at(0));
+        await tester.tap(switches.at(0));
+        await tester.pumpAndSettle();
+
+        await tester.scrollUntilVisible(
+          find.textContaining('Software flow offloading skips netfilter'),
+          80.0,
+        );
+        expect(
+          find.textContaining('Software flow offloading skips netfilter'),
+          findsOneWidget,
+        );
+        expect(
+          find.textContaining(
+            'Hardware flow offloading bypasses Linux netfilter',
+          ),
+          findsNothing,
+        );
       },
     );
   });

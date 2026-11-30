@@ -397,16 +397,31 @@ class NetworkConfigCollector {
     final hasMgmtApi = caps != null ? !caps.probeFailed : true;
     final hasFileExec = caps?.hasFileExec ?? true;
     final hasUci = caps?.hasUciWriteAccess ?? true;
+    final hasPing =
+        (caps?.canExecCommand('/bin/ping') == true) ||
+        (caps?.canExecCommand('/usr/bin/ping') == true) ||
+        hasFileExec;
+    final hasPing6 =
+        ((caps?.canExecCommand('/bin/ping6') == true) ||
+            (caps?.canExecCommand('/usr/bin/ping6') == true) ||
+            hasFileExec) &&
+        isIpv6Configured;
+    final hasNslookup =
+        (caps?.canExecCommand('/usr/bin/nslookup') == true) || hasFileExec;
+    final hasIpRoute =
+        (caps?.canExecCommand('/sbin/ip') == true) || hasFileExec;
+    final hasIpNeigh =
+        (caps?.canExecCommand('/sbin/ip') == true) || hasFileExec;
 
     final diagCaps = DiagnosticCapabilities(
       hasManagementApi: hasMgmtApi,
       hasFileExec: hasFileExec,
       hasUci: hasUci,
-      hasPing: hasFileExec, // rpcd file.exec enables /bin/ping
-      hasPing6: hasFileExec && isIpv6Configured,
-      hasNslookup: hasFileExec,
-      hasIpRoute: hasFileExec,
-      hasIpNeigh: hasFileExec,
+      hasPing: hasPing,
+      hasPing6: hasPing6,
+      hasNslookup: hasNslookup,
+      hasIpRoute: hasIpRoute,
+      hasIpNeigh: hasIpNeigh,
       hasWgetOrCurl: false, // will be discovered or tested safely
       isIpv6Configured: isIpv6Configured,
       activeWanInterface: primaryUplink?.name,

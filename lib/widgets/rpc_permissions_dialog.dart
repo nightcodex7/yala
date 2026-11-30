@@ -6,7 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:yet_another_luci_app/design/luci_design_system.dart';
 import 'package:yet_another_luci_app/l10n/app_localizations.dart';
-import 'package:yet_another_luci_app/models/router_capabilities.dart';
+import 'package:yet_another_luci_app/services/api_service.dart';
 import 'package:yet_another_luci_app/state/app_state.dart';
 import 'package:yet_another_luci_app/widgets/luci_toast.dart';
 
@@ -45,10 +45,7 @@ class RpcPermissionsDialog extends StatelessWidget {
     final caps = appState.capabilities;
     final isComplete = caps?.isRpcComplete == true;
 
-    final isApk = caps?.packageEngine == PackageManagerEngine.apk;
-    final remediationCommand = isApk
-        ? 'apk update && apk add luci-mod-rpc rpcd-mod-luci rpcd-mod-iwinfo luci-mod-status && /etc/init.d/rpcd restart'
-        : 'opkg update && opkg install luci-mod-rpc rpcd-mod-luci rpcd-mod-iwinfo luci-mod-status && /etc/init.d/rpcd restart';
+    final remediationCommand = ApiService.getPermissionsFixScript().trim();
 
     final okColor = LuciStatusColors.connectedColor(context);
     final warnColor = LuciStatusColors.warningColor(context);
@@ -166,11 +163,16 @@ class RpcPermissionsDialog extends StatelessWidget {
                     ],
                   ),
                   const SizedBox(height: 6),
-                  SelectableText(
-                    remediationCommand,
-                    style: GoogleFonts.geistMono(
-                      fontSize: 11,
-                      color: theme.colorScheme.onSurfaceVariant,
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxHeight: 160),
+                    child: SingleChildScrollView(
+                      child: SelectableText(
+                        remediationCommand,
+                        style: GoogleFonts.geistMono(
+                          fontSize: 11,
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
+                      ),
                     ),
                   ),
                   const SizedBox(height: 6),

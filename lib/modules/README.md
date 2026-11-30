@@ -4,7 +4,7 @@ This directory houses the dynamic module loading architecture for `yala`.
 
 ## Architecture Principles
 
-1. **Modular Scope**: Every router management feature (System Monitoring, Storage Monitoring, Network Interfaces, Firewall, Docker, Packages, LuCI Apps, etc.) is implemented as a standalone `LuciModule`.
+1. **Modular Scope**: Every router management feature (System Monitoring, Storage Monitoring, Network Interfaces, Firewall, WireGuard/VPN, AdGuard Home, Packages, SQM, Bandwidth Monitor, SSH Terminal, etc.) is implemented as a standalone `LuciModule`.
 2. **Reuse OpenWrt Backend**: Modules directly call LuCI RPC, `ubus`, `uci`, `procd`, or `rpcd` APIs rather than inventing custom abstractions.
 3. **Dynamic Discovery**: Modules register with `LuciModuleRegistry`, making them available dynamically across the application (Dashboard widgets, bottom navigation bar, or category views).
 4. **Zero Duplication & Backward Compatibility**: Core screens and custom modules share existing design system components (`LuciCard`, `LuciAppBar`, `LuciSectionHeader`, etc.).
@@ -18,8 +18,10 @@ Create a dedicated package under `lib/modules/<module_name>/`:
 ```
 lib/modules/<module_name>/
 ├── <module_name>_module.dart       # Extends LuciModule
+├── controllers/                   # Riverpod state controllers (if needed)
+├── models/                        # Feature-specific models (if any)
 ├── screens/                       # Screen views for the module
-├── models/                        # Feature specific models (if any)
+├── services/                      # Module-specific services or translators (if any)
 └── widgets/                       # Module UI widgets / dashboard card
 ```
 

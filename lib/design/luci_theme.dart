@@ -564,7 +564,7 @@ class LuciTheme {
           TargetPlatform.macOS: CupertinoPageTransitionsBuilder(),
         },
       ),
-      focusColor: Colors.transparent,
+      focusColor: colorScheme.primary.withValues(alpha: 0.12),
       highlightColor: Colors.transparent,
       hoverColor: Colors.transparent,
       expansionTileTheme: const ExpansionTileThemeData(
@@ -631,7 +631,7 @@ class LuciTheme {
       scaffoldBackgroundColor: isDynamic
           ? colorScheme.surfaceContainerLowest
           : classicDarkScaffold,
-      focusColor: Colors.transparent,
+      focusColor: colorScheme.primary.withValues(alpha: 0.12),
       highlightColor: Colors.transparent,
       hoverColor: Colors.transparent,
       expansionTileTheme: const ExpansionTileThemeData(

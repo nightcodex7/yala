@@ -8,13 +8,13 @@ Works with OpenWrt (19.07–25.x+), ImmortalWrt, Turris OS, GL.iNet, Gargoyle, a
 KEY FEATURES
 
 MULTI-ROUTER MANAGEMENT & SECURE VAULT
-• Manage multiple OpenWrt routers with isolated profiles
+• Manage multiple OpenWrt routers with isolated profiles & LAN router discovery
 • Hardware-backed encrypted local vault (Android Keystore)
-• Supports LuCI RPC, ubus JSON-RPC, and sysauth logins
+• Supports LuCI RPC, ubus JSON-RPC, /cgi-bin/luci/admin/ubus, and sysauth logins
 
 CONNECTED CLIENTS & BANDWIDTH LIMITS
 • Live wired, wireless, and DHCP lease clients + Dumb AP support
-• Per-client real-time transfer rates (RX / TX) & speed throttling limits
+• Real-time wired (conntrack) & Wi-Fi speeds, nlbwmon usage history & speed caps
 • Filter by hostname, IP, MAC, or band; static DHCP lease management
 
 ADGUARD HOME & SQM / QOS

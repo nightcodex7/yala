@@ -59,7 +59,7 @@ Future<bool> showFlowOffloadingWarningDialog(
           children: [
             Text(
               l10n?.modSqmFlowOffloadDialogContent ??
-                  'Flow offloading is currently enabled in your router\'s firewall settings.\n\nWhen flow offloading is active, network traffic bypasses the Linux kernel networking stack and Traffic Control (tc) queueing disciplines. As a result, SQM cannot shape forwarded traffic or mitigate bufferbloat effectively.\n\nTo get the full benefit of SQM, flow offloading should be disabled in Firewall settings.\n\nDo you want to proceed with enabling SQM anyway?',
+                  'Flow offloading is currently enabled in your router\'s firewall settings.\n\nHardware flow offloading completely bypasses Traffic Control (tc), while software flow offloading skips netfilter QoS/DSCP marks and bridge hooks. As a result, SQM cannot reliably shape forwarded traffic or mitigate bufferbloat.\n\nTo get the full benefit of SQM, flow offloading should be disabled in Firewall settings.\n\nDo you want to proceed with enabling SQM anyway?',
               style: theme.textTheme.bodyMedium?.copyWith(height: 1.45),
             ),
           ],

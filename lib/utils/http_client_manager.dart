@@ -41,6 +41,10 @@ class HttpClientManager {
 
   static const String _acceptedCertsKey = 'accepted_certificates';
 
+  /// Bounds simultaneous TCP/TLS sockets opened per router host so burst RPCs
+  /// reuse keep-alive connections instead of exhausting nginx/uhttpd worker pools.
+  static const int defaultMaxConnectionsPerHost = 4;
+
   /// Canonical client cache key: `hostWithPort-useHttps`
   String _cacheKey(String hostWithPort, bool useHttps) =>
       '$hostWithPort-$useHttps';
@@ -161,6 +165,7 @@ class HttpClientManager {
     adapter.createHttpClient = () {
       final httpClient = HttpClient();
       httpClient.connectionTimeout = const Duration(seconds: 15);
+      httpClient.maxConnectionsPerHost = defaultMaxConnectionsPerHost;
       httpClient.badCertificateCallback = (cert, certHost, port) {
         // Local/private router hosts bypass certificate validation.
         // Self-signed SSL certificates are standard on local OpenWrt routers.

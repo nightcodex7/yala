@@ -5,6 +5,188 @@ import 'package:flutter/foundation.dart';
 import 'package:yet_another_luci_app/models/client.dart';
 import 'package:yet_another_luci_app/utils/client_naming_helper.dart';
 
+/// Immutable snapshot of the bandwidth throttling prerequisites detected on a live router.
+///
+/// Two requirements must be met for effective per-client bandwidth throttling:
+/// 1. The `tc` utility and `sch_htb`/`cls_u32` kernel modules must be installed
+///    (required for download shaping via HTB queuing disciplines).
+/// 2. Hardware and software flow offloading must be disabled in the firewall
+///    (active offloading causes established flows to bypass `tc` and `nftables`).
+///
+/// When [probeFailed] is `true`, the probe itself failed (e.g. RPC error or
+/// transient network issue) and [hasMissingRequiredPackages] will be `false`
+/// to avoid showing spurious install prompts.
+@immutable
+class BandwidthThrottlingPrerequisites {
+  /// Whether the `tc` binary is available on the router (`/sbin/tc` or `/usr/sbin/tc`).
+  final bool tcAvailable;
+
+  /// Whether the `sch_htb` and `cls_u32` kernel modules are present (built-in or loadable).
+  final bool schedModulesAvailable;
+
+  /// Whether the `nft` binary is available (preferred upload shaping method).
+  final bool nftAvailable;
+
+  /// Whether the `act_police` kernel module is present (legacy upload policing fallback
+  /// when [nftAvailable] is `false`).
+  final bool actPoliceAvailable;
+
+  /// Whether software flow offloading is active in the firewall (`flow_offloading = '1'`).
+  final bool softwareFlowOffloading;
+
+  /// Whether hardware flow offloading is active in the firewall (`flow_offloading_hw = '1'`).
+  final bool hardwareFlowOffloading;
+
+  /// Whether the prerequisite probe itself failed (RPC error, permission denied, etc.).
+  /// When `true`, missing-package prompts are suppressed to avoid false positives.
+  final bool probeFailed;
+
+  const BandwidthThrottlingPrerequisites({
+    required this.tcAvailable,
+    required this.schedModulesAvailable,
+    required this.nftAvailable,
+    required this.actPoliceAvailable,
+    required this.softwareFlowOffloading,
+    required this.hardwareFlowOffloading,
+    this.probeFailed = false,
+  });
+
+  /// Returns a fully-capable default for Reviewer Mode / MockApiService.
+  const BandwidthThrottlingPrerequisites.allCapable()
+    : tcAvailable = true,
+      schedModulesAvailable = true,
+      nftAvailable = true,
+      actPoliceAvailable = true,
+      softwareFlowOffloading = false,
+      hardwareFlowOffloading = false,
+      probeFailed = false;
+
+  /// Returns a failed-probe sentinel (no package prompts shown).
+  const BandwidthThrottlingPrerequisites.failed()
+    : tcAvailable = false,
+      schedModulesAvailable = false,
+      nftAvailable = false,
+      actPoliceAvailable = false,
+      softwareFlowOffloading = false,
+      hardwareFlowOffloading = false,
+      probeFailed = true;
+
+  /// Whether download shaping (`tc` HTB) is fully available.
+  bool get isDownloadCapable => tcAvailable && schedModulesAvailable;
+
+  /// Whether upload shaping is available (via `nft` or legacy `tc` police).
+  bool get isUploadCapable =>
+      nftAvailable ||
+      (tcAvailable && schedModulesAvailable && actPoliceAvailable);
+
+  /// Whether any form of flow offloading is active on the router.
+  bool get hasAnyFlowOffloading =>
+      softwareFlowOffloading || hardwareFlowOffloading;
+
+  /// Whether required packages are missing for the given limit direction(s).
+  ///
+  /// Returns `false` when [probeFailed] is `true` to avoid spurious prompts.
+  /// Upload-only throttling with `nft` available does NOT require `tc`.
+  bool missingPackagesForLimit({
+    required bool needsDownload,
+    required bool needsUpload,
+  }) {
+    if (probeFailed) return false;
+    if (needsDownload && !isDownloadCapable) return true;
+    if (needsUpload && !isUploadCapable) return true;
+    return false;
+  }
+
+  /// Whether ANY required package is missing (independent of limit direction).
+  ///
+  /// Returns `false` when [probeFailed] is `true`.
+  bool get hasMissingRequiredPackages =>
+      !probeFailed &&
+      (!tcAvailable ||
+          !schedModulesAvailable ||
+          (!nftAvailable && !actPoliceAvailable));
+
+  /// The primary package to install to restore throttling capability.
+  ///
+  /// Returns `'tc-tiny'` when the `tc` binary is missing (most common case).
+  /// Returns `'kmod-sched-core'` when `tc` is present but HTB modules are missing
+  /// (unusual: custom images where `tc` was installed without `kmod-sched-core`).
+  /// Returns `'kmod-sched-act-police'` when only upload policing is missing.
+  String get primaryPackageToInstall {
+    if (!tcAvailable) return 'tc-tiny';
+    if (!schedModulesAvailable) return 'kmod-sched-core';
+    if (!nftAvailable && !actPoliceAvailable) return 'kmod-sched-act-police';
+    return 'tc-tiny';
+  }
+
+  /// Estimated install size label for the primary package + dependencies.
+  String get estimatedSizeLabel {
+    if (!tcAvailable) return '~600 KB';
+    if (!schedModulesAvailable) return '~250 KB';
+    return '~30 KB';
+  }
+
+  /// Minimum recommended free overlay bytes for the installation.
+  int get minRecommendedBytes {
+    if (!tcAvailable) return 750 * 1024;
+    if (!schedModulesAvailable) return 300 * 1024;
+    return 100 * 1024;
+  }
+
+  BandwidthThrottlingPrerequisites copyWith({
+    bool? tcAvailable,
+    bool? schedModulesAvailable,
+    bool? nftAvailable,
+    bool? actPoliceAvailable,
+    bool? softwareFlowOffloading,
+    bool? hardwareFlowOffloading,
+    bool? probeFailed,
+  }) {
+    return BandwidthThrottlingPrerequisites(
+      tcAvailable: tcAvailable ?? this.tcAvailable,
+      schedModulesAvailable:
+          schedModulesAvailable ?? this.schedModulesAvailable,
+      nftAvailable: nftAvailable ?? this.nftAvailable,
+      actPoliceAvailable: actPoliceAvailable ?? this.actPoliceAvailable,
+      softwareFlowOffloading:
+          softwareFlowOffloading ?? this.softwareFlowOffloading,
+      hardwareFlowOffloading:
+          hardwareFlowOffloading ?? this.hardwareFlowOffloading,
+      probeFailed: probeFailed ?? this.probeFailed,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is BandwidthThrottlingPrerequisites &&
+          runtimeType == other.runtimeType &&
+          tcAvailable == other.tcAvailable &&
+          schedModulesAvailable == other.schedModulesAvailable &&
+          nftAvailable == other.nftAvailable &&
+          actPoliceAvailable == other.actPoliceAvailable &&
+          softwareFlowOffloading == other.softwareFlowOffloading &&
+          hardwareFlowOffloading == other.hardwareFlowOffloading &&
+          probeFailed == other.probeFailed;
+
+  @override
+  int get hashCode =>
+      tcAvailable.hashCode ^
+      schedModulesAvailable.hashCode ^
+      nftAvailable.hashCode ^
+      actPoliceAvailable.hashCode ^
+      softwareFlowOffloading.hashCode ^
+      hardwareFlowOffloading.hashCode ^
+      probeFailed.hashCode;
+
+  @override
+  String toString() =>
+      'BandwidthThrottlingPrerequisites(tc=$tcAvailable, schedModules=$schedModulesAvailable, '
+      'nft=$nftAvailable, actPolice=$actPoliceAvailable, '
+      'softOffload=$softwareFlowOffloading, hwOffload=$hardwareFlowOffloading, '
+      'failed=$probeFailed)';
+}
+
 /// Immutable model representing bandwidth and speed restrictions for a specific client device.
 @immutable
 class ClientSpeedLimit {

@@ -54,6 +54,20 @@ class RpcResult<T> {
         lower.contains('oom-killer');
   }
 
+  /// Returns true if the package-manager failure indicates missing or stale
+  /// local feed indexes rather than a fatal storage, OOM, or ACL failure.
+  bool get isMissingPackageIndex {
+    if (errorMessage == null || errorMessage!.trim().isEmpty) return false;
+    final lower = errorMessage!.toLowerCase();
+    return lower.contains('unknown package') ||
+        lower.contains('cannot install package') ||
+        lower.contains('cannot find package') ||
+        lower.contains('no such package') ||
+        lower.contains('unable to select package') ||
+        lower.contains('not found in any') ||
+        lower.contains('satisfy constraints');
+  }
+
   /// Extracts a clean, concise, human-readable error reason for any failed action (service toggle,
   /// SSID change, client ban, backup restore, etc.).
   ///

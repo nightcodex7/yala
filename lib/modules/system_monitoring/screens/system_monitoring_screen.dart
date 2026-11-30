@@ -4,6 +4,7 @@
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:yet_another_luci_app/design/luci_design_system.dart';
 import 'package:yet_another_luci_app/main.dart';
 import '../models/router_temperature.dart';
 import '../models/system_metrics.dart';
@@ -216,16 +217,19 @@ class SystemMonitoringScreen extends ConsumerWidget {
 
     if (!isSupported) {
       final needsHandler = temp?.needsNativeHandler ?? false;
-      final badgeLabel = needsHandler
-          ? (l10n?.sysMonRpcHandlerMissing ?? 'RPC Handler Missing')
-          : (l10n?.sysMonUnsupportedHardware ?? 'Unsupported Hardware');
-
+      final sensorsOffline = temp?.areSensorsOffline ?? false;
+      final String badgeLabel;
       final Color badgeBg;
       final Color badgeTextColor;
       final Color badgeDotColor;
       final BoxBorder badgeBorder;
+      final Color headerIconColor;
+      final IconData infoIcon;
+      final Color infoIconColor;
+      final String descriptionText;
 
       if (needsHandler) {
+        badgeLabel = l10n?.sysMonRpcHandlerMissing ?? 'RPC Handler Missing';
         if (isDark) {
           badgeBg = Colors.amber.withValues(alpha: 0.15);
           badgeTextColor = Colors.amber.shade300;
@@ -234,6 +238,8 @@ class SystemMonitoringScreen extends ConsumerWidget {
             color: Colors.amber.withValues(alpha: 0.3),
             width: 1,
           );
+          headerIconColor = Colors.amber.shade300;
+          infoIconColor = Colors.amber.shade300;
         } else {
           badgeBg = const Color(0xFFFEF3C7); // warm amber-100
           badgeTextColor = const Color(
@@ -244,8 +250,31 @@ class SystemMonitoringScreen extends ConsumerWidget {
             color: const Color(0xFFFDE68A), // amber-200
             width: 1,
           );
+          headerIconColor = const Color(0xFFD97706);
+          infoIconColor = const Color(0xFFD97706);
         }
+        infoIcon = Icons.warning_amber_rounded;
+        descriptionText =
+            l10n?.sysMonNeedsHandlerDesc ??
+            'Hardware thermal sensors are physically present on this router, but the lightweight native OpenWrt RPC handler (/usr/libexec/rpcd/luci.temp-status) or ACL permission is missing.';
+      } else if (sensorsOffline) {
+        badgeLabel = l10n?.sysMonSensorsOffline ?? 'Sensors Offline';
+        badgeBg = LuciStatusColors.infoBg(context);
+        badgeTextColor = LuciStatusColors.infoText(context);
+        badgeDotColor = LuciStatusColors.infoColor(context);
+        badgeBorder = Border.all(
+          color: LuciStatusColors.infoBorder(context),
+          width: 1,
+        );
+        headerIconColor = LuciStatusColors.infoText(context);
+        infoIcon = Icons.sensors_off_outlined;
+        infoIconColor = LuciStatusColors.infoText(context);
+        descriptionText =
+            l10n?.sysMonSensorsOfflineDesc ??
+            temp?.errorMessage ??
+            'Temperature script is installed, but thermal sensors are currently offline or inactive (e.g. Wi-Fi radio sensors while wireless interfaces are disabled).';
       } else {
+        badgeLabel = l10n?.sysMonUnsupportedHardware ?? 'Unsupported Hardware';
         if (isDark) {
           badgeBg = theme.colorScheme.surfaceContainerHighest.withValues(
             alpha: 0.6,
@@ -265,14 +294,14 @@ class SystemMonitoringScreen extends ConsumerWidget {
             width: 1,
           );
         }
+        headerIconColor = theme.colorScheme.onSurface.withValues(alpha: 0.5);
+        infoIcon = Icons.info_outline;
+        infoIconColor = theme.colorScheme.onSurface.withValues(alpha: 0.6);
+        descriptionText =
+            temp?.errorMessage ??
+            (l10n?.sysMonUnsupportedHardwareDesc ??
+                'This router does not possess physical hardware thermal sensors or diodes (common on MIPS-based architectures such as QCA956x and virtualized environments). Hardware temperature monitoring is unsupported on this device.');
       }
-
-      final descriptionText = needsHandler
-          ? (l10n?.sysMonNeedsHandlerDesc ??
-                'Hardware thermal sensors are physically present on this router, but the lightweight native OpenWrt RPC handler (/usr/libexec/rpcd/luci.temp-status) or ACL permission is missing.')
-          : (temp?.errorMessage ??
-                (l10n?.sysMonUnsupportedHardwareDesc ??
-                    'This router does not possess physical hardware thermal sensors or diodes (common on MIPS-based architectures such as QCA956x and virtualized environments). Hardware temperature monitoring is unsupported on this device.'));
 
       return Card(
         elevation: 2,
@@ -286,11 +315,7 @@ class SystemMonitoringScreen extends ConsumerWidget {
                 children: [
                   Icon(
                     Icons.thermostat_outlined,
-                    color: needsHandler
-                        ? (isDark
-                              ? Colors.amber.shade300
-                              : const Color(0xFFD97706))
-                        : theme.colorScheme.onSurface.withValues(alpha: 0.5),
+                    color: headerIconColor,
                     size: 24,
                   ),
                   const SizedBox(width: 10),
@@ -343,17 +368,7 @@ class SystemMonitoringScreen extends ConsumerWidget {
               Row(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Icon(
-                    needsHandler
-                        ? Icons.warning_amber_rounded
-                        : Icons.info_outline,
-                    size: 20,
-                    color: needsHandler
-                        ? (isDark
-                              ? Colors.amber.shade300
-                              : const Color(0xFFD97706))
-                        : theme.colorScheme.onSurface.withValues(alpha: 0.6),
-                  ),
+                  Icon(infoIcon, size: 20, color: infoIconColor),
                   const SizedBox(width: 10),
                   Expanded(
                     child: Text(

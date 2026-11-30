@@ -12,6 +12,7 @@ import 'package:yet_another_luci_app/utils/client_naming_helper.dart';
 import 'package:yet_another_luci_app/utils/self_device_guard.dart';
 import 'package:yet_another_luci_app/widgets/add_static_lease_dialog.dart';
 import 'package:yet_another_luci_app/widgets/luci_toast.dart';
+import 'package:yet_another_luci_app/widgets/throttling_preflight_helper.dart';
 
 /// Modal bottom sheet dialog for configuring bandwidth and speed limits on a client device.
 class ClientSpeedLimitDialog extends ConsumerStatefulWidget {
@@ -58,8 +59,11 @@ class _ClientSpeedLimitDialogState
   String _downloadUnit = 'Mbps';
   String _uploadUnit = 'Mbps';
   bool _isSaving = false;
+  bool _isRunningPreflightAction = false;
   String? _downloadError;
   String? _uploadError;
+  BandwidthThrottlingPrerequisites? _prereqs;
+  Future<BandwidthThrottlingPrerequisites>? _prereqsFuture;
 
   // Suggestions required by user specification: 1, 2, 5, 10, 15 Mbps
   static const List<double> _downloadSuggestionsMbps = [
@@ -110,6 +114,71 @@ class _ClientSpeedLimitDialogState
     } else {
       _downloadController = TextEditingController(text: '10');
       _uploadController = TextEditingController(text: '2');
+    }
+    _loadPrerequisites();
+  }
+
+  void _loadPrerequisites({bool forceRefresh = false}) {
+    final appState = ref.read(appStateProvider);
+    final future = appState.checkBandwidthThrottlingPrerequisites(
+      routerId: widget.routerId,
+      forceRefresh: forceRefresh,
+    );
+    _prereqsFuture = future;
+    future.then((result) {
+      if (mounted) {
+        setState(() => _prereqs = result);
+      }
+    });
+  }
+
+  Future<void> _handleInlineInstallPackages() async {
+    final appState = ref.read(appStateProvider);
+    final current =
+        appState.getCachedThrottlingPrerequisites(routerId: widget.routerId) ??
+        _prereqs;
+    if (current == null || _isRunningPreflightAction || _isSaving) return;
+    setState(() => _isRunningPreflightAction = true);
+    final installed = await showThrottlingPackageInstallFlow(
+      context,
+      appState,
+      current,
+      routerId: widget.routerId,
+    );
+    if (!mounted) return;
+    if (installed) {
+      final updated = await appState.checkBandwidthThrottlingPrerequisites(
+        routerId: widget.routerId,
+      );
+      if (mounted) {
+        setState(() {
+          _prereqs = updated;
+          _isRunningPreflightAction = false;
+        });
+      }
+    } else {
+      setState(() => _isRunningPreflightAction = false);
+    }
+  }
+
+  Future<void> _handleInlineDisableOffloading() async {
+    if (_isRunningPreflightAction || _isSaving) return;
+    setState(() => _isRunningPreflightAction = true);
+    final appState = ref.read(appStateProvider);
+    await disableThrottlingFlowOffloading(
+      context,
+      appState,
+      routerId: widget.routerId,
+    );
+    if (!mounted) return;
+    final updated = await appState.checkBandwidthThrottlingPrerequisites(
+      routerId: widget.routerId,
+    );
+    if (mounted) {
+      setState(() {
+        _prereqs = updated;
+        _isRunningPreflightAction = false;
+      });
     }
   }
 
@@ -193,8 +262,80 @@ class _ClientSpeedLimitDialogState
       if (proceed != true) return;
     }
 
-    setState(() => _isSaving = true);
+    setState(() => _isRunningPreflightAction = true);
     final appState = ref.read(appStateProvider);
+
+    // Ensure preflight probe has settled (brief await only on instant Apply tap)
+    var prereqs = _prereqs;
+    if (prereqs == null && _prereqsFuture != null) {
+      prereqs = await _prereqsFuture!.timeout(
+        const Duration(seconds: 4),
+        onTimeout: () => const BandwidthThrottlingPrerequisites.failed(),
+      );
+      if (mounted) {
+        setState(() => _prereqs = prereqs);
+      }
+    }
+
+    if (!mounted) return;
+
+    // Preflight 1: Required package guard (tc / kmod-sched-core / act_police)
+    if (prereqs != null &&
+        prereqs.missingPackagesForLimit(
+          needsDownload: dlVal > 0,
+          needsUpload: ulVal > 0,
+        )) {
+      final installed = await showThrottlingPackageInstallFlow(
+        context,
+        appState,
+        prereqs,
+        routerId: widget.routerId,
+      );
+      if (!mounted) return;
+      if (!installed) {
+        setState(() => _isRunningPreflightAction = false);
+        return;
+      }
+      prereqs = await appState.checkBandwidthThrottlingPrerequisites(
+        routerId: widget.routerId,
+      );
+      if (!mounted) return;
+      setState(() => _prereqs = prereqs);
+      if (prereqs.missingPackagesForLimit(
+        needsDownload: dlVal > 0,
+        needsUpload: ulVal > 0,
+      )) {
+        setState(() => _isRunningPreflightAction = false);
+        return;
+      }
+    }
+
+    // Preflight 2: Firewall flow offloading guard
+    if (prereqs != null && prereqs.hasAnyFlowOffloading && mounted) {
+      final proceed = await showThrottlingFlowOffloadWarningDialog(
+        context,
+        appState,
+        prereqs,
+        routerId: widget.routerId,
+      );
+      if (!mounted) return;
+      final refreshed = await appState.checkBandwidthThrottlingPrerequisites(
+        routerId: widget.routerId,
+      );
+      if (mounted) {
+        setState(() => _prereqs = refreshed);
+      }
+      if (!proceed) {
+        if (mounted) setState(() => _isRunningPreflightAction = false);
+        return;
+      }
+    }
+
+    if (!mounted) return;
+    setState(() {
+      _isRunningPreflightAction = false;
+      _isSaving = true;
+    });
 
     final speedLimit = ClientSpeedLimit(
       targetMac: normMac,
@@ -229,6 +370,7 @@ class _ClientSpeedLimitDialogState
         context.showToastError(
           postL10n?.speedLimitApplyFailedToast(widget.client.displayName) ??
               'Failed to apply speed limit to ${widget.client.displayName}',
+          subtitle: appState.lastSpeedLimitError,
         );
       }
     }
@@ -258,6 +400,7 @@ class _ClientSpeedLimitDialogState
         context.showToastError(
           postL10n?.bandwidthThrottlingRemoveFailed ??
               'Failed to remove speed limit',
+          subtitle: appState.lastSpeedLimitError,
         );
       }
     }
@@ -327,6 +470,14 @@ class _ClientSpeedLimitDialogState
         ),
       ),
     );
+    final effectivePrereqs =
+        ref.watch(
+          appStateProvider.select(
+            (s) =>
+                s.getCachedThrottlingPrerequisites(routerId: widget.routerId),
+          ),
+        ) ??
+        _prereqs;
     final hasActiveLimit = existing != null && existing.isEffectivelyRestricted;
 
     return Padding(
@@ -652,6 +803,20 @@ class _ClientSpeedLimitDialogState
                 const SizedBox(height: 12),
               ],
 
+              if (effectivePrereqs != null &&
+                  !effectivePrereqs.probeFailed &&
+                  (effectivePrereqs.hasMissingRequiredPackages ||
+                      effectivePrereqs.hasAnyFlowOffloading)) ...[
+                ThrottlingPreflightBanners(
+                  prerequisites: effectivePrereqs,
+                  compact: true,
+                  isBusy: _isSaving || _isRunningPreflightAction,
+                  onInstallPackages: _handleInlineInstallPackages,
+                  onDisableOffloading: _handleInlineDisableOffloading,
+                ),
+                const SizedBox(height: 12),
+              ],
+
               const SizedBox(height: 12),
 
               // Action buttons
@@ -659,7 +824,9 @@ class _ClientSpeedLimitDialogState
                 children: [
                   if (hasActiveLimit) ...[
                     OutlinedButton.icon(
-                      onPressed: _isSaving ? null : _handleRemove,
+                      onPressed: (_isSaving || _isRunningPreflightAction)
+                          ? null
+                          : _handleRemove,
                       icon: Icon(
                         Icons.delete_outline_rounded,
                         color: colorScheme.error,
@@ -675,7 +842,7 @@ class _ClientSpeedLimitDialogState
                   ],
                   Expanded(
                     child: OutlinedButton(
-                      onPressed: _isSaving
+                      onPressed: (_isSaving || _isRunningPreflightAction)
                           ? null
                           : () => Navigator.of(context).pop(),
                       child: Text(l10n?.actionCancel ?? 'Cancel'),
@@ -684,7 +851,9 @@ class _ClientSpeedLimitDialogState
                   const SizedBox(width: 8),
                   Expanded(
                     child: FilledButton.icon(
-                      onPressed: _isSaving ? null : _handleSave,
+                      onPressed: (_isSaving || _isRunningPreflightAction)
+                          ? null
+                          : _handleSave,
                       icon: _isSaving
                           ? const SizedBox(
                               width: 14,

@@ -128,6 +128,10 @@ void main() {
         );
         expect(find.text('Re-verify / Repair'), findsOneWidget);
         expect(find.text('Manual Setup / Verification Script'), findsOneWidget);
+        expect(
+          find.textContaining('yet-another-luci-app.json'),
+          findsOneWidget,
+        );
       },
     );
 

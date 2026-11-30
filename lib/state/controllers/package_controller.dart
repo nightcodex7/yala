@@ -69,25 +69,35 @@ class PackageController {
   PackageManagerEngine get _engine =>
       _capabilitiesRef()?.packageEngine ?? PackageManagerEngine.opkg;
 
-  /// Critical packages that should never be accidentally uninstalled
+  /// Critical packages that should never be accidentally uninstalled or upgraded blindly
   static const Set<String> criticalSystemPackages = {
     'base-files',
     'busybox',
     'dropbear',
+    'fstools',
     'kernel',
     'libc',
     'libgcc',
+    'libblobmsg-json',
+    'libubox',
+    'libubus',
+    'libuci',
     'luci',
     'luci-base',
+    'luci-light',
+    'luci-lua-runtime',
     'luci-mod-admin-full',
     'luci-mod-status',
     'luci-app-package-manager',
+    'mtd',
     'netifd',
+    'procd',
     'rpcd',
     'rpcd-mod-file',
     'rpcd-mod-luci',
     'rpcd-mod-rrdns',
     'rpcd-mod-ucode',
+    'ubox',
     'uhttpd',
     'apk-mbedtls',
     'apk-openssl',
@@ -97,97 +107,64 @@ class PackageController {
     'uci',
   };
 
+  /// Transport/daemon core packages ordered last when core upgrades are explicitly requested.
+  static const Set<String> _lateCoreDaemonPackages = {
+    'uci',
+    'ubus',
+    'ubusd',
+    'netifd',
+    'procd',
+    'dropbear',
+    'uhttpd',
+    'rpcd',
+    'luci-lua-runtime',
+    'luci-base',
+    'luci-light',
+    'luci',
+  };
+
   /// Check whether a package is a critical core package
   static bool isCriticalPackage(String name) {
     final lower = name.toLowerCase().trim();
     return criticalSystemPackages.contains(lower) ||
         lower.startsWith('luci-mod-') ||
+        lower.startsWith('luci-lib-') ||
+        lower.startsWith('rpcd-mod-') ||
+        lower.startsWith('procd-') ||
         lower == 'kernel' ||
         lower.startsWith('kmod-');
   }
 
-  // ── Helper Output Parsing ──────────────────────────────────────
-
-  /// Safely parse helper exec JSON or fallback to raw stdout
-  static RpcResult<String> _parsePackageHelperOutput(dynamic rpcResponse) {
-    if (rpcResponse is List && rpcResponse.length > 1 && rpcResponse[0] == 0) {
-      final resMap = rpcResponse[1];
-      if (resMap is Map) {
-        final rawStdout = resMap['stdout']?.toString().trim() ?? '';
-        final rawStderr = resMap['stderr']?.toString().trim() ?? '';
-        final execCode = resMap['code'] as int? ?? 0;
-
-        // Check if stdout contains LuCI package-manager-call JSON payload
-        if (rawStdout.startsWith('{') && rawStdout.endsWith('}')) {
-          try {
-            final json = jsonDecode(rawStdout) as Map<String, dynamic>;
-            final innerCode = json['code'] as int? ?? 0;
-            final innerStderr = json['stderr']?.toString().trim() ?? '';
-            final innerStdout = json['stdout']?.toString().trim() ?? '';
-
-            if (innerCode != 0) {
-              final err = innerStderr.isNotEmpty
-                  ? innerStderr
-                  : (innerStdout.isNotEmpty
-                        ? innerStdout
-                        : 'Package manager command failed (exit code $innerCode)');
-              return RpcResult.failed(err, code: innerCode);
-            }
-            return RpcResult.success(
-              innerStdout.isNotEmpty
-                  ? innerStdout
-                  : 'Action completed successfully',
-            );
-          } catch (_) {}
-        }
-
-        if (execCode != 0) {
-          final err = rawStderr.isNotEmpty
-              ? rawStderr
-              : (rawStdout.isNotEmpty
-                    ? rawStdout
-                    : 'Command failed with exit code $execCode');
-          if (execCode == 127) {
-            return RpcResult.methodNotFound(err);
-          } else if (execCode == 126 ||
-              err.toLowerCase().contains('permission denied')) {
-            return RpcResult.permissionDenied(err);
-          }
-          return RpcResult.failed(err, code: execCode);
-        }
-
-        return RpcResult.success(rawStdout);
+  /// Orders packages for safer bulk upgrades: non-core first, then general core
+  /// libs, and transport/LuCI daemons (`rpcd`, `uhttpd`, `netifd`, `luci*`) last.
+  static List<OpenWrtPackage> orderPackagesForUpgrade(
+    List<OpenWrtPackage> packages,
+  ) {
+    final seen = <String>{};
+    final unique = <OpenWrtPackage>[];
+    for (final pkg in packages) {
+      final clean = pkg.name.trim();
+      if (clean.isEmpty || !seen.add(clean)) continue;
+      unique.add(pkg);
+    }
+    int tier(OpenWrtPackage pkg) {
+      final lower = pkg.name.toLowerCase().trim();
+      if (!isCriticalPackage(lower)) return 0;
+      if (_lateCoreDaemonPackages.contains(lower) ||
+          lower.startsWith('luci-') ||
+          lower.startsWith('rpcd-') ||
+          lower.startsWith('procd-')) {
+        return 2;
       }
+      return 1;
     }
-    return RpcResult.fromUbusResponse<String>(rpcResponse, (d) => d.toString());
-  }
 
-  /// Safely parse helper exec JSON string or fallback to raw stdout
-  static RpcResult<String> _parseHelperOutputString(String raw) {
-    final trimmed = raw.trim();
-    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
-      try {
-        final json = jsonDecode(trimmed) as Map<String, dynamic>;
-        final innerCode = json['code'] as int? ?? 0;
-        final innerStderr = json['stderr']?.toString().trim() ?? '';
-        final innerStdout = json['stdout']?.toString().trim() ?? '';
-
-        if (innerCode != 0) {
-          final err = innerStderr.isNotEmpty
-              ? innerStderr
-              : (innerStdout.isNotEmpty
-                    ? innerStdout
-                    : 'Package manager command failed (exit code $innerCode)');
-          return RpcResult.failed(err, code: innerCode);
-        }
-        return RpcResult.success(
-          innerStdout.isNotEmpty
-              ? innerStdout
-              : 'Action completed successfully',
-        );
-      } catch (_) {}
-    }
-    return RpcResult.success(trimmed);
+    final indexed = unique.indexed.toList();
+    indexed.sort((a, b) {
+      final cmp = tier(a.$2).compareTo(tier(b.$2));
+      return cmp != 0 ? cmp : a.$1.compareTo(b.$1);
+    });
+    return indexed.map((e) => e.$2).toList();
   }
 
   void _syncDetectedEngine(PackageManagerEngine detected) {
@@ -702,7 +679,14 @@ class PackageController {
         'Package lists updated successfully (Reviewer Mode)',
       );
     }
-    return managePackageResult(packageName: '', action: 'update');
+    // Feed metadata refresh does not alter router dashboard telemetry or
+    // clients; avoid delaying list/update-tab reload behind dashboard probes.
+    final exec = await _managePackageDetailed(
+      packageName: '',
+      action: 'update',
+      refreshDashboardOnSuccess: false,
+    );
+    return exec.rpcResult;
   }
 
   /// Safely install a single package by exact name
@@ -733,18 +717,445 @@ class PackageController {
     return managePackageResult(packageName: clean, action: 'remove');
   }
 
+  static final RegExp _validPackageNameRegex = RegExp(r'^[a-zA-Z0-9_\-\.\+]+$');
+
+  static bool _isAlreadyUpToDateOutput(String stdout, String stderr) {
+    final lower = '$stdout\n$stderr'.toLowerCase();
+    return lower.contains('up to date') ||
+        lower.contains('already installed') ||
+        lower.contains('not downgrading') ||
+        lower.contains('nothing to do') ||
+        lower.contains('is already the newest');
+  }
+
+  static bool _isFatalSystemFailure(
+    RpcResult<String> rpcResult,
+    String stdout,
+    String stderr,
+  ) {
+    final combinedLower = '$stdout\n$stderr\n${rpcResult.errorMessage ?? ''}'
+        .toLowerCase();
+    return rpcResult.isPermissionDenied ||
+        rpcResult.isMethodNotFound ||
+        rpcResult.isInsufficientStorage ||
+        rpcResult.isMemoryExhausted ||
+        combinedLower.contains('read-only file system') ||
+        combinedLower.contains('no space left on device');
+  }
+
+  static PackageUpgradeExecutionResult _parseDetailedHelperOutputString({
+    required String raw,
+    required String packageName,
+    required String fallbackCommandLine,
+  }) {
+    final trimmed = raw.trim();
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        final decoded = jsonDecode(trimmed);
+        if (decoded is Map) {
+          final json = Map<String, dynamic>.from(decoded);
+          final innerCode = json['code'] is num
+              ? (json['code'] as num).toInt()
+              : (int.tryParse('${json['code']}') ?? 0);
+          final pkmcmd = json['pkmcmd']?.toString().trim();
+          final innerStderr = json['stderr']?.toString().trim() ?? '';
+          final innerStdout = json['stdout']?.toString().trim() ?? '';
+          final cmdLine = (pkmcmd != null && pkmcmd.isNotEmpty)
+              ? pkmcmd
+              : fallbackCommandLine;
+
+          if (innerCode != 0) {
+            final err = innerStderr.isNotEmpty
+                ? innerStderr
+                : (innerStdout.isNotEmpty
+                      ? innerStdout
+                      : 'Package manager command failed (exit code $innerCode)');
+            final RpcResult<String> rpc;
+            if (innerCode == 127) {
+              rpc = RpcResult.methodNotFound(err);
+            } else if (innerCode == 126 ||
+                err.toLowerCase().contains('permission denied')) {
+              rpc = RpcResult.permissionDenied(err);
+            } else {
+              rpc = RpcResult.failed(err, code: innerCode);
+            }
+            return PackageUpgradeExecutionResult(
+              packageName: packageName,
+              rpcResult: rpc,
+              commandLine: cmdLine,
+              stdout: innerStdout,
+              stderr: innerStderr,
+              exitCode: innerCode,
+              isFatalSystemError: _isFatalSystemFailure(
+                rpc,
+                innerStdout,
+                innerStderr,
+              ),
+            );
+          }
+
+          return PackageUpgradeExecutionResult(
+            packageName: packageName,
+            rpcResult: RpcResult.success(
+              innerStdout.isNotEmpty
+                  ? innerStdout
+                  : 'Action completed successfully',
+            ),
+            commandLine: cmdLine,
+            stdout: innerStdout,
+            stderr: innerStderr,
+            exitCode: 0,
+            alreadyUpToDate: _isAlreadyUpToDateOutput(innerStdout, innerStderr),
+          );
+        }
+      } catch (_) {}
+    }
+
+    final rpc = RpcResult.success(
+      trimmed.isNotEmpty ? trimmed : 'Action completed successfully',
+    );
+    return PackageUpgradeExecutionResult(
+      packageName: packageName,
+      rpcResult: rpc,
+      commandLine: fallbackCommandLine,
+      stdout: trimmed,
+      exitCode: 0,
+      alreadyUpToDate: _isAlreadyUpToDateOutput(trimmed, ''),
+    );
+  }
+
+  static PackageUpgradeExecutionResult _parseDetailedHelperRpc({
+    required dynamic rpcResponse,
+    required String packageName,
+    required String fallbackCommandLine,
+  }) {
+    if (rpcResponse is List && rpcResponse.length > 1 && rpcResponse[0] == 0) {
+      final resMap = rpcResponse[1];
+      if (resMap is Map) {
+        final rawStdout = resMap['stdout']?.toString().trim() ?? '';
+        final rawStderr = resMap['stderr']?.toString().trim() ?? '';
+        final execCode = resMap['code'] is num
+            ? (resMap['code'] as num).toInt()
+            : (int.tryParse('${resMap['code']}') ?? 0);
+
+        if (rawStdout.startsWith('{') && rawStdout.endsWith('}')) {
+          return _parseDetailedHelperOutputString(
+            raw: rawStdout,
+            packageName: packageName,
+            fallbackCommandLine: fallbackCommandLine,
+          );
+        }
+
+        if (execCode != 0) {
+          final err = rawStderr.isNotEmpty
+              ? rawStderr
+              : (rawStdout.isNotEmpty
+                    ? rawStdout
+                    : 'Command failed with exit code $execCode');
+          final RpcResult<String> rpc;
+          if (execCode == 127) {
+            rpc = RpcResult.methodNotFound(err);
+          } else if (execCode == 126 ||
+              err.toLowerCase().contains('permission denied')) {
+            rpc = RpcResult.permissionDenied(err);
+          } else {
+            rpc = RpcResult.failed(err, code: execCode);
+          }
+          return PackageUpgradeExecutionResult(
+            packageName: packageName,
+            rpcResult: rpc,
+            commandLine: fallbackCommandLine,
+            stdout: rawStdout,
+            stderr: rawStderr,
+            exitCode: execCode,
+            isFatalSystemError: _isFatalSystemFailure(
+              rpc,
+              rawStdout,
+              rawStderr,
+            ),
+          );
+        }
+
+        return PackageUpgradeExecutionResult(
+          packageName: packageName,
+          rpcResult: RpcResult.success(
+            rawStdout.isNotEmpty ? rawStdout : 'Action completed successfully',
+          ),
+          commandLine: fallbackCommandLine,
+          stdout: rawStdout,
+          stderr: rawStderr,
+          exitCode: 0,
+          alreadyUpToDate: _isAlreadyUpToDateOutput(rawStdout, rawStderr),
+        );
+      }
+    }
+
+    final rpc = RpcResult.fromUbusResponse<String>(
+      rpcResponse,
+      (d) => d.toString(),
+    );
+    return PackageUpgradeExecutionResult(
+      packageName: packageName,
+      rpcResult: rpc,
+      commandLine: fallbackCommandLine,
+      stdout: rpc.data ?? '',
+      stderr: rpc.errorMessage ?? '',
+      exitCode: rpc.errorCode,
+      isFatalSystemError: _isFatalSystemFailure(
+        rpc,
+        rpc.data ?? '',
+        rpc.errorMessage ?? '',
+      ),
+    );
+  }
+
   /// Safely upgrade a single package by exact name
   Future<RpcResult<String>> upgradePackage(String packageName) async {
+    final detailed = await upgradePackageDetailed(
+      packageName,
+      refreshDashboardOnSuccess: true,
+    );
+    return detailed.rpcResult;
+  }
+
+  /// Upgrades a single package returning full command, stdout/stderr, and exit details.
+  Future<PackageUpgradeExecutionResult> upgradePackageDetailed(
+    String packageName, {
+    bool refreshDashboardOnSuccess = false,
+  }) async {
     final clean = packageName.trim();
     if (clean.isEmpty) {
-      return RpcResult.failed('Package name cannot be empty');
-    }
-    if (!RegExp(r'^[a-zA-Z0-9_\-\.\+]+$').hasMatch(clean)) {
-      return RpcResult.failed(
-        'Invalid package name "$clean". Only alphanumeric characters, dashes, underscores, dots, and plus signs are permitted.',
+      return PackageUpgradeExecutionResult(
+        packageName: packageName,
+        rpcResult: RpcResult.failed('Package name cannot be empty'),
+        commandLine: '',
       );
     }
-    return managePackageResult(packageName: clean, action: 'upgrade');
+    if (!_validPackageNameRegex.hasMatch(clean)) {
+      return PackageUpgradeExecutionResult(
+        packageName: clean,
+        rpcResult: RpcResult.failed(
+          'Invalid package name "$clean". Only alphanumeric characters, dashes, underscores, dots, and plus signs are permitted.',
+        ),
+        commandLine: '',
+      );
+    }
+    return _managePackageDetailed(
+      packageName: clean,
+      action: 'upgrade',
+      refreshDashboardOnSuccess: refreshDashboardOnSuccess,
+    );
+  }
+
+  /// Sequentially upgrades [packages] (optionally skipping critical core packages),
+  /// emitting live console-style [PackageBulkUpgradeProgress] snapshots.
+  Future<PackageBulkUpgradeProgress> upgradePackagesBatch(
+    List<OpenWrtPackage> packages, {
+    bool includeCore = false,
+    bool Function()? isCancelled,
+    void Function(PackageBulkUpgradeProgress progress)? onProgress,
+  }) async {
+    final filtered = includeCore
+        ? packages
+        : packages.where((p) => !isCriticalPackage(p.name)).toList();
+    final queue = orderPackagesForUpgrade(filtered);
+    final engineLabel = _engine == PackageManagerEngine.apk ? 'APK' : 'OPKG';
+
+    if (queue.isEmpty) {
+      const emptyProgress = PackageBulkUpgradeProgress(
+        totalCount: 0,
+        completedCount: 0,
+        currentIndex: 0,
+        consoleOutput: '# No eligible packages selected for upgrade.',
+        isFinished: true,
+      );
+      onProgress?.call(emptyProgress);
+      return emptyProgress;
+    }
+
+    final buffer = StringBuffer()
+      ..writeln(
+        '# $engineLabel batch upgrade started (${queue.length} package${queue.length == 1 ? '' : 's'})',
+      );
+    final results = <PackageUpgradeItemResult>[];
+    var stoppedEarlyByUser = false;
+    var stoppedDueToFatal = false;
+
+    void appendLine(String line) {
+      if (buffer.length > 400000) return;
+      buffer.writeln(line);
+    }
+
+    void emit({
+      required int completedCount,
+      required int currentIndex,
+      OpenWrtPackage? currentPackage,
+      bool isFinished = false,
+    }) {
+      onProgress?.call(
+        PackageBulkUpgradeProgress(
+          totalCount: queue.length,
+          completedCount: completedCount,
+          currentIndex: currentIndex,
+          currentPackage: currentPackage,
+          consoleOutput: buffer.toString().trimRight(),
+          itemResults: List.unmodifiable(results),
+          isFinished: isFinished,
+          isCancelled: stoppedEarlyByUser,
+          isStopping: !isFinished && (isCancelled?.call() ?? false),
+          stoppedDueToFatalError: stoppedDueToFatal,
+        ),
+      );
+    }
+
+    for (var i = 0; i < queue.length; i++) {
+      if (isCancelled?.call() == true) {
+        stoppedEarlyByUser = true;
+        for (var j = i; j < queue.length; j++) {
+          final rem = queue[j];
+          results.add(
+            PackageUpgradeItemResult(
+              package: rem,
+              outcome: PackageUpgradeOutcome.skipped,
+              errorMessage: 'Cancelled by user',
+              isCore: isCriticalPackage(rem.name),
+            ),
+          );
+        }
+        appendLine('\n# Stopped by user before starting ${queue[i].name}.');
+        break;
+      }
+
+      final pkg = queue[i];
+      final pkgIsCore = isCriticalPackage(pkg.name);
+      final verDiff = (pkg.newVersion != null && pkg.newVersion!.isNotEmpty)
+          ? ' (${pkg.version} -> ${pkg.newVersion})'
+          : '';
+
+      appendLine(
+        '\n[${i + 1}/${queue.length}] Upgrading ${pkg.name}$verDiff...',
+      );
+      emit(
+        completedCount: results.length,
+        currentIndex: i + 1,
+        currentPackage: pkg,
+      );
+
+      final stopwatch = Stopwatch()..start();
+      PackageUpgradeExecutionResult exec;
+      try {
+        exec = await upgradePackageDetailed(
+          pkg.name,
+          refreshDashboardOnSuccess: false,
+        );
+      } catch (e) {
+        exec = PackageUpgradeExecutionResult(
+          packageName: pkg.name,
+          rpcResult: RpcResult.networkError('Unexpected error: $e'),
+          commandLine:
+              '${_engine == PackageManagerEngine.apk ? 'apk' : 'opkg'} upgrade ${pkg.name}',
+        );
+      }
+      stopwatch.stop();
+
+      if (exec.commandLine.isNotEmpty) {
+        appendLine('\$ ${exec.commandLine}');
+      }
+      final combined = exec.combinedOutput;
+      if (combined.isNotEmpty) {
+        appendLine(combined);
+      }
+
+      final PackageUpgradeOutcome outcome;
+      String? errSummary;
+      if (exec.isSuccess) {
+        outcome = exec.alreadyUpToDate
+            ? PackageUpgradeOutcome.alreadyUpToDate
+            : PackageUpgradeOutcome.upgraded;
+        appendLine(
+          '[OK] ${pkg.name} ${exec.alreadyUpToDate ? 'already up to date' : 'upgraded'} (${stopwatch.elapsedMilliseconds} ms)',
+        );
+      } else {
+        outcome = PackageUpgradeOutcome.failed;
+        errSummary = exec.rpcResult.userFriendlyPackageError;
+        final codeSuffix = exec.exitCode != null
+            ? ' (exit ${exec.exitCode})'
+            : '';
+        appendLine('[ERROR$codeSuffix] ${pkg.name}: $errSummary');
+      }
+
+      results.add(
+        PackageUpgradeItemResult(
+          package: pkg,
+          outcome: outcome,
+          commandLine: exec.commandLine,
+          stdout: exec.stdout,
+          stderr: exec.stderr,
+          exitCode: exec.exitCode,
+          errorMessage: errSummary,
+          duration: stopwatch.elapsed,
+          isCore: pkgIsCore,
+          isStorageOrReadOnlyError: exec.hasStorageOrReadOnlyError,
+          isMemoryError: exec.hasMemoryError,
+        ),
+      );
+
+      if (!exec.isSuccess && exec.isFatalSystemError) {
+        stoppedDueToFatal = true;
+        for (var j = i + 1; j < queue.length; j++) {
+          final rem = queue[j];
+          results.add(
+            PackageUpgradeItemResult(
+              package: rem,
+              outcome: PackageUpgradeOutcome.skipped,
+              errorMessage: errSummary ?? 'Halted due to system error',
+              isCore: isCriticalPackage(rem.name),
+            ),
+          );
+        }
+        appendLine('\n# Upgrade halted early due to system error: $errSummary');
+        emit(
+          completedCount: results.length,
+          currentIndex: i + 1,
+          currentPackage: pkg,
+        );
+        break;
+      }
+
+      emit(
+        completedCount: results.length,
+        currentIndex: i + 1,
+        currentPackage: pkg,
+      );
+    }
+
+    if (results.any((r) => r.isSuccess)) {
+      // Trigger dashboard telemetry refresh in the background so finishing a
+      // batch upgrade immediately unlocks the summary UI instead of stalling on
+      // unrelated dashboard/client RPCs or momentary web-server restarts.
+      try {
+        unawaited(_refreshDashboard().then((_) {}, onError: (_) {}));
+      } catch (_) {}
+    }
+
+    appendLine(
+      '\n# Finished: ${results.where((r) => r.isSuccess).length} succeeded, '
+      '${results.where((r) => r.outcome == PackageUpgradeOutcome.failed).length} failed, '
+      '${results.where((r) => r.outcome == PackageUpgradeOutcome.skipped).length} skipped.',
+    );
+
+    final finalProgress = PackageBulkUpgradeProgress(
+      totalCount: queue.length,
+      completedCount: results.length,
+      currentIndex: queue.length,
+      consoleOutput: buffer.toString().trimRight(),
+      itemResults: List.unmodifiable(results),
+      isFinished: true,
+      isCancelled: stoppedEarlyByUser,
+      stoppedDueToFatalError: stoppedDueToFatal,
+    );
+    onProgress?.call(finalProgress);
+    return finalProgress;
   }
 
   /// Install a custom package from a URL or custom package name
@@ -763,19 +1174,57 @@ class PackageController {
     required String packageName,
     required String action,
   }) async {
+    final detailed = await _managePackageDetailed(
+      packageName: packageName,
+      action: action,
+      refreshDashboardOnSuccess: true,
+    );
+    return detailed.rpcResult;
+  }
+
+  Future<PackageUpgradeExecutionResult> _managePackageDetailed({
+    required String packageName,
+    required String action,
+    required bool refreshDashboardOnSuccess,
+  }) async {
+    final engine = _engine;
+    final isApk = engine == PackageManagerEngine.apk;
+    final cmd = isApk ? 'apk' : 'opkg';
+    final cleanPkg = packageName.trim();
+    final fallbackCmdLine = cleanPkg.isEmpty
+        ? '$cmd $action'
+        : '$cmd $action $cleanPkg';
+
     if (_isReviewerMode) {
-      return RpcResult.success(
-        'Action $action on "$packageName" completed successfully (Reviewer Mode)',
+      final rpc = RpcResult.success(
+        'Action $action on "$cleanPkg" completed successfully (Reviewer Mode)',
+      );
+      if (refreshDashboardOnSuccess) {
+        await _refreshDashboard();
+      }
+      return PackageUpgradeExecutionResult(
+        packageName: cleanPkg,
+        rpcResult: rpc,
+        commandLine: fallbackCmdLine,
+        stdout: 'OK: Action $action on $cleanPkg completed (Reviewer Mode)',
+        exitCode: 0,
       );
     }
     if (_ip == null || _sysauth == null) {
-      return RpcResult.networkError('No active router session');
+      return PackageUpgradeExecutionResult(
+        packageName: cleanPkg,
+        rpcResult: RpcResult.networkError('No active router session'),
+        commandLine: fallbackCmdLine,
+      );
     }
 
-    final engine = _engine;
     if (engine == PackageManagerEngine.none) {
-      return RpcResult.methodNotFound(
-        'No package manager detected on this router',
+      return PackageUpgradeExecutionResult(
+        packageName: cleanPkg,
+        rpcResult: RpcResult.methodNotFound(
+          'No package manager detected on this router',
+        ),
+        commandLine: fallbackCmdLine,
       );
     }
 
@@ -783,49 +1232,45 @@ class PackageController {
     final ip = _ip!;
     final sysauth = _sysauth!;
     final useHttps = _useHttps;
-    final isApk = engine == PackageManagerEngine.apk;
-    final cmd = isApk ? 'apk' : 'opkg';
-    final cleanPkg = packageName.trim();
+    final List<String> helperArgs;
+    if (action == 'update') {
+      helperArgs = ['update'];
+    } else if (cleanPkg.isNotEmpty) {
+      helperArgs = [action, cleanPkg];
+    } else {
+      helperArgs = [action];
+    }
 
     // 1. LuCI universal backend via streaming cgi-exec:
     try {
-      final List<String> helperArgs;
-      if (action == 'update') {
-        helperArgs = ['update'];
-      } else if (cleanPkg.isNotEmpty) {
-        helperArgs = [action, cleanPkg];
-      } else {
-        helperArgs = [action];
-      }
-
       final cgiRes = await api.execDirectCgi(
         ip,
         sysauth,
         useHttps,
         command: '/usr/libexec/package-manager-call',
         params: helperArgs,
+        stderr: 1,
       );
 
       if (cgiRes != null && cgiRes.trim().isNotEmpty) {
-        final parsed = _parseHelperOutputString(cgiRes);
-        if (parsed.isSuccess) {
-          await _refreshDashboard();
+        final trimmed = cgiRes.trim();
+        final lower = trimmed.toLowerCase();
+        if (!lower.startsWith('<!doctype') && !lower.startsWith('<html')) {
+          final parsed = _parseDetailedHelperOutputString(
+            raw: trimmed,
+            packageName: cleanPkg,
+            fallbackCommandLine: fallbackCmdLine,
+          );
+          if (parsed.isSuccess && refreshDashboardOnSuccess) {
+            await _refreshDashboard();
+          }
+          return parsed;
         }
-        return parsed;
       }
     } catch (_) {}
 
     // 2. Secondary fallback: file.exec /usr/libexec/package-manager-call
     try {
-      final List<String> helperArgs;
-      if (action == 'update') {
-        helperArgs = ['update'];
-      } else if (cleanPkg.isNotEmpty) {
-        helperArgs = [action, cleanPkg];
-      } else {
-        helperArgs = [action];
-      }
-
       final helperRpc = await api.call(
         ip,
         sysauth,
@@ -838,19 +1283,22 @@ class PackageController {
         },
       );
 
-      final parsedHelper = _parsePackageHelperOutput(helperRpc);
-      // If package-manager-call executed (even if command failed), return its structured result
-      if (!parsedHelper.isMethodNotFound) {
-        if (parsedHelper.isSuccess) {
+      final parsedHelper = _parseDetailedHelperRpc(
+        rpcResponse: helperRpc,
+        packageName: cleanPkg,
+        fallbackCommandLine: fallbackCmdLine,
+      );
+      if (!parsedHelper.rpcResult.isMethodNotFound) {
+        if (parsedHelper.isSuccess && refreshDashboardOnSuccess) {
           await _refreshDashboard();
         }
         return parsedHelper;
       }
     } catch (_) {}
 
-    // 2. Direct binary fallback (apk / opkg)
+    // 3. Direct binary fallback (apk / opkg)
     try {
-      List<String> rawArgs;
+      final List<String> rawArgs;
       if (action == 'install') {
         rawArgs = isApk ? ['add', cleanPkg] : ['install', cleanPkg];
       } else if (action == 'remove') {
@@ -858,14 +1306,13 @@ class PackageController {
       } else if (action == 'update') {
         rawArgs = ['update'];
       } else if (action == 'upgrade') {
-        rawArgs = isApk
-            ? ['add', '--upgrade', cleanPkg]
-            : ['upgrade', cleanPkg];
+        rawArgs = ['upgrade', cleanPkg];
       } else {
         rawArgs = [action];
         if (cleanPkg.isNotEmpty) rawArgs.add(cleanPkg);
       }
 
+      final directCmdLine = '$cmd ${rawArgs.join(' ')}';
       final rawRpc = await api.call(
         ip,
         sysauth,
@@ -874,6 +1321,16 @@ class PackageController {
         method: 'exec',
         params: {'command': cmd, 'params': rawArgs},
       );
+
+      String rawStdout = '';
+      String rawStderr = '';
+      int? rawCode;
+      if (rawRpc is List && rawRpc.length > 1 && rawRpc[1] is Map) {
+        final m = rawRpc[1] as Map;
+        rawStdout = m['stdout']?.toString().trim() ?? '';
+        rawStderr = m['stderr']?.toString().trim() ?? '';
+        rawCode = m['code'] is num ? (m['code'] as num).toInt() : null;
+      }
 
       final result = RpcResult.classifyExecResult<String>(rawRpc, (data) {
         if (data is Map && data['stdout'] != null) {
@@ -889,15 +1346,33 @@ class PackageController {
         unawaited(_redetectCapabilities());
       }
 
-      if (result.isSuccess) {
+      if (result.isSuccess && refreshDashboardOnSuccess) {
         await _refreshDashboard();
       }
 
-      return result;
+      return PackageUpgradeExecutionResult(
+        packageName: cleanPkg,
+        rpcResult: result,
+        commandLine: directCmdLine,
+        stdout: rawStdout.isNotEmpty ? rawStdout : (result.data ?? ''),
+        stderr: rawStderr,
+        exitCode: rawCode ?? result.errorCode ?? (result.isSuccess ? 0 : null),
+        alreadyUpToDate:
+            result.isSuccess && _isAlreadyUpToDateOutput(rawStdout, rawStderr),
+        isFatalSystemError:
+            !result.isSuccess &&
+            _isFatalSystemFailure(result, rawStdout, rawStderr),
+      );
     } catch (e) {
       Logger.error('Failed package action $action for $cleanPkg: $e');
-      return RpcResult.networkError(
+      final rpc = RpcResult<String>.networkError(
         'Network error executing package action: $e',
+      );
+      return PackageUpgradeExecutionResult(
+        packageName: cleanPkg,
+        rpcResult: rpc,
+        commandLine: fallbackCmdLine,
+        stderr: e.toString(),
       );
     }
   }

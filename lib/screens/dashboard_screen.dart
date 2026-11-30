@@ -23,6 +23,7 @@ import 'package:yet_another_luci_app/modules/system_monitoring/models/system_met
 import 'package:yet_another_luci_app/modules/system_monitoring/models/router_temperature.dart';
 import 'package:yet_another_luci_app/modules/system_monitoring/screens/system_monitoring_screen.dart';
 import 'package:yet_another_luci_app/modules/system_monitoring/widgets/add_rpc_handler_dialog.dart';
+import 'package:yet_another_luci_app/modules/bandwidth_monitor/screens/bandwidth_monitor_screen.dart';
 import 'package:yet_another_luci_app/modules/wireless_management/screens/guest_wifi_management_screen.dart';
 import 'package:yet_another_luci_app/modules/vpn_connectivity/screens/vpn_connectivity_screen.dart';
 import 'package:yet_another_luci_app/screens/manage_routers_screen.dart';
@@ -69,7 +70,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
       final appState = ref.read(appStateProvider);
       if (appState.dashboardData == null ||
           appState.dashboardData?['boardInfo'] == null) {
-        appState.fetchDashboardData(force: true);
+        // Coalesce with any in-flight login fetch for the same router instead of
+        // launching a duplicate overlapping request wave with force: true.
+        appState.fetchDashboardData();
       }
     });
   }
@@ -475,7 +478,63 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     return niceResidual * magnitude;
   }
 
-  Widget _buildRealtimeThroughputCard(AppState appState) {
+  void _openBandwidthMonitor(BuildContext context) {
+    final module = LuciModuleRegistry.instance.getModule('bandwidth_monitor');
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (ctx) => module != null
+            ? module.buildScreen(ctx)
+            : const BandwidthMonitorScreen(),
+      ),
+    );
+  }
+
+  Widget _buildBandwidthMonitorPill(BuildContext context) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    final l10n = AppLocalizations.of(context);
+    final label = l10n?.modBandwidthMonitorName ?? 'Bandwidth Monitor';
+
+    return FilledButton.tonal(
+      key: const Key('dashboard_bandwidth_monitor_shortcut'),
+      onPressed: () => _openBandwidthMonitor(context),
+      style: FilledButton.styleFrom(
+        backgroundColor: colorScheme.secondaryContainer,
+        foregroundColor: colorScheme.onSecondaryContainer,
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        minimumSize: const Size(48, 34),
+        tapTargetSize: MaterialTapTargetSize.padded,
+        visualDensity: VisualDensity.standard,
+        shape: const StadiumBorder(),
+        textStyle: theme.textTheme.labelMedium?.copyWith(
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const ExcludeSemantics(child: Icon(Icons.speed_rounded, size: 16)),
+          const SizedBox(width: 6),
+          Flexible(
+            child: Text(label, maxLines: 2, overflow: TextOverflow.ellipsis),
+          ),
+          const SizedBox(width: 2),
+          const ExcludeSemantics(
+            child: Icon(Icons.chevron_right_rounded, size: 16),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildRealtimeThroughputCard(
+    AppState appState, {
+    bool showHeaderInCard = false,
+    bool isWide = false,
+  }) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    final l10n = AppLocalizations.of(context);
     final prefs = appState.dashboardPreferences;
 
     List<double> rxHistory;
@@ -529,259 +588,311 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
         currentTxRate > 0;
     final isSwitchingRouter =
         appState.isLoading && appState.dashboardData == null;
+    final double effectiveRxRate = isSwitchingRouter ? 0.0 : currentRxRate;
+    final double effectiveTxRate = isSwitchingRouter ? 0.0 : currentTxRate;
 
-    final card = Card(
-      elevation: 2,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
-      clipBehavior: Clip.antiAlias,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          if (throughputLabel.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.only(top: 8.0),
-              child: Center(
-                child: Text(
-                  'Throughput$throughputLabel',
-                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                    color: Theme.of(
-                      context,
-                    ).colorScheme.onSurface.withValues(alpha: 0.7),
-                    fontWeight: FontWeight.w500,
-                  ),
-                ),
-              ),
-            ),
-          Padding(
-            padding: const EdgeInsets.symmetric(
-              horizontal: 16.0,
-              vertical: 8.0,
-            ),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Center(
-                    child: _buildSpeedIndicator(
-                      Icons.arrow_downward,
-                      LuciColors.rx,
-                      '',
-                      isSwitchingRouter ? 0.0 : currentRxRate,
-                    ),
-                  ),
-                ),
-                Expanded(
-                  child: Center(
-                    child: _buildSpeedIndicator(
-                      Icons.arrow_upward,
-                      LuciColors.tx,
-                      '',
-                      isSwitchingRouter ? 0.0 : currentTxRate,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 8),
-          Expanded(
-            child: Padding(
-              padding: const EdgeInsets.only(top: 16.0),
-              child: AnimatedSwitcher(
-                duration: const Duration(milliseconds: 600),
-                transitionBuilder: (Widget child, Animation<double> animation) {
-                  return FadeTransition(
-                    opacity: animation,
-                    child: SlideTransition(
-                      position:
-                          Tween<Offset>(
-                            begin: const Offset(0, 0.2),
-                            end: Offset.zero,
-                          ).animate(
-                            CurvedAnimation(
-                              parent: animation,
-                              curve: Curves.easeOutCubic,
-                            ),
-                          ),
-                      child: child,
-                    ),
-                  );
-                },
-                child: hasValidData && !isSwitchingRouter
-                    ? Column(
-                        key: const ValueKey('throughput_chart_content'),
+    final Color rxColor = LuciColors.accessibleRx(context);
+    final Color txColor = LuciColors.accessibleTx(context);
+    final String rxLabel = l10n?.bandwidthTotalDownload ?? 'Download';
+    final String txLabel = l10n?.bandwidthTotalUpload ?? 'Upload';
+    final String cardTitle =
+        l10n?.cardRealtimeTraffic ?? 'Real-time Network Traffic';
+
+    final double yAxisScale =
+        (MediaQuery.textScalerOf(context).scale(11.0) / 11.0).clamp(1.0, 2.0);
+    final double yAxisReservedSize = (72.0 * yAxisScale).clamp(72.0, 116.0);
+    final Duration switchDuration = MediaQuery.disableAnimationsOf(context)
+        ? Duration.zero
+        : const Duration(milliseconds: 600);
+
+    final card = ConstrainedBox(
+      constraints: BoxConstraints(minHeight: isWide ? 240 : 220),
+      child: Card(
+        semanticContainer: false,
+        margin: EdgeInsets.zero,
+        clipBehavior: Clip.antiAlias,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (showHeaderInCard)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16.0, 8.0, 12.0, 0.0),
+                child: LayoutBuilder(
+                  builder: (context, constraints) {
+                    final headerTitle = Semantics(
+                      container: true,
+                      header: true,
+                      child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          Expanded(
-                            child: Padding(
-                              padding: const EdgeInsets.only(
-                                bottom: 12.0,
-                                left: 4.0,
-                                right: 12.0,
-                              ),
-                              child: LineChart(
-                                key: ValueKey(
-                                  'chart_${appState.selectedRouter?.id}',
-                                ),
-                                LineChartData(
-                                  minX: 0,
-                                  maxX: 49,
-                                  minY: 0,
-                                  maxY: chartMaxY,
-                                  gridData: FlGridData(
-                                    show: true,
-                                    drawVerticalLine: false,
-                                    horizontalInterval: chartInterval > 0
-                                        ? chartInterval
-                                        : 1.0,
-                                    getDrawingHorizontalLine: (val) => FlLine(
-                                      color: Theme.of(context)
-                                          .colorScheme
-                                          .outlineVariant
-                                          .withValues(alpha: 0.2),
-                                      strokeWidth: 1,
-                                    ),
-                                  ),
-                                  titlesData: FlTitlesData(
-                                    show: true,
-                                    topTitles: const AxisTitles(
-                                      sideTitles: SideTitles(showTitles: false),
-                                    ),
-                                    rightTitles: const AxisTitles(
-                                      sideTitles: SideTitles(showTitles: false),
-                                    ),
-                                    bottomTitles: const AxisTitles(
-                                      sideTitles: SideTitles(showTitles: false),
-                                    ),
-                                    leftTitles: AxisTitles(
-                                      sideTitles: SideTitles(
-                                        showTitles: true,
-                                        reservedSize: 72,
-                                        interval: chartInterval > 0
-                                            ? chartInterval
-                                            : 1.0,
-                                        getTitlesWidget: (value, meta) {
-                                          if (value < -0.001 ||
-                                              value >= chartMaxY * 0.95) {
-                                            return const SizedBox.shrink();
-                                          }
-                                          return SideTitleWidget(
-                                            meta: meta,
-                                            space: 6,
-                                            fitInside:
-                                                SideTitleFitInsideData.fromTitleMeta(
-                                                  meta,
-                                                ),
-                                            child: Text(
-                                              _formatSpeedCompact(value),
-                                              style: TextStyle(
-                                                fontSize: 10,
-                                                color: Theme.of(context)
-                                                    .colorScheme
-                                                    .onSurfaceVariant
-                                                    .withValues(alpha: 0.75),
-                                                fontWeight: FontWeight.w600,
-                                              ),
-                                              textAlign: TextAlign.right,
-                                            ),
-                                          );
-                                        },
-                                      ),
-                                    ),
-                                  ),
-                                  borderData: FlBorderData(show: false),
-                                  lineTouchData: LineTouchData(
-                                    touchTooltipData: LineTouchTooltipData(
-                                      fitInsideVertically: true,
-                                      getTooltipColor: (LineBarSpot spot) =>
-                                          Theme.of(context).colorScheme.surface
-                                              .withValues(alpha: 0.95),
-                                      tooltipBorderRadius:
-                                          BorderRadius.circular(8),
-                                      tooltipPadding:
-                                          const EdgeInsets.symmetric(
-                                            horizontal: 12,
-                                            vertical: 8,
-                                          ),
-                                      getTooltipItems:
-                                          (List<LineBarSpot> touchedSpots) {
-                                            return touchedSpots.map((barSpot) {
-                                              final flSpot = barSpot;
-                                              final isRx =
-                                                  barSpot.barIndex == 0;
-                                              final Color color =
-                                                  flSpot
-                                                      .bar
-                                                      .gradient
-                                                      ?.colors
-                                                      .first ??
-                                                  flSpot.bar.color ??
-                                                  Colors.white;
-
-                                              return LineTooltipItem(
-                                                '${isRx ? "RX" : "TX"}: ${_formatSpeed(flSpot.y)}',
-                                                TextStyle(
-                                                  color: color,
-                                                  fontWeight: FontWeight.w900,
-                                                ),
-                                                textAlign: TextAlign.left,
-                                              );
-                                            }).toList();
-                                          },
-                                    ),
-                                  ),
-                                  lineBarsData: [
-                                    _buildLineChartBarData(rxHistory, [
-                                      LuciColors.rx,
-                                      LuciColors.rx,
-                                    ], isRx: true),
-                                    _buildLineChartBarData(txHistory, [
-                                      LuciColors.tx,
-                                      LuciColors.tx,
-                                    ], isRx: false),
-                                  ],
-                                ),
-                                duration: Duration.zero,
+                          ExcludeSemantics(
+                            child: Icon(
+                              Icons.swap_vert,
+                              size: 18,
+                              color: colorScheme.primary,
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Flexible(
+                            child: Text(
+                              cardTitle,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.titleSmall?.copyWith(
+                                fontWeight: FontWeight.bold,
+                                color: colorScheme.onSurface,
+                                letterSpacing: 0.3,
                               ),
                             ),
                           ),
                         ],
-                      )
-                    : Center(
-                        key: ValueKey('loading_${appState.selectedRouter?.id}'),
-                        child: FittedBox(
-                          fit: BoxFit.scaleDown,
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: [
-                              Icon(
-                                Icons.trending_up,
-                                size: 48,
-                                color: Theme.of(
-                                  context,
-                                ).colorScheme.onSurface.withValues(alpha: 0.7),
-                              ),
-                              const SizedBox(height: 8),
-                              Text(
-                                isSwitchingRouter
-                                    ? 'Switching router...'
-                                    : 'Collecting throughput data...',
-                                style: Theme.of(context).textTheme.bodyMedium
-                                    ?.copyWith(
-                                      color: Theme.of(context)
-                                          .colorScheme
-                                          .onSurface
-                                          .withValues(alpha: 0.8),
-                                    ),
-                              ),
-                            ],
-                          ),
-                        ),
                       ),
+                    );
+                    final actionButton = _buildBandwidthMonitorPill(context);
+                    return _buildResponsiveHeaderRow(
+                      context,
+                      title: headerTitle,
+                      action: actionButton,
+                      constraints: constraints,
+                      stackWidthThreshold: 400.0,
+                      verticalSpacing: 4.0,
+                    );
+                  },
+                ),
+              ),
+            if (throughputLabel.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 8.0),
+                child: Center(
+                  child: Text(
+                    'Throughput$throughputLabel',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: colorScheme.onSurfaceVariant,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+              ),
+            Padding(
+              padding: EdgeInsets.symmetric(
+                horizontal: 16.0,
+                vertical: showHeaderInCard ? 4.0 : 8.0,
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Center(
+                      child: _buildSpeedIndicator(
+                        Icons.arrow_downward,
+                        rxColor,
+                        '',
+                        effectiveRxRate,
+                        semanticPrefix: rxLabel,
+                      ),
+                    ),
+                  ),
+                  Expanded(
+                    child: Center(
+                      child: _buildSpeedIndicator(
+                        Icons.arrow_upward,
+                        txColor,
+                        '',
+                        effectiveTxRate,
+                        semanticPrefix: txLabel,
+                      ),
+                    ),
+                  ),
+                ],
               ),
             ),
-          ),
-        ],
+            SizedBox(height: showHeaderInCard ? 4 : 8),
+            SizedBox(
+              height: isWide ? 148 : 164,
+              child: Padding(
+                padding: const EdgeInsets.only(top: 12.0),
+                child: AnimatedSwitcher(
+                  duration: switchDuration,
+                  transitionBuilder:
+                      (Widget child, Animation<double> animation) {
+                        return FadeTransition(
+                          opacity: animation,
+                          child: SlideTransition(
+                            position:
+                                Tween<Offset>(
+                                  begin: const Offset(0, 0.2),
+                                  end: Offset.zero,
+                                ).animate(
+                                  CurvedAnimation(
+                                    parent: animation,
+                                    curve: Curves.easeOutCubic,
+                                  ),
+                                ),
+                            child: child,
+                          ),
+                        );
+                      },
+                  child: hasValidData && !isSwitchingRouter
+                      ? Padding(
+                          key: const ValueKey('throughput_chart_content'),
+                          padding: const EdgeInsets.only(
+                            bottom: 12.0,
+                            left: 4.0,
+                            right: 12.0,
+                          ),
+                          child: Semantics(
+                            container: true,
+                            label: cardTitle,
+                            value:
+                                '$rxLabel: ${_formatSpeed(effectiveRxRate)}, '
+                                '$txLabel: ${_formatSpeed(effectiveTxRate)}',
+                            excludeSemantics: true,
+                            child: LineChart(
+                              key: ValueKey(
+                                'chart_${appState.selectedRouter?.id}',
+                              ),
+                              LineChartData(
+                                minX: 0,
+                                maxX: 49,
+                                minY: 0,
+                                maxY: chartMaxY,
+                                gridData: FlGridData(
+                                  show: true,
+                                  drawVerticalLine: false,
+                                  horizontalInterval: chartInterval > 0
+                                      ? chartInterval
+                                      : 1.0,
+                                  getDrawingHorizontalLine: (val) => FlLine(
+                                    color: colorScheme.outlineVariant
+                                        .withValues(alpha: 0.2),
+                                    strokeWidth: 1,
+                                  ),
+                                ),
+                                titlesData: FlTitlesData(
+                                  show: true,
+                                  topTitles: const AxisTitles(
+                                    sideTitles: SideTitles(showTitles: false),
+                                  ),
+                                  rightTitles: const AxisTitles(
+                                    sideTitles: SideTitles(showTitles: false),
+                                  ),
+                                  bottomTitles: const AxisTitles(
+                                    sideTitles: SideTitles(showTitles: false),
+                                  ),
+                                  leftTitles: AxisTitles(
+                                    sideTitles: SideTitles(
+                                      showTitles: true,
+                                      reservedSize: yAxisReservedSize,
+                                      interval: chartInterval > 0
+                                          ? chartInterval
+                                          : 1.0,
+                                      getTitlesWidget: (value, meta) {
+                                        if (value < -0.001 ||
+                                            value >= chartMaxY * 0.95) {
+                                          return const SizedBox.shrink();
+                                        }
+                                        return SideTitleWidget(
+                                          meta: meta,
+                                          space: 6,
+                                          fitInside:
+                                              SideTitleFitInsideData.fromTitleMeta(
+                                                meta,
+                                              ),
+                                          child: Text(
+                                            _formatSpeedCompact(value),
+                                            style: theme.textTheme.labelSmall
+                                                ?.copyWith(
+                                                  color: colorScheme
+                                                      .onSurfaceVariant,
+                                                  fontWeight: FontWeight.w600,
+                                                ),
+                                            textAlign: TextAlign.right,
+                                          ),
+                                        );
+                                      },
+                                    ),
+                                  ),
+                                ),
+                                borderData: FlBorderData(show: false),
+                                lineTouchData: LineTouchData(
+                                  touchTooltipData: LineTouchTooltipData(
+                                    fitInsideVertically: true,
+                                    getTooltipColor: (LineBarSpot spot) =>
+                                        colorScheme.inverseSurface,
+                                    tooltipBorderRadius: BorderRadius.circular(
+                                      8,
+                                    ),
+                                    tooltipPadding: const EdgeInsets.symmetric(
+                                      horizontal: 12,
+                                      vertical: 8,
+                                    ),
+                                    getTooltipItems:
+                                        (List<LineBarSpot> touchedSpots) {
+                                          return touchedSpots.map((barSpot) {
+                                            final isRx = barSpot.barIndex == 0;
+                                            return LineTooltipItem(
+                                              '${isRx ? "RX" : "TX"}: ${_formatSpeed(barSpot.y)}',
+                                              TextStyle(
+                                                color: colorScheme
+                                                    .onInverseSurface,
+                                                fontWeight: FontWeight.w900,
+                                              ),
+                                              textAlign: TextAlign.left,
+                                            );
+                                          }).toList();
+                                        },
+                                  ),
+                                ),
+                                lineBarsData: [
+                                  _buildLineChartBarData(rxHistory, [
+                                    rxColor,
+                                    rxColor,
+                                  ], isRx: true),
+                                  _buildLineChartBarData(txHistory, [
+                                    txColor,
+                                    txColor,
+                                  ], isRx: false),
+                                ],
+                              ),
+                              duration: Duration.zero,
+                            ),
+                          ),
+                        )
+                      : Center(
+                          key: ValueKey(
+                            'loading_${appState.selectedRouter?.id}',
+                          ),
+                          child: FittedBox(
+                            fit: BoxFit.scaleDown,
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                ExcludeSemantics(
+                                  child: Icon(
+                                    Icons.trending_up,
+                                    size: 48,
+                                    color: colorScheme.onSurfaceVariant,
+                                  ),
+                                ),
+                                const SizedBox(height: 8),
+                                Text(
+                                  isSwitchingRouter
+                                      ? 'Switching router...'
+                                      : 'Collecting throughput data...',
+                                  style: theme.textTheme.bodyMedium?.copyWith(
+                                    color: colorScheme.onSurfaceVariant,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                ),
+              ),
+            ),
+          ],
+        ),
       ),
     );
 
@@ -792,26 +903,28 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     IconData icon,
     Color color,
     String label,
-    double speed,
-  ) {
+    double speed, {
+    String? semanticPrefix,
+  }) {
     final displaySpeed = speed.isNaN || speed.isInfinite || speed < 0
         ? 0.0
         : speed;
+    final formattedSpeed = _formatSpeed(displaySpeed);
     final speedText = FittedBox(
       fit: BoxFit.scaleDown,
       child: Text(
-        _formatSpeed(displaySpeed),
+        formattedSpeed,
         style: Theme.of(
           context,
         ).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.bold),
       ),
     );
 
-    return Row(
+    final row = Row(
       crossAxisAlignment: CrossAxisAlignment.center,
       mainAxisSize: MainAxisSize.min,
       children: [
-        Icon(icon, color: color, size: 20),
+        ExcludeSemantics(child: Icon(icon, color: color, size: 20)),
         const SizedBox(width: 8),
         if (label.isNotEmpty)
           Flexible(
@@ -827,6 +940,18 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
         else
           Flexible(child: speedText),
       ],
+    );
+
+    final effectivePrefix = semanticPrefix ?? (label.isNotEmpty ? label : null);
+    if (effectivePrefix == null) {
+      return row;
+    }
+
+    return Semantics(
+      container: true,
+      label: '$effectivePrefix: $formattedSpeed',
+      excludeSemantics: true,
+      child: row,
     );
   }
 
@@ -1511,34 +1636,83 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     int maxLines = 2,
   }) {
     final theme = Theme.of(context);
-    return Padding(
-      padding: const EdgeInsets.only(top: 14.0, bottom: 6.0),
+    final titleRow = Semantics(
+      container: true,
+      header: true,
       child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
+          ExcludeSemantics(
+            child: Icon(icon, size: 18, color: theme.colorScheme.primary),
+          ),
+          const SizedBox(width: 8),
           Expanded(
-            child: Row(
-              children: [
-                Icon(icon, size: 18, color: theme.colorScheme.primary),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    title,
-                    maxLines: maxLines,
-                    style: theme.textTheme.titleSmall?.copyWith(
-                      fontWeight: FontWeight.bold,
-                      color: theme.colorScheme.onSurface,
-                      letterSpacing: 0.3,
-                    ),
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-              ],
+            child: Text(
+              title,
+              maxLines: maxLines,
+              style: theme.textTheme.titleSmall?.copyWith(
+                fontWeight: FontWeight.bold,
+                color: theme.colorScheme.onSurface,
+                letterSpacing: 0.3,
+              ),
+              overflow: TextOverflow.ellipsis,
             ),
           ),
-          if (action != null) ...[const SizedBox(width: 8), action],
         ],
       ),
+    );
+
+    return Padding(
+      padding: const EdgeInsets.only(top: 14.0, bottom: 6.0),
+      child: LayoutBuilder(
+        builder: (context, constraints) => _buildResponsiveHeaderRow(
+          context,
+          title: titleRow,
+          action: action,
+          constraints: constraints,
+          stackWidthThreshold: 300.0,
+          verticalSpacing: 6.0,
+        ),
+      ),
+    );
+  }
+
+  Widget _buildResponsiveHeaderRow(
+    BuildContext context, {
+    required Widget title,
+    required Widget? action,
+    required BoxConstraints constraints,
+    required double stackWidthThreshold,
+    required double verticalSpacing,
+  }) {
+    final textScale = MediaQuery.textScalerOf(context).scale(14.0) / 14.0;
+    final shouldStackAction =
+        action != null &&
+        (textScale >= 1.3 || constraints.maxWidth < stackWidthThreshold);
+
+    if (shouldStackAction) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          title,
+          SizedBox(height: verticalSpacing),
+          Align(alignment: AlignmentDirectional.centerEnd, child: action),
+        ],
+      );
+    }
+
+    final double actionMaxWidth = math.max(120.0, constraints.maxWidth - 48.0);
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      children: [
+        Expanded(child: title),
+        if (action != null) ...[
+          const SizedBox(width: 8),
+          ConstrainedBox(
+            constraints: BoxConstraints(maxWidth: actionMaxWidth),
+            child: action,
+          ),
+        ],
+      ],
     );
   }
 
@@ -2569,56 +2743,76 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
   Widget _buildSkeletonDashboard(BuildContext context, AppState appState) {
     final l10n = AppLocalizations.of(context);
     final tempPill = _buildTemperaturePromptPill(context, appState);
-    return SingleChildScrollView(
-      physics: const AlwaysScrollableScrollPhysics(),
-      padding: const EdgeInsets.symmetric(horizontal: 16.0),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const SizedBox(height: 12),
-          _buildDeviceInfoCard(appState),
-          if (appState.isMissingRpcPackages && !_dismissedRpcWarning)
-            _buildRpcWarningCard(context, appState),
-          _buildSectionHeader(
-            context,
-            l10n?.cardRealtimeTraffic ?? 'Real-time Network Traffic',
-            Icons.swap_vert,
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final isWide =
+            constraints.maxWidth >= LuciBreakpoints.compact ||
+            MediaQuery.of(context).orientation == Orientation.landscape;
+        final hPad = LuciBreakpoints.horizontalPadding(context);
+
+        return SingleChildScrollView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          padding: EdgeInsets.symmetric(horizontal: hPad),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const SizedBox(height: 12),
+              _buildDeviceInfoCard(appState),
+              if (appState.isMissingRpcPackages && !_dismissedRpcWarning)
+                _buildRpcWarningCard(context, appState),
+              if (!isWide)
+                _buildSectionHeader(
+                  context,
+                  l10n?.cardRealtimeTraffic ?? 'Real-time Network Traffic',
+                  Icons.swap_vert,
+                  action: _buildBandwidthMonitorPill(context),
+                ),
+              _buildRealtimeThroughputCard(
+                appState,
+                showHeaderInCard: isWide,
+                isWide: isWide,
+              ),
+              if (!isWide || tempPill != null)
+                _buildSectionHeader(
+                  context,
+                  l10n?.cardSystemVitals ?? 'System Vitals',
+                  Icons.monitor_heart,
+                  action: tempPill,
+                ),
+              _buildSystemVitalsCard(appState),
+              if (!isWide)
+                _buildSectionHeader(
+                  context,
+                  l10n?.cardConnectedClients ?? 'Connected Clients Overview',
+                  Icons.devices,
+                ),
+              _buildClientsSummaryCard(appState),
+              if (!isWide)
+                _buildSectionHeader(
+                  context,
+                  l10n?.cardWirelessRadios ?? 'Wireless Radios & SSIDs',
+                  Icons.wifi,
+                ),
+              _buildSkeletonCard(context, height: 72),
+              if (!isWide)
+                _buildSectionHeader(
+                  context,
+                  l10n?.cardNetworkInterfaces ?? 'Network Interfaces',
+                  Icons.lan,
+                ),
+              _buildSkeletonCard(context, height: 64),
+              if (!isWide)
+                _buildSectionHeader(
+                  context,
+                  l10n?.cardSystemModules ?? 'System Modules & Storage',
+                  Icons.storage,
+                ),
+              ..._buildModuleDashboardWidgets(context),
+              const SizedBox(height: 100),
+            ],
           ),
-          SizedBox(height: 220, child: _buildRealtimeThroughputCard(appState)),
-          _buildSectionHeader(
-            context,
-            l10n?.cardSystemVitals ?? 'System Vitals',
-            Icons.monitor_heart,
-            action: tempPill,
-          ),
-          _buildSystemVitalsCard(appState),
-          _buildSectionHeader(
-            context,
-            l10n?.cardConnectedClients ?? 'Connected Clients Overview',
-            Icons.devices,
-          ),
-          _buildClientsSummaryCard(appState),
-          _buildSectionHeader(
-            context,
-            l10n?.cardWirelessRadios ?? 'Wireless Radios & SSIDs',
-            Icons.wifi,
-          ),
-          _buildSkeletonCard(context, height: 72),
-          _buildSectionHeader(
-            context,
-            l10n?.cardNetworkInterfaces ?? 'Network Interfaces',
-            Icons.lan,
-          ),
-          _buildSkeletonCard(context, height: 64),
-          _buildSectionHeader(
-            context,
-            l10n?.cardSystemModules ?? 'System Modules & Storage',
-            Icons.storage,
-          ),
-          ..._buildModuleDashboardWidgets(context),
-          const SizedBox(height: 100),
-        ],
-      ),
+        );
+      },
     );
   }
 
@@ -2725,13 +2919,15 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                 context,
                 l10n?.cardRealtimeTraffic ?? 'Real-time Network Traffic',
                 Icons.swap_vert,
+                action: _buildBandwidthMonitorPill(context),
               ),
             );
           }
           widgets.add(
-            SizedBox(
-              height: isWide ? 240 : 220,
-              child: _buildRealtimeThroughputCard(appState),
+            _buildRealtimeThroughputCard(
+              appState,
+              showHeaderInCard: isWide,
+              isWide: isWide,
             ),
           );
           widgets.add(const SizedBox(height: 12));

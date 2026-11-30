@@ -7,6 +7,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:yet_another_luci_app/l10n/app_localizations.dart';
 import 'package:yet_another_luci_app/models/dashboard_preferences.dart';
 import 'package:yet_another_luci_app/models/router.dart' as model;
 import 'package:yet_another_luci_app/modules/system_monitoring/models/router_temperature.dart';
@@ -300,6 +301,73 @@ void main() {
 
       expect(find.text('RPC Handler Missing'), findsOneWidget);
       expect(find.text('Add Native RPC Handler'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'SystemMonitoringScreen shows Sensors Offline badge (not Unsupported Hardware) when handler and sensors exist but are inactive',
+    (WidgetTester tester) async {
+      final offlineTemp = RouterTemperature.unavailable(
+        hasPhysicalSensors: true,
+        isHandlerInstalled: true,
+        reason:
+            'Temperature script is installed, but thermal sensors are currently offline or inactive.',
+      );
+
+      appState.setDashboardDataForTesting(
+        createDashboardData(temperature: offlineTemp),
+      );
+
+      await tester.pumpWidget(
+        const ProviderScope(
+          child: MaterialApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: SystemMonitoringScreen(),
+          ),
+        ),
+      );
+      await tester.scrollUntilVisible(find.text('Sensors Offline'), 300);
+      await tester.pumpAndSettle();
+
+      expect(find.text('Sensors Offline'), findsOneWidget);
+      expect(find.text('Unsupported Hardware'), findsNothing);
+      expect(find.text('Add Native RPC Handler'), findsNothing);
+      expect(
+        find.textContaining('currently offline or inactive'),
+        findsOneWidget,
+      );
+    },
+  );
+
+  testWidgets(
+    'SystemMonitoringScreen shows Unsupported Hardware when physical sensors are absent even if handler is installed',
+    (WidgetTester tester) async {
+      final unsupportedWithHandler = RouterTemperature.unavailable(
+        hasPhysicalSensors: false,
+        isHandlerInstalled: true,
+        reason:
+            'Temperature script is installed, but no thermal sensors are detected on this hardware.',
+      );
+
+      appState.setDashboardDataForTesting(
+        createDashboardData(temperature: unsupportedWithHandler),
+      );
+
+      await tester.pumpWidget(
+        const ProviderScope(
+          child: MaterialApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: SystemMonitoringScreen(),
+          ),
+        ),
+      );
+      await tester.scrollUntilVisible(find.text('Unsupported Hardware'), 300);
+      await tester.pumpAndSettle();
+
+      expect(find.text('Unsupported Hardware'), findsOneWidget);
+      expect(find.text('Sensors Offline'), findsNothing);
     },
   );
 }

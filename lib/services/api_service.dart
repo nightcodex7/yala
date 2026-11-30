@@ -4,7 +4,10 @@
 
 // ignore_for_file: use_build_context_synchronously
 
+import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
+import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:dio/dio.dart';
@@ -28,10 +31,12 @@ import 'package:yet_another_luci_app/models/router_capabilities.dart';
 import 'package:yet_another_luci_app/modules/firewall_security/models/firewall_info.dart';
 import 'package:yet_another_luci_app/modules/firewall_security/services/firewall_policy_translator.dart';
 import 'package:yet_another_luci_app/models/client_speed_limit.dart';
+import 'package:yet_another_luci_app/models/rpc_result.dart';
 import 'package:yet_another_luci_app/services/client_speed_limit_translator.dart';
 import 'package:yet_another_luci_app/services/operation_queue.dart';
 import 'package:yet_another_luci_app/utils/self_device_guard.dart';
 import 'package:yet_another_luci_app/modules/domain_blocking/models/domain_block_rule.dart';
+import 'package:yet_another_luci_app/modules/system_monitoring/models/router_temperature.dart';
 import 'package:yet_another_luci_app/services/interfaces/api_service_interface.dart';
 import '../utils/http_client_manager.dart';
 import '../utils/logger.dart';
@@ -54,10 +59,257 @@ Uri _buildUrl(String ipAddress, bool useHttps, String path) {
   return Uri.parse('$scheme://$host$path');
 }
 
+class _SchemeAuthAttemptResult {
+  final AuthResult? authResult;
+  final bool redirectDetected;
+  final bool targetIsHttps;
+  final bool connectionRefusedDetected;
+  final bool invalidCredentialsDetected;
+
+  const _SchemeAuthAttemptResult({
+    this.authResult,
+    this.redirectDetected = false,
+    this.targetIsHttps = false,
+    this.connectionRefusedDetected = false,
+    this.invalidCredentialsDetected = false,
+  });
+}
+
+enum _ConntrackTransport { fileRead, fileExecParams, fileExecArgs, cgiExec }
+
+typedef _ConntrackCacheEntry = ({String path, _ConntrackTransport mode});
+
+class _HostConcurrencyState {
+  int inFlight = 0;
+  final Queue<Completer<void>> waiters = Queue<Completer<void>>();
+}
+
+class _RpcTransportOutcome {
+  final bool needsSessionRenewal;
+  final int? renewalHttpStatus;
+  final dynamic result;
+  final dynamic rawError;
+
+  const _RpcTransportOutcome({
+    this.needsSessionRenewal = false,
+    this.renewalHttpStatus,
+    this.result,
+    this.rawError,
+  });
+}
+
 typedef ApiService = RealApiService;
 
 class RealApiService implements IApiService {
-  final HttpClientManager _httpClientManager = HttpClientManager();
+  static const String _defaultUbusEndpoint = '/ubus';
+  static const String _luciUbusEndpoint = '/cgi-bin/luci/admin/ubus';
+  static const int _endpointCacheEvictionThreshold = 2;
+
+  /// Caps simultaneous RPC requests per router host below OpenWrt 19.07's
+  /// `uhttpd max_requests 3` and avoids exhausting GL.iNet `nginx`/`fcgiwrap` workers.
+  static const int defaultMaxConcurrentRequestsPerHost = 2;
+  static const String _nfConntrackPath = '/proc/net/nf_conntrack';
+  static const String _ipConntrackPath = '/proc/net/ip_conntrack';
+  static const int _conntrackTruncationThresholdBytes = 3500;
+  static const int _conntrackCacheMaxEntries = 32;
+  static const Duration _conntrackCgiTimeout = Duration(seconds: 12);
+
+  final HttpClientManager _httpClientManager;
+  final Dio Function(bool useHttps, String hostWithPort)? _httpClientFactory;
+  final int _maxConcurrentRequestsPerHost;
+  final Map<String, _HostConcurrencyState> _hostConcurrency = {};
+  final Map<String, String> _preferredUbusEndpoint = {};
+  final Map<String, int> _preferredEndpointFailures = {};
+  final Map<String, _ConntrackCacheEntry> _conntrackStrategyCache = {};
+
+  RealApiService({
+    HttpClientManager? httpClientManager,
+    Dio Function(bool useHttps, String hostWithPort)? httpClientFactory,
+    int maxConcurrentRequestsPerHost = defaultMaxConcurrentRequestsPerHost,
+  }) : _httpClientManager = httpClientManager ?? HttpClientManager(),
+       _httpClientFactory = httpClientFactory,
+       _maxConcurrentRequestsPerHost = maxConcurrentRequestsPerHost;
+
+  Future<T> _runWithHostSlot<T>(
+    String hostKey,
+    Future<T> Function() action, {
+    bool bypassLimit = false,
+  }) async {
+    if (bypassLimit || _maxConcurrentRequestsPerHost <= 0) {
+      return await action();
+    }
+    final state = _hostConcurrency.putIfAbsent(
+      hostKey,
+      () => _HostConcurrencyState(),
+    );
+    if (state.inFlight >= _maxConcurrentRequestsPerHost ||
+        state.waiters.isNotEmpty) {
+      final gate = Completer<void>();
+      state.waiters.addLast(gate);
+      await gate.future;
+    } else {
+      state.inFlight++;
+    }
+    try {
+      return await action();
+    } finally {
+      if (state.waiters.isNotEmpty) {
+        final next = state.waiters.removeFirst();
+        if (!next.isCompleted) {
+          next.complete();
+        }
+      } else {
+        state.inFlight--;
+        if (state.inFlight <= 0) {
+          state.inFlight = 0;
+          _hostConcurrency.remove(hostKey);
+        }
+      }
+    }
+  }
+
+  String _endpointCacheKey(String ipAddress, bool useHttps) =>
+      '$ipAddress-$useHttps';
+
+  @visibleForTesting
+  String? getPreferredUbusEndpointForTesting(String ipAddress, bool useHttps) =>
+      _preferredUbusEndpoint[_endpointCacheKey(ipAddress, useHttps)];
+
+  List<String> _orderedUbusEndpoints(String ipAddress, bool useHttps) {
+    final key = _endpointCacheKey(ipAddress, useHttps);
+    if (_preferredUbusEndpoint[key] == _luciUbusEndpoint) {
+      return const [_luciUbusEndpoint, _defaultUbusEndpoint];
+    }
+    return const [_defaultUbusEndpoint, _luciUbusEndpoint];
+  }
+
+  void _recordEndpointSuccess(
+    String ipAddress,
+    bool useHttps,
+    String endpointPath, {
+    required bool fallbackFromDefault,
+  }) {
+    final key = _endpointCacheKey(ipAddress, useHttps);
+    final cached = _preferredUbusEndpoint[key];
+    if (cached == endpointPath) {
+      _preferredEndpointFailures.remove(key);
+    } else if (cached == null &&
+        fallbackFromDefault &&
+        endpointPath == _luciUbusEndpoint) {
+      _preferredUbusEndpoint[key] = _luciUbusEndpoint;
+      _preferredEndpointFailures.remove(key);
+    } else if (cached == null && endpointPath == _defaultUbusEndpoint) {
+      _preferredEndpointFailures.remove(key);
+    }
+  }
+
+  void _recordEndpointFailure(
+    String ipAddress,
+    bool useHttps,
+    String endpointPath,
+  ) {
+    final key = _endpointCacheKey(ipAddress, useHttps);
+    final cached = _preferredUbusEndpoint[key];
+    if (cached != null && cached == endpointPath) {
+      final failures = (_preferredEndpointFailures[key] ?? 0) + 1;
+      if (failures >= _endpointCacheEvictionThreshold) {
+        _preferredUbusEndpoint.remove(key);
+        _preferredEndpointFailures.remove(key);
+      } else {
+        _preferredEndpointFailures[key] = failures;
+      }
+    }
+  }
+
+  void _clearPreferredUbusEndpoint(String ipAddress, bool useHttps) {
+    final key = _endpointCacheKey(ipAddress, useHttps);
+    _preferredUbusEndpoint.remove(key);
+    _preferredEndpointFailures.remove(key);
+  }
+
+  static bool _isConnectionRefused(DioException e) {
+    final err = e.error;
+    if (err is SocketException) {
+      final code = err.osError?.errorCode;
+      final osMsg = err.osError?.message.toLowerCase() ?? '';
+      final msg = err.message.toLowerCase();
+      // 111: Linux/Android ECONNREFUSED, 61: Darwin/iOS ECONNREFUSED, 10061: Windows WSAECONNREFUSED
+      if (code == 111 ||
+          code == 61 ||
+          code == 10061 ||
+          osMsg.contains('connection refused') ||
+          msg.contains('connection refused')) {
+        return true;
+      }
+    }
+    final combined = '${e.message ?? ''} ${err ?? ''}'.toLowerCase();
+    return combined.contains('connection refused');
+  }
+
+  static ({bool isRedirect, bool isCrossScheme, bool targetIsHttps})
+  _inspectRedirect(Response response, bool currentUseHttps) {
+    final location = (response.headers.value('location') ?? '').trim();
+    final status = response.statusCode;
+    final isStatusRedirect =
+        status == 301 ||
+        status == 302 ||
+        status == 303 ||
+        status == 307 ||
+        status == 308;
+    final isRedirect = isStatusRedirect || location.isNotEmpty;
+    if (!isRedirect) {
+      return (isRedirect: false, isCrossScheme: false, targetIsHttps: false);
+    }
+
+    final locLower = location.toLowerCase();
+    final realScheme = response.realUri.scheme.toLowerCase();
+    final explicitHttps =
+        locLower.startsWith('https://') ||
+        (!currentUseHttps && realScheme == 'https');
+    final explicitHttp =
+        locLower.startsWith('http://') ||
+        (currentUseHttps && realScheme == 'http');
+    final isCrossScheme =
+        (!currentUseHttps && explicitHttps) ||
+        (currentUseHttps && explicitHttp);
+
+    return (
+      isRedirect: true,
+      isCrossScheme: isCrossScheme,
+      targetIsHttps: explicitHttps || (isCrossScheme && !currentUseHttps),
+    );
+  }
+
+  static dynamic _decodeJsonIfString(dynamic raw) {
+    if (raw is! String) return raw;
+    final trimmed = raw.trimLeft();
+    if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) {
+      return raw;
+    }
+    try {
+      return jsonDecode(trimmed);
+    } on FormatException {
+      return raw;
+    }
+  }
+
+  static bool _isInvalidUbusLoginResponse(dynamic raw) {
+    final data = _decodeJsonIfString(raw);
+    if (data is! Map) return false;
+    final err = data['error'];
+    if (err is Map) {
+      final code = err['code'];
+      final msg = err['message']?.toString().toLowerCase() ?? '';
+      if (code == 6 || code == -32002 || msg.contains('access denied')) {
+        return true;
+      }
+    }
+    final resList = data['result'];
+    if (resList is List && resList.isNotEmpty && resList[0] == 6) {
+      return true;
+    }
+    return false;
+  }
 
   /// Callback to transparently renew expired sessions without UI disruption.
   Future<String?> Function(String ipAddress, bool useHttps)? onSessionRenew;
@@ -102,6 +354,9 @@ class RealApiService implements IApiService {
     String hostWithPort, {
     BuildContext? context,
   }) {
+    if (_httpClientFactory != null) {
+      return _httpClientFactory(useHttps, hostWithPort);
+    }
     return _httpClientManager.getClient(
       hostWithPort,
       useHttps,
@@ -109,29 +364,28 @@ class RealApiService implements IApiService {
     );
   }
 
-  @override
-  Future<AuthResult> authenticate(
+  Future<_SchemeAuthAttemptResult> _authenticateForScheme(
     String ipAddress,
     String username,
     String password,
-    bool useHttps, {
+    bool schemeHttps, {
     BuildContext? context,
   }) async {
-    final client = _createHttpClient(useHttps, ipAddress, context: context);
-    bool redirectDetected = false;
-    bool targetIsHttps = false;
+    final client = _createHttpClient(schemeHttps, ipAddress, context: context);
+    bool connectionRefusedDetected = false;
     bool invalidCredentialsDetected = false;
 
     // Helper to verify candidate token against router system.board
     Future<bool> verifyToken(String candidateToken, bool protocolHttps) async {
       try {
-        final res = await callWithContext(
+        final res = await _callWithContextInternal(
           ipAddress,
           candidateToken,
           protocolHttps,
           object: 'system',
           method: 'board',
           context: context,
+          bypassConcurrencyLimit: true,
         );
         return res != null;
       } catch (e) {
@@ -140,10 +394,11 @@ class RealApiService implements IApiService {
     }
 
     // Step 1: ubus JSON-RPC session.login (/ubus & /cgi-bin/luci/admin/ubus)
-    final ubusEndpoints = ['/ubus', '/cgi-bin/luci/admin/ubus'];
+    final ubusEndpoints = [_defaultUbusEndpoint, _luciUbusEndpoint];
+    bool sawDefaultFailure = false;
     for (final endpoint in ubusEndpoints) {
       try {
-        final ubusUrl = _buildUrl(ipAddress, useHttps, endpoint);
+        final ubusUrl = _buildUrl(ipAddress, schemeHttps, endpoint);
         final ubusPayload = {
           'jsonrpc': '2.0',
           'id': 1,
@@ -167,44 +422,65 @@ class RealApiService implements IApiService {
           ),
         );
 
-        final location = response.headers.value('location') ?? '';
-        if (response.statusCode == 302 ||
-            response.statusCode == 301 ||
-            location.isNotEmpty) {
-          redirectDetected = true;
-          if (location.startsWith('https://') ||
-              response.realUri.scheme == 'https') {
-            targetIsHttps = true;
-          }
+        final redirect = _inspectRedirect(response, schemeHttps);
+        if (redirect.isCrossScheme) {
+          return _SchemeAuthAttemptResult(
+            redirectDetected: true,
+            targetIsHttps: redirect.targetIsHttps,
+            connectionRefusedDetected: connectionRefusedDetected,
+            invalidCredentialsDetected: invalidCredentialsDetected,
+          );
         }
 
         final token = _extractAuthToken(response);
         if (token != null) {
+          if (endpoint == _defaultUbusEndpoint) {
+            _clearPreferredUbusEndpoint(ipAddress, schemeHttps);
+          } else {
+            _recordEndpointSuccess(
+              ipAddress,
+              schemeHttps,
+              endpoint,
+              fallbackFromDefault: sawDefaultFailure,
+            );
+          }
           Logger.info('Step 1 (ubus JSON-RPC $endpoint) succeeded');
-          return AuthResult.success(token, actualUseHttps: useHttps);
+          return _SchemeAuthAttemptResult(
+            authResult: AuthResult.success(token, actualUseHttps: schemeHttps),
+          );
         }
 
-        if (response.data is Map) {
-          final err = response.data['error'];
-          if (err is Map &&
-              (err['code'] == 6 || err['message'] == 'Access denied')) {
-            invalidCredentialsDetected = true;
-          }
-          final resList = response.data['result'];
-          if (resList is List && resList.isNotEmpty && resList[0] == 6) {
-            invalidCredentialsDetected = true;
-          }
+        if ((response.statusCode == 404 || response.statusCode == 405) &&
+            endpoint == _defaultUbusEndpoint) {
+          sawDefaultFailure = true;
+        }
+
+        if (response.statusCode == 401 ||
+            response.statusCode == 403 ||
+            _isInvalidUbusLoginResponse(response.data)) {
+          invalidCredentialsDetected = true;
         }
       } on DioException catch (e) {
+        if (endpoint == _defaultUbusEndpoint) {
+          sawDefaultFailure = true;
+        }
+        if (_isConnectionRefused(e)) {
+          connectionRefusedDetected = true;
+        }
         Logger.info(
           'Step 1 (ubus JSON-RPC $endpoint) failed [${e.type}]: ${e.message}',
         );
       } catch (e) {
+        if (endpoint == _defaultUbusEndpoint) {
+          sawDefaultFailure = true;
+        }
         Logger.info('Step 1 (ubus JSON-RPC $endpoint) unexpected error: $e');
       }
     }
 
     // Step 2: CGI Form Login (/cgi-bin/luci/ & candidate paths)
+    // Scoped followRedirects: false preserves Set-Cookie: sysauth on 302 redirects (OpenWrt 19.07)
+    // and Location: ...;stok=<sid> (OpenWrt 18.06) while preventing POST->GET conversion.
     final cgiPaths = [
       '/cgi-bin/luci/',
       '/cgi-bin/luci',
@@ -212,7 +488,7 @@ class RealApiService implements IApiService {
     ];
     for (final path in cgiPaths) {
       try {
-        final cgiUrl = _buildUrl(ipAddress, useHttps, path);
+        final cgiUrl = _buildUrl(ipAddress, schemeHttps, path);
         final formParams =
             'luci_username=${Uri.encodeComponent(username)}&luci_password=${Uri.encodeComponent(password)}&username=${Uri.encodeComponent(username)}&password=${Uri.encodeComponent(password)}';
         final response = await client.post(
@@ -222,35 +498,47 @@ class RealApiService implements IApiService {
             contentType: Headers.formUrlEncodedContentType,
             sendTimeout: const Duration(seconds: 5),
             receiveTimeout: const Duration(seconds: 7),
-            followRedirects: true,
+            followRedirects: false,
             validateStatus: (code) => code != null && code < 500,
           ),
         );
 
-        final location = response.headers.value('location') ?? '';
-        if (response.statusCode == 302 ||
-            response.statusCode == 301 ||
-            location.isNotEmpty) {
-          redirectDetected = true;
-          if (location.startsWith('https://') ||
-              response.realUri.scheme == 'https') {
-            targetIsHttps = true;
-          }
+        final redirect = _inspectRedirect(response, schemeHttps);
+        if (redirect.isCrossScheme) {
+          return _SchemeAuthAttemptResult(
+            redirectDetected: true,
+            targetIsHttps: redirect.targetIsHttps,
+            connectionRefusedDetected: connectionRefusedDetected,
+            invalidCredentialsDetected: invalidCredentialsDetected,
+          );
         }
 
         final token = _extractAuthToken(response);
         if (token != null) {
-          final isVerified = await verifyToken(token, useHttps);
+          final isVerified = await verifyToken(token, schemeHttps);
           if (isVerified) {
             Logger.info('Step 2 (CGI form login $path) succeeded and verified');
-            return AuthResult.success(token, actualUseHttps: useHttps);
+            return _SchemeAuthAttemptResult(
+              authResult: AuthResult.success(
+                token,
+                actualUseHttps: schemeHttps,
+              ),
+            );
           }
         }
 
-        if (response.statusCode == 401 || response.statusCode == 403) {
+        final loginRequiredHeader =
+            response.headers.value('x-luci-login-required')?.toLowerCase() ==
+            'yes';
+        if (response.statusCode == 401 ||
+            response.statusCode == 403 ||
+            loginRequiredHeader) {
           invalidCredentialsDetected = true;
         }
       } on DioException catch (e) {
+        if (_isConnectionRefused(e)) {
+          connectionRefusedDetected = true;
+        }
         Logger.info(
           'Step 2 (CGI form login $path) failed [${e.type}]: ${e.message}',
         );
@@ -261,7 +549,11 @@ class RealApiService implements IApiService {
 
     // Step 3: LuCI RPC auth (/cgi-bin/luci/rpc/auth)
     try {
-      final rpcUrl = _buildUrl(ipAddress, useHttps, '/cgi-bin/luci/rpc/auth');
+      final rpcUrl = _buildUrl(
+        ipAddress,
+        schemeHttps,
+        '/cgi-bin/luci/rpc/auth',
+      );
       final rpcPayload = {
         'method': 'login',
         'params': [username, password],
@@ -279,12 +571,24 @@ class RealApiService implements IApiService {
         ),
       );
 
+      final redirect = _inspectRedirect(response, schemeHttps);
+      if (redirect.isCrossScheme) {
+        return _SchemeAuthAttemptResult(
+          redirectDetected: true,
+          targetIsHttps: redirect.targetIsHttps,
+          connectionRefusedDetected: connectionRefusedDetected,
+          invalidCredentialsDetected: invalidCredentialsDetected,
+        );
+      }
+
       final token = _extractAuthToken(response);
       if (token != null) {
-        final isVerified = await verifyToken(token, useHttps);
+        final isVerified = await verifyToken(token, schemeHttps);
         if (isVerified) {
           Logger.info('Step 3 (LuCI RPC auth) succeeded and verified');
-          return AuthResult.success(token, actualUseHttps: useHttps);
+          return _SchemeAuthAttemptResult(
+            authResult: AuthResult.success(token, actualUseHttps: schemeHttps),
+          );
         }
       }
 
@@ -292,56 +596,65 @@ class RealApiService implements IApiService {
         invalidCredentialsDetected = true;
       }
     } on DioException catch (e) {
+      if (_isConnectionRefused(e)) {
+        connectionRefusedDetected = true;
+      }
       Logger.info('Step 3 (LuCI RPC auth) failed [${e.type}]: ${e.message}');
     } catch (e) {
       Logger.info('Step 3 (LuCI RPC auth) unexpected error: $e');
     }
 
-    // Step 4: Protocol Fallback Replay (HTTP <-> HTTPS switch)
-    if (redirectDetected || targetIsHttps) {
-      try {
-        final replayUseHttps = targetIsHttps || !useHttps;
-        final replayClient = _createHttpClient(
-          replayUseHttps,
+    return _SchemeAuthAttemptResult(
+      connectionRefusedDetected: connectionRefusedDetected,
+      invalidCredentialsDetected: invalidCredentialsDetected,
+    );
+  }
+
+  @override
+  Future<AuthResult> authenticate(
+    String ipAddress,
+    String username,
+    String password,
+    bool useHttps, {
+    BuildContext? context,
+  }) async {
+    final primaryAttempt = await _authenticateForScheme(
+      ipAddress,
+      username,
+      password,
+      useHttps,
+      context: context,
+    );
+    if (primaryAttempt.authResult != null) {
+      return primaryAttempt.authResult!;
+    }
+
+    bool invalidCredentialsDetected = primaryAttempt.invalidCredentialsDetected;
+
+    // Step 4: Protocol Fallback Replay (HTTP <-> HTTPS switch, bounded to 1 replay)
+    final shouldReplayProtocol =
+        primaryAttempt.redirectDetected ||
+        primaryAttempt.targetIsHttps ||
+        (primaryAttempt.connectionRefusedDetected && !useHttps);
+    if (shouldReplayProtocol) {
+      final replayUseHttps = primaryAttempt.targetIsHttps ? true : !useHttps;
+      if (replayUseHttps != useHttps) {
+        final replayAttempt = await _authenticateForScheme(
           ipAddress,
+          username,
+          password,
+          replayUseHttps,
           context: context,
         );
-
-        final replayUrl = _buildUrl(ipAddress, replayUseHttps, '/ubus');
-        final ubusPayload = {
-          'jsonrpc': '2.0',
-          'id': 1,
-          'method': 'call',
-          'params': [
-            '00000000000000000000000000000000',
-            'session',
-            'login',
-            {'username': username, 'password': password},
-          ],
-        };
-        final response = await replayClient.post(
-          replayUrl.toString(),
-          data: jsonEncode(ubusPayload),
-          options: Options(
-            headers: {'Content-Type': 'application/json'},
-            sendTimeout: const Duration(seconds: 5),
-            receiveTimeout: const Duration(seconds: 7),
-            followRedirects: false,
-            validateStatus: (code) => code != null && code < 500,
-          ),
-        );
-
-        final token = _extractAuthToken(response);
-        if (token != null) {
-          Logger.info('Step 4 (Protocol fallback replay) succeeded');
-          return AuthResult.success(token, actualUseHttps: replayUseHttps);
+        if (replayAttempt.authResult != null) {
+          Logger.info(
+            'Step 4 (Protocol fallback replay to ${replayUseHttps ? "HTTPS" : "HTTP"}) succeeded',
+          );
+          return replayAttempt.authResult!;
         }
-      } on DioException catch (e) {
-        Logger.info(
-          'Step 4 (Protocol fallback replay) failed [${e.type}]: ${e.message}',
-        );
-      } catch (e) {
-        Logger.info('Step 4 (Protocol fallback replay) unexpected error: $e');
+        invalidCredentialsDetected =
+            invalidCredentialsDetected ||
+            replayAttempt.invalidCredentialsDetected;
       }
     }
 
@@ -500,6 +813,27 @@ class RealApiService implements IApiService {
     Map<String, dynamic>? params,
     BuildContext? context,
     bool isRetry = false,
+  }) => _callWithContextInternal(
+    ipAddress,
+    sysauth,
+    useHttps,
+    object: object,
+    method: method,
+    params: params,
+    context: context,
+    isRetry: isRetry,
+  );
+
+  Future<dynamic> _callWithContextInternal(
+    String ipAddress,
+    String sysauth,
+    bool useHttps, {
+    required String object,
+    required String method,
+    Map<String, dynamic>? params,
+    BuildContext? context,
+    bool isRetry = false,
+    bool bypassConcurrencyLimit = false,
   }) async {
     final client = _createHttpClient(useHttps, ipAddress, context: context);
     final rpcPayload = {
@@ -509,71 +843,171 @@ class RealApiService implements IApiService {
       'params': [sysauth, object, method, params ?? {}],
     };
 
-    final endpoints = ['/ubus', '/cgi-bin/luci/admin/ubus'];
+    final hostKey = _endpointCacheKey(ipAddress, useHttps);
+    final outcome = await _runWithHostSlot<_RpcTransportOutcome>(hostKey, () async {
+      // Read preferred endpoint inside the slot so queued requests benefit
+      // immediately from any earlier /ubus -> /cgi-bin/luci/admin/ubus fallback.
+      final endpoints = _orderedUbusEndpoints(ipAddress, useHttps);
+      bool sawDefaultFailure = false;
 
-    for (int i = 0; i < endpoints.length; i++) {
-      final endpointPath = endpoints[i];
-      final url = _buildUrl(ipAddress, useHttps, endpointPath);
+      for (int i = 0; i < endpoints.length; i++) {
+        final endpointPath = endpoints[i];
+        final url = _buildUrl(ipAddress, useHttps, endpointPath);
 
-      try {
-        final response = await client.post(
-          url.toString(),
-          data: jsonEncode(rpcPayload),
-          options: Options(
-            headers: {
-              'Content-Type': 'application/json',
-              if (sysauth.isNotEmpty)
-                'Cookie':
-                    'sysauth=$sysauth; sysauth_http=$sysauth; sysauth_https=$sysauth',
-            },
-            responseDecoder: (responseBytes, options, responseBody) {
-              return utf8.decode(responseBytes, allowMalformed: true);
-            },
-            validateStatus: (status) => status != null && status < 500,
-          ),
-        );
+        try {
+          final response = await client.post(
+            url.toString(),
+            data: jsonEncode(rpcPayload),
+            options: Options(
+              headers: {
+                'Content-Type': 'application/json',
+                if (sysauth.isNotEmpty)
+                  'Cookie':
+                      'sysauth=$sysauth; sysauth_http=$sysauth; sysauth_https=$sysauth',
+              },
+              responseDecoder: (responseBytes, options, responseBody) {
+                return utf8.decode(responseBytes, allowMalformed: true);
+              },
+              validateStatus: (status) => status != null && status < 500,
+            ),
+          );
 
-        if (response.statusCode == 200) {
-          final decoded = response.data is String
-              ? jsonDecode(response.data as String)
-              : response.data;
-
-          bool isAuthError = false;
-          if (decoded is Map && decoded['error'] != null) {
-            final err = decoded['error'];
-            final errCode = err is Map ? err['code'] : null;
-            final errMsg =
-                (err is Map ? err['message'] : err)?.toString().toLowerCase() ??
-                '';
-            if (errCode == -32002 ||
-                errCode == 6 ||
-                errMsg.contains('access denied')) {
-              isAuthError = true;
+          if (response.statusCode == 200) {
+            final decoded = _decodeJsonIfString(response.data);
+            if (response.data is String && identical(decoded, response.data)) {
+              _recordEndpointFailure(ipAddress, useHttps, endpointPath);
+              if (endpointPath == _defaultUbusEndpoint) {
+                sawDefaultFailure = true;
+              }
+              if (i < endpoints.length - 1) {
+                continue;
+              }
+              throw const FormatException('Unexpected non-JSON RPC response');
             }
-          } else if (decoded is Map && decoded['result'] is List) {
-            final resList = decoded['result'] as List;
-            if (resList.isNotEmpty && resList.length == 1 && resList[0] == 6) {
-              isAuthError = true;
-            }
-          }
 
-          if (isAuthError &&
+            _recordEndpointSuccess(
+              ipAddress,
+              useHttps,
+              endpointPath,
+              fallbackFromDefault: sawDefaultFailure,
+            );
+
+            bool isAuthError = false;
+            if (decoded is Map && decoded['error'] != null) {
+              final err = decoded['error'];
+              final errCode = err is Map ? err['code'] : null;
+              final errMsg =
+                  (err is Map ? err['message'] : err)
+                      ?.toString()
+                      .toLowerCase() ??
+                  '';
+              if (errCode == -32002 ||
+                  errCode == 6 ||
+                  errMsg.contains('access denied')) {
+                isAuthError = true;
+              }
+            } else if (decoded is Map && decoded['result'] is List) {
+              final resList = decoded['result'] as List;
+              if (resList.isNotEmpty &&
+                  resList.length == 1 &&
+                  resList[0] == 6) {
+                isAuthError = true;
+              }
+            }
+
+            if (isAuthError &&
+                !isRetry &&
+                onSessionRenew != null &&
+                sysauth.isNotEmpty) {
+              return _RpcTransportOutcome(
+                needsSessionRenewal: true,
+                result: decoded is Map ? decoded['result'] : null,
+                rawError: decoded is Map ? decoded['error'] : null,
+              );
+            }
+
+            if (decoded is Map && decoded['error'] != null) {
+              throw Exception('RPC error: ${decoded['error']['message']}');
+            }
+            // Return in LuCI RPC format: [status, data]
+            final result = decoded is Map ? decoded['result'] : null;
+            if (result is List && result.isNotEmpty) {
+              return _RpcTransportOutcome(result: result);
+            } else {
+              return _RpcTransportOutcome(result: [0, result]);
+            }
+          } else if ((response.statusCode == 401 ||
+                  response.statusCode == 403) &&
               !isRetry &&
               onSessionRenew != null &&
               sysauth.isNotEmpty) {
-            Logger.info(
-              'Detected expired session on RPC $object.$method. Attempting transparent renewal...',
+            _recordEndpointSuccess(
+              ipAddress,
+              useHttps,
+              endpointPath,
+              fallbackFromDefault: sawDefaultFailure,
             );
-            try {
-              final newToken = await _performSessionRenewal(
-                ipAddress,
-                useHttps,
-              );
-              if (newToken != null && newToken.isNotEmpty) {
-                Logger.info(
-                  'Transparent session renewal succeeded. Retrying RPC $object.$method...',
-                );
-                return await callWithContext(
+            return _RpcTransportOutcome(
+              needsSessionRenewal: true,
+              renewalHttpStatus: response.statusCode,
+            );
+          } else if (response.statusCode == 404 || response.statusCode == 405) {
+            _recordEndpointFailure(ipAddress, useHttps, endpointPath);
+            if (endpointPath == _defaultUbusEndpoint) {
+              sawDefaultFailure = true;
+            }
+            if (i < endpoints.length - 1) {
+              // Fallback to next endpoint
+              continue;
+            }
+            throw Exception('Failed to call RPC: HTTP ${response.statusCode}');
+          } else {
+            throw Exception('Failed to call RPC: HTTP ${response.statusCode}');
+          }
+        } on DioException catch (e, stack) {
+          if (e.type == DioExceptionType.connectionError) {
+            _recordEndpointFailure(ipAddress, useHttps, endpointPath);
+            if (endpointPath == _defaultUbusEndpoint) {
+              sawDefaultFailure = true;
+            }
+          }
+          if (i < endpoints.length - 1) {
+            continue;
+          }
+          Logger.exception('API call failed', e, stack);
+          rethrow;
+        }
+      }
+
+      throw Exception('Failed to reach RPC endpoint');
+    }, bypassLimit: bypassConcurrencyLimit);
+
+    if (outcome.needsSessionRenewal) {
+      final statusDesc = outcome.renewalHttpStatus != null
+          ? 'HTTP ${outcome.renewalHttpStatus}'
+          : 'expired session';
+      Logger.info(
+        'Detected $statusDesc on RPC $object.$method. Attempting transparent renewal...',
+      );
+      try {
+        final newToken = await _performSessionRenewal(ipAddress, useHttps);
+        if (newToken != null && newToken.isNotEmpty) {
+          Logger.info(
+            'Transparent session renewal succeeded. Retrying RPC $object.$method...',
+          );
+          return bypassConcurrencyLimit
+              ? await _callWithContextInternal(
+                  ipAddress,
+                  newToken,
+                  useHttps,
+                  object: object,
+                  method: method,
+                  params: params,
+                  context: context,
+                  isRetry: true,
+                  bypassConcurrencyLimit: true,
+                )
+              : await callWithContext(
                   ipAddress,
                   newToken,
                   useHttps,
@@ -583,66 +1017,28 @@ class RealApiService implements IApiService {
                   context: context,
                   isRetry: true,
                 );
-              }
-            } catch (reauthErr) {
-              Logger.warning('Transparent session renewal failed: $reauthErr');
-            }
-          }
+        }
+      } catch (reauthErr) {
+        Logger.warning('Transparent session renewal failed: $reauthErr');
+      }
 
-          if (decoded is Map && decoded['error'] != null) {
-            throw Exception('RPC error: ${decoded['error']['message']}');
-          }
-          // Return in LuCI RPC format: [status, data]
-          final result = decoded is Map ? decoded['result'] : null;
-          if (result is List && result.isNotEmpty) {
-            return result;
-          } else {
-            return [0, result];
-          }
-        } else if ((response.statusCode == 401 || response.statusCode == 403) &&
-            !isRetry &&
-            onSessionRenew != null &&
-            sysauth.isNotEmpty) {
-          Logger.info(
-            'Detected HTTP ${response.statusCode} on RPC $object.$method. Attempting transparent renewal...',
-          );
-          try {
-            final newToken = await _performSessionRenewal(ipAddress, useHttps);
-            if (newToken != null && newToken.isNotEmpty) {
-              Logger.info(
-                'Transparent session renewal succeeded. Retrying RPC $object.$method...',
-              );
-              return await callWithContext(
-                ipAddress,
-                newToken,
-                useHttps,
-                object: object,
-                method: method,
-                params: params,
-                context: context,
-                isRetry: true,
-              );
-            }
-          } catch (reauthErr) {
-            Logger.warning('Transparent session renewal failed: $reauthErr');
-          }
-          throw Exception('Failed to call RPC: HTTP ${response.statusCode}');
-        } else if (response.statusCode == 404 && i < endpoints.length - 1) {
-          // Fallback to next endpoint
-          continue;
-        } else {
-          throw Exception('Failed to call RPC: HTTP ${response.statusCode}');
-        }
-      } on DioException catch (e, stack) {
-        if (i < endpoints.length - 1) {
-          continue;
-        }
-        Logger.exception('API call failed', e, stack);
-        rethrow;
+      if (outcome.renewalHttpStatus != null) {
+        throw Exception(
+          'Failed to call RPC: HTTP ${outcome.renewalHttpStatus}',
+        );
+      }
+      if (outcome.rawError != null) {
+        throw Exception('RPC error: ${outcome.rawError['message']}');
+      }
+      final result = outcome.result;
+      if (result is List && result.isNotEmpty) {
+        return result;
+      } else {
+        return [0, result];
       }
     }
 
-    throw Exception('Failed to reach RPC endpoint');
+    return outcome.result;
   }
 
   /// Discovers available ubus object namespaces matching an optional pattern via JSON-RPC list method.
@@ -663,48 +1059,68 @@ class RealApiService implements IApiService {
           : [sysauth, '*'],
     };
 
-    final endpoints = ['/ubus', '/cgi-bin/luci/admin/ubus'];
+    final hostKey = _endpointCacheKey(ipAddress, useHttps);
+    return await _runWithHostSlot<List<String>>(hostKey, () async {
+      final endpoints = _orderedUbusEndpoints(ipAddress, useHttps);
+      bool sawDefaultFailure = false;
 
-    for (int i = 0; i < endpoints.length; i++) {
-      final endpointPath = endpoints[i];
-      final url = _buildUrl(ipAddress, useHttps, endpointPath);
+      for (int i = 0; i < endpoints.length; i++) {
+        final endpointPath = endpoints[i];
+        final url = _buildUrl(ipAddress, useHttps, endpointPath);
 
-      try {
-        final response = await client.post(
-          url.toString(),
-          data: jsonEncode(rpcPayload),
-          options: Options(
-            headers: {
-              'Content-Type': 'application/json',
-              if (sysauth.isNotEmpty)
-                'Cookie':
-                    'sysauth=$sysauth; sysauth_http=$sysauth; sysauth_https=$sysauth',
-            },
-            responseDecoder: (responseBytes, options, responseBody) =>
-                utf8.decode(responseBytes, allowMalformed: true),
-            validateStatus: (status) => status != null && status < 500,
-          ),
-        );
+        try {
+          final response = await client.post(
+            url.toString(),
+            data: jsonEncode(rpcPayload),
+            options: Options(
+              headers: {
+                'Content-Type': 'application/json',
+                if (sysauth.isNotEmpty)
+                  'Cookie':
+                      'sysauth=$sysauth; sysauth_http=$sysauth; sysauth_https=$sysauth',
+              },
+              responseDecoder: (responseBytes, options, responseBody) =>
+                  utf8.decode(responseBytes, allowMalformed: true),
+              validateStatus: (status) => status != null && status < 500,
+            ),
+          );
 
-        if (response.statusCode == 200) {
-          final decoded = response.data is String
-              ? jsonDecode(response.data as String)
-              : response.data;
-
-          if (decoded is Map && decoded['result'] != null) {
-            final res = decoded['result'];
-            if (res is Map) {
-              return res.keys.map((k) => k.toString()).toList();
-            } else if (res is List) {
-              return res.map((k) => k.toString()).toList();
+          if (response.statusCode == 200) {
+            final decoded = _decodeJsonIfString(response.data);
+            if (decoded is Map && decoded['result'] != null) {
+              _recordEndpointSuccess(
+                ipAddress,
+                useHttps,
+                endpointPath,
+                fallbackFromDefault: sawDefaultFailure,
+              );
+              final res = decoded['result'];
+              if (res is Map) {
+                return res.keys.map((k) => k.toString()).toList();
+              } else if (res is List) {
+                return res.map((k) => k.toString()).toList();
+              }
+            }
+          } else if (response.statusCode == 404 || response.statusCode == 405) {
+            _recordEndpointFailure(ipAddress, useHttps, endpointPath);
+            if (endpointPath == _defaultUbusEndpoint) {
+              sawDefaultFailure = true;
             }
           }
+        } on DioException catch (e) {
+          if (e.type == DioExceptionType.connectionError) {
+            _recordEndpointFailure(ipAddress, useHttps, endpointPath);
+            if (endpointPath == _defaultUbusEndpoint) {
+              sawDefaultFailure = true;
+            }
+          }
+          Logger.warning('listUbusObjects error on $endpointPath: $e');
+        } catch (e) {
+          Logger.warning('listUbusObjects error on $endpointPath: $e');
         }
-      } catch (e) {
-        Logger.warning('listUbusObjects error on $endpointPath: $e');
       }
-    }
-    return [];
+      return [];
+    });
   }
 
   @override
@@ -1637,6 +2053,26 @@ class RealApiService implements IApiService {
     List<String>? params,
     int stderr = 0,
     BuildContext? context,
+  }) => _postDirectCgi(
+    ipAddress,
+    sysauth,
+    useHttps,
+    command: command,
+    params: params,
+    stderr: stderr,
+    context: context,
+  );
+
+  Future<String?> _postDirectCgi(
+    String ipAddress,
+    String sysauth,
+    bool useHttps, {
+    required String command,
+    List<String>? params,
+    int stderr = 0,
+    Duration receiveTimeout = const Duration(seconds: 120),
+    BuildContext? context,
+    bool isRetry = false,
   }) async {
     try {
       final cmdParts = [command, ...?params];
@@ -1657,13 +2093,39 @@ class RealApiService implements IApiService {
             'Cookie': 'sysauth=$sysauth; sysauth_http=$sysauth',
           },
           responseType: ResponseType.plain,
-          receiveTimeout: const Duration(seconds: 120),
-          validateStatus: (status) => status != null && status < 400,
+          responseDecoder: (responseBytes, options, responseBody) =>
+              utf8.decode(responseBytes, allowMalformed: true),
+          receiveTimeout: receiveTimeout,
+          validateStatus: (status) => status != null && status < 500,
         ),
       );
 
       if (response.statusCode == 200 && response.data != null) {
         return response.data.toString();
+      }
+      if ((response.statusCode == 401 || response.statusCode == 403) &&
+          !isRetry &&
+          onSessionRenew != null &&
+          sysauth.isNotEmpty) {
+        final newToken = await _performSessionRenewal(ipAddress, useHttps);
+        if (newToken != null && newToken.isNotEmpty) {
+          return await _postDirectCgi(
+            ipAddress,
+            newToken,
+            useHttps,
+            command: command,
+            params: params,
+            stderr: stderr,
+            receiveTimeout: receiveTimeout,
+            context: context,
+            isRetry: true,
+          );
+        }
+      }
+      if (response.statusCode != null && response.statusCode! >= 400) {
+        Logger.warning(
+          'execDirectCgi returned HTTP ${response.statusCode} for $command',
+        );
       }
     } catch (e) {
       Logger.warning('execDirectCgi failed for $command: $e');
@@ -2419,9 +2881,7 @@ class RealApiService implements IApiService {
       final dnsStr = dnsServers?.join(',') ?? '';
       final primaryIpv4 = (dnsServers ?? []).firstWhere(
         (ip) => ip.contains('.') && !ip.contains(':'),
-        orElse: () => (dnsServers != null && dnsServers.isNotEmpty)
-            ? dnsServers.first
-            : '',
+        orElse: () => '',
       );
       final primaryIpv6 = (dnsServers ?? []).firstWhere(
         (ip) => ip.contains(':'),
@@ -2431,27 +2891,38 @@ class RealApiService implements IApiService {
 
       final ipv6Script = primaryIpv6.isNotEmpty
           ? '''
-  uci set firewall.parental_dns_redir6_\$SEC=redirect
-  uci set firewall.parental_dns_redir6_\$SEC.name="parental_dns_redir6_\$SEC"
-  uci set firewall.parental_dns_redir6_\$SEC.src='lan'
-  uci set firewall.parental_dns_redir6_\$SEC.dest='wan'
-  uci set firewall.parental_dns_redir6_\$SEC.proto='tcp udp'
-  uci set firewall.parental_dns_redir6_\$SEC.family='ipv6'
-  uci set firewall.parental_dns_redir6_\$SEC.src_dport='53'
-  uci delete firewall.parental_dns_redir6_\$SEC.src_mac 2>/dev/null || true
-  for m in $macsStr; do uci add_list firewall.parental_dns_redir6_\$SEC.src_mac="\$m"; done
-  uci set firewall.parental_dns_redir6_\$SEC.dest_ip='$primaryIpv6'
-  uci set firewall.parental_dns_redir6_\$SEC.dest_port='53'
-  uci set firewall.parental_dns_redir6_\$SEC.target='DNAT'
-  uci reorder firewall.parental_dns_redir6_\$SEC=0 2>/dev/null || true
+  # IPv6 DNAT redirect — one rule per client zone so guest clients are also intercepted
+  CLIENT_ZONES=\$(uci -X show firewall 2>/dev/null | grep '=forwarding\$' | sed 's/=forwarding//' | while read fsec; do uci get \$fsec.src 2>/dev/null; done | sort -u)
+  uci delete firewall.parental_dns_redir6_\$SEC 2>/dev/null || true
+  for ZONE in \$CLIENT_ZONES; do
+    RULE6="parental_dns_redir6_\${SEC}_\${ZONE}"
+    uci set firewall.\$RULE6=redirect
+    uci set firewall.\$RULE6.name="\$RULE6"
+    uci set firewall.\$RULE6.src="\$ZONE"
+    uci set firewall.\$RULE6.dest='wan'
+    uci set firewall.\$RULE6.proto='tcp udp'
+    uci set firewall.\$RULE6.family='ipv6'
+    uci set firewall.\$RULE6.src_dport='53'
+    uci set firewall.\$RULE6.reflection='0'
+    uci delete firewall.\$RULE6.src_mac 2>/dev/null || true
+    for m in $macsStr; do uci add_list firewall.\$RULE6.src_mac="\$m"; done
+    uci set firewall.\$RULE6.dest_ip='$primaryIpv6'
+    uci set firewall.\$RULE6.dest_port='53'
+    uci set firewall.\$RULE6.target='DNAT'
+    uci reorder firewall.\$RULE6=0 2>/dev/null || true
+  done
   uci delete firewall.parental_dns_block6_\$SEC 2>/dev/null || true
   uci delete firewall.parental_dns_in6_\$SEC 2>/dev/null || true
 '''
           : '''
+  # No IPv6 DNS server — delete any DNAT redirect, block raw IPv6 DNS instead
+  for fsec in \$(uci show firewall 2>/dev/null | grep -E '^firewall\\.parental_dns_redir6_\$SEC(_|=)' | cut -d. -f2 | cut -d= -f1 | sort -u); do
+    uci delete firewall.\$fsec 2>/dev/null || true
+  done
   uci delete firewall.parental_dns_redir6_\$SEC 2>/dev/null || true
   uci set firewall.parental_dns_block6_\$SEC=rule
   uci set firewall.parental_dns_block6_\$SEC.name="parental_dns_block6_\$SEC"
-  uci set firewall.parental_dns_block6_\$SEC.src='lan'
+  uci set firewall.parental_dns_block6_\$SEC.src='*'
   uci set firewall.parental_dns_block6_\$SEC.dest='*'
   uci set firewall.parental_dns_block6_\$SEC.proto='tcp udp'
   uci set firewall.parental_dns_block6_\$SEC.family='ipv6'
@@ -2464,7 +2935,7 @@ class RealApiService implements IApiService {
 
   uci set firewall.parental_dns_in6_\$SEC=rule
   uci set firewall.parental_dns_in6_\$SEC.name="parental_dns_in6_\$SEC"
-  uci set firewall.parental_dns_in6_\$SEC.src='lan'
+  uci set firewall.parental_dns_in6_\$SEC.src='*'
   uci set firewall.parental_dns_in6_\$SEC.proto='tcp udp'
   uci set firewall.parental_dns_in6_\$SEC.family='ipv6'
   uci set firewall.parental_dns_in6_\$SEC.dest_port='53'
@@ -2482,14 +2953,19 @@ SEC="$safeId"
 DNS="$dnsStr"
 if [ "\$DNS" = "" ]; then
   uci delete dhcp.\$T 2>/dev/null
-  for sec in \$(uci show dhcp 2>/dev/null | grep -i '@host' | grep "\\.mac=" | cut -d. -f2 | sort -u); do
+  for sec in \$(uci show dhcp 2>/dev/null | grep -E '=host' | grep "\\.mac=" | cut -d. -f2 | sort -u); do
     cur_tag=\$(uci get dhcp.\$sec.tag 2>/dev/null)
     if [ "\$cur_tag" = "\$T" ]; then
       uci delete dhcp.\$sec.tag
     fi
   done
-  uci delete firewall.parental_dns_redir_\$SEC 2>/dev/null || true
-  uci delete firewall.parental_dns_redir6_\$SEC 2>/dev/null || true
+  # Remove all per-zone redirect rules (old single-zone + new per-zone naming)
+  for fsec in \$(uci show firewall 2>/dev/null | grep -E '^firewall\.parental_dns_redir' | cut -d. -f2 | cut -d= -f1 | sort -u); do
+    case "\$fsec" in
+      parental_dns_redir_\$SEC|parental_dns_redir_\${SEC}_*|parental_dns_redir6_\$SEC|parental_dns_redir6_\${SEC}_*)
+        uci delete firewall.\$fsec 2>/dev/null || true ;;
+    esac
+  done
   uci delete firewall.parental_dot_block_\$SEC 2>/dev/null || true
   uci delete firewall.parental_dns_block6_\$SEC 2>/dev/null || true
   uci delete firewall.parental_dns_in6_\$SEC 2>/dev/null || true
@@ -2498,7 +2974,7 @@ else
   uci delete dhcp.\$T.dhcp_option 2>/dev/null || true
   uci add_list dhcp.\$T.dhcp_option="6,\$DNS"
   for m in $macsStr; do
-    sec=\$(uci show dhcp 2>/dev/null | grep -i "@host.*\\.mac=.*\$m" | cut -d. -f2 | head -n1)
+    sec=\$(uci show dhcp 2>/dev/null | grep -E '=host' | grep -i "\\.mac=.*\$m" | cut -d. -f2 | head -n1)
     if [ -z "\$sec" ]; then
       sec="p_host_\$(echo "\$m" | tr ':' '_')"
       uci set dhcp.\$sec=host
@@ -2508,22 +2984,31 @@ else
     uci set dhcp.\$sec.tag="\$T"
   done
 
-  uci set firewall.parental_dns_redir_\$SEC=redirect
-  uci set firewall.parental_dns_redir_\$SEC.name="parental_dns_redir_\$SEC"
-  uci set firewall.parental_dns_redir_\$SEC.src='lan'
-  uci set firewall.parental_dns_redir_\$SEC.dest='wan'
-  uci set firewall.parental_dns_redir_\$SEC.proto='tcp udp'
-  uci set firewall.parental_dns_redir_\$SEC.src_dport='53'
-  uci delete firewall.parental_dns_redir_\$SEC.src_mac 2>/dev/null || true
-  for m in $macsStr; do uci add_list firewall.parental_dns_redir_\$SEC.src_mac="\$m"; done
-  ${primaryIpv4.isNotEmpty ? "uci set firewall.parental_dns_redir_\$SEC.dest_ip='$primaryIpv4'" : ""}
-  uci set firewall.parental_dns_redir_\$SEC.dest_port='53'
-  uci set firewall.parental_dns_redir_\$SEC.target='DNAT'
-  uci reorder firewall.parental_dns_redir_\$SEC=0 2>/dev/null || true
+  # IPv4 DNAT — one redirect rule per client zone (src='*' rejected by fw4 for DNAT target)
+  # Remove old single-zone rule first (migration cleanup)
+  uci delete firewall.parental_dns_redir_\$SEC 2>/dev/null || true
+  CLIENT_ZONES=\$(uci -X show firewall 2>/dev/null | grep '=forwarding\$' | sed 's/=forwarding//' | while read fsec; do uci get \$fsec.src 2>/dev/null; done | sort -u)
+  for ZONE in \$CLIENT_ZONES; do
+    RULE="parental_dns_redir_\${SEC}_\${ZONE}"
+    uci set firewall.\$RULE=redirect
+    uci set firewall.\$RULE.name="\$RULE"
+    uci set firewall.\$RULE.src="\$ZONE"
+    uci set firewall.\$RULE.dest='wan'
+    uci set firewall.\$RULE.proto='tcp udp'
+    uci set firewall.\$RULE.src_dport='53'
+    uci set firewall.\$RULE.reflection='0'
+    uci delete firewall.\$RULE.src_mac 2>/dev/null || true
+    for m in $macsStr; do uci add_list firewall.\$RULE.src_mac="\$m"; done
+    ${primaryIpv4.isNotEmpty ? "uci set firewall.\$RULE.dest_ip='$primaryIpv4'" : ""}
+    uci set firewall.\$RULE.dest_port='53'
+    uci set firewall.\$RULE.target='DNAT'
+    uci reorder firewall.\$RULE=0 2>/dev/null || true
+  done
 
+  # DoT (port 853) block — src='*' works for filter rules, covers ALL zones including guest
   uci set firewall.parental_dot_block_\$SEC=rule
   uci set firewall.parental_dot_block_\$SEC.name="parental_dot_block_\$SEC"
-  uci set firewall.parental_dot_block_\$SEC.src='lan'
+  uci set firewall.parental_dot_block_\$SEC.src='*'
   uci set firewall.parental_dot_block_\$SEC.dest='wan'
   uci set firewall.parental_dot_block_\$SEC.proto='tcp'
   uci set firewall.parental_dot_block_\$SEC.dest_port='853'
@@ -2545,6 +3030,8 @@ for m in $macsStr; do
     conntrack -D -s "\$ip" -p tcp --dport 53 >/dev/null 2>&1 || true
     conntrack -D -d "\$ip" -p udp --sport 53 >/dev/null 2>&1 || true
     conntrack -D -d "\$ip" -p tcp --sport 53 >/dev/null 2>&1 || true
+    conntrack -D -s "\$ip" -p tcp --dport 853 >/dev/null 2>&1 || true
+    conntrack -D -d "\$ip" -p tcp --sport 853 >/dev/null 2>&1 || true
   done
 done
 ''';
@@ -2636,7 +3123,7 @@ done
       final dnsJoined = dnsServers.join(',');
       final primaryIpv4 = dnsServers.firstWhere(
         (ip) => ip.contains('.') && !ip.contains(':'),
-        orElse: () => dnsServers.isNotEmpty ? dnsServers.first : '',
+        orElse: () => '',
       );
       final primaryIpv6 = dnsServers.firstWhere(
         (ip) => ip.contains(':'),
@@ -2665,7 +3152,7 @@ done
               '''
 uci set firewall.parental_sched_\${SEC}_1=rule
 uci set firewall.parental_sched_\${SEC}_1.name="parental_sched_\${SEC}_1"
-uci set firewall.parental_sched_\${SEC}_1.src='lan'
+uci set firewall.parental_sched_\${SEC}_1.src='*'
 uci set firewall.parental_sched_\${SEC}_1.dest='wan'
 uci delete firewall.parental_sched_\${SEC}_1.src_mac 2>/dev/null || true
 for m in $macsStr; do uci add_list firewall.parental_sched_\${SEC}_1.src_mac="\$m"; done
@@ -2683,7 +3170,7 @@ uci delete firewall.parental_sched_\${SEC}_2 2>/dev/null || true
               '''
 uci set firewall.parental_sched_\${SEC}_1=rule
 uci set firewall.parental_sched_\${SEC}_1.name="parental_sched_\${SEC}_1"
-uci set firewall.parental_sched_\${SEC}_1.src='lan'
+uci set firewall.parental_sched_\${SEC}_1.src='*'
 uci set firewall.parental_sched_\${SEC}_1.dest='wan'
 uci delete firewall.parental_sched_\${SEC}_1.src_mac 2>/dev/null || true
 for m in $macsStr; do uci add_list firewall.parental_sched_\${SEC}_1.src_mac="\$m"; done
@@ -2696,7 +3183,7 @@ uci reorder firewall.parental_sched_\${SEC}_1=0 2>/dev/null || true
 
 uci set firewall.parental_sched_\${SEC}_2=rule
 uci set firewall.parental_sched_\${SEC}_2.name="parental_sched_\${SEC}_2"
-uci set firewall.parental_sched_\${SEC}_2.src='lan'
+uci set firewall.parental_sched_\${SEC}_2.src='*'
 uci set firewall.parental_sched_\${SEC}_2.dest='wan'
 uci delete firewall.parental_sched_\${SEC}_2.src_mac 2>/dev/null || true
 for m in $macsStr; do uci add_list firewall.parental_sched_\${SEC}_2.src_mac="\$m"; done
@@ -2724,7 +3211,7 @@ uci delete firewall.parental_sched_\${SEC}_2 2>/dev/null || true
             '''
 uci set firewall.parental_pause_\$SEC=rule
 uci set firewall.parental_pause_\$SEC.name="parental_pause_\$SEC"
-uci set firewall.parental_pause_\$SEC.src='lan'
+uci set firewall.parental_pause_\$SEC.src='*'
 uci set firewall.parental_pause_\$SEC.dest='wan'
 uci delete firewall.parental_pause_\$SEC.src_mac 2>/dev/null || true
 for m in $macsStr; do uci add_list firewall.parental_pause_\$SEC.src_mac="\$m"; done
@@ -2747,19 +3234,26 @@ uci delete firewall.parental_pause_\$SEC 2>/dev/null || true
           dnsJoined.isNotEmpty) {
         final ipv6Script = primaryIpv6.isNotEmpty
             ? '''
-uci set firewall.parental_dns_redir6_\$SEC=redirect
-uci set firewall.parental_dns_redir6_\$SEC.name="parental_dns_redir6_\$SEC"
-uci set firewall.parental_dns_redir6_\$SEC.src='lan'
-uci set firewall.parental_dns_redir6_\$SEC.dest='wan'
-uci set firewall.parental_dns_redir6_\$SEC.proto='tcp udp'
-uci set firewall.parental_dns_redir6_\$SEC.family='ipv6'
-uci set firewall.parental_dns_redir6_\$SEC.src_dport='53'
-uci delete firewall.parental_dns_redir6_\$SEC.src_mac 2>/dev/null || true
-for m in $macsStr; do uci add_list firewall.parental_dns_redir6_\$SEC.src_mac="\$m"; done
-uci set firewall.parental_dns_redir6_\$SEC.dest_ip='$primaryIpv6'
-uci set firewall.parental_dns_redir6_\$SEC.dest_port='53'
-uci set firewall.parental_dns_redir6_\$SEC.target='DNAT'
-uci reorder firewall.parental_dns_redir6_\$SEC=0 2>/dev/null || true
+# IPv6 DNAT redirect — one rule per client zone so guest clients are also intercepted
+CLIENT_ZONES=\$(uci -X show firewall 2>/dev/null | grep '=forwarding\$' | sed 's/=forwarding//' | while read fsec; do uci get \$fsec.src 2>/dev/null; done | sort -u)
+uci delete firewall.parental_dns_redir6_\$SEC 2>/dev/null || true
+for ZONE in \$CLIENT_ZONES; do
+  RULE6="parental_dns_redir6_\${SEC}_\${ZONE}"
+  uci set firewall.\$RULE6=redirect
+  uci set firewall.\$RULE6.name="\$RULE6"
+  uci set firewall.\$RULE6.src="\$ZONE"
+  uci set firewall.\$RULE6.dest='wan'
+  uci set firewall.\$RULE6.proto='tcp udp'
+  uci set firewall.\$RULE6.family='ipv6'
+  uci set firewall.\$RULE6.src_dport='53'
+  uci set firewall.\$RULE6.reflection='0'
+  uci delete firewall.\$RULE6.src_mac 2>/dev/null || true
+  for m in $macsStr; do uci add_list firewall.\$RULE6.src_mac="\$m"; done
+  uci set firewall.\$RULE6.dest_ip='$primaryIpv6'
+  uci set firewall.\$RULE6.dest_port='53'
+  uci set firewall.\$RULE6.target='DNAT'
+  uci reorder firewall.\$RULE6=0 2>/dev/null || true
+done
 uci delete firewall.parental_dns_block6_\$SEC 2>/dev/null || true
 uci delete firewall.parental_dns_in6_\$SEC 2>/dev/null || true
 '''
@@ -2767,7 +3261,7 @@ uci delete firewall.parental_dns_in6_\$SEC 2>/dev/null || true
 uci delete firewall.parental_dns_redir6_\$SEC 2>/dev/null || true
 uci set firewall.parental_dns_block6_\$SEC=rule
 uci set firewall.parental_dns_block6_\$SEC.name="parental_dns_block6_\$SEC"
-uci set firewall.parental_dns_block6_\$SEC.src='lan'
+uci set firewall.parental_dns_block6_\$SEC.src='*'
 uci set firewall.parental_dns_block6_\$SEC.dest='*'
 uci set firewall.parental_dns_block6_\$SEC.proto='tcp udp'
 uci set firewall.parental_dns_block6_\$SEC.family='ipv6'
@@ -2780,7 +3274,7 @@ uci reorder firewall.parental_dns_block6_\$SEC=0 2>/dev/null || true
 
 uci set firewall.parental_dns_in6_\$SEC=rule
 uci set firewall.parental_dns_in6_\$SEC.name="parental_dns_in6_\$SEC"
-uci set firewall.parental_dns_in6_\$SEC.src='lan'
+uci set firewall.parental_dns_in6_\$SEC.src='*'
 uci set firewall.parental_dns_in6_\$SEC.proto='tcp udp'
 uci set firewall.parental_dns_in6_\$SEC.family='ipv6'
 uci set firewall.parental_dns_in6_\$SEC.dest_port='53'
@@ -2793,22 +3287,31 @@ uci reorder firewall.parental_dns_in6_\$SEC=0 2>/dev/null || true
 
         dnsFirewallScript =
             '''
-uci set firewall.parental_dns_redir_\$SEC=redirect
-uci set firewall.parental_dns_redir_\$SEC.name="parental_dns_redir_\$SEC"
-uci set firewall.parental_dns_redir_\$SEC.src='lan'
-uci set firewall.parental_dns_redir_\$SEC.dest='wan'
-uci set firewall.parental_dns_redir_\$SEC.proto='tcp udp'
-uci set firewall.parental_dns_redir_\$SEC.src_dport='53'
-uci delete firewall.parental_dns_redir_\$SEC.src_mac 2>/dev/null || true
-for m in $macsStr; do uci add_list firewall.parental_dns_redir_\$SEC.src_mac="\$m"; done
-${primaryIpv4.isNotEmpty ? "uci set firewall.parental_dns_redir_\$SEC.dest_ip='$primaryIpv4'" : ""}
-uci set firewall.parental_dns_redir_\$SEC.dest_port='53'
-uci set firewall.parental_dns_redir_\$SEC.target='DNAT'
-uci reorder firewall.parental_dns_redir_\$SEC=0 2>/dev/null || true
+# IPv4 DNAT redirect — one rule per client zone (src='*' rejected by fw4 for DNAT)
+# Remove old single-zone rule first (migration cleanup)
+uci delete firewall.parental_dns_redir_\$SEC 2>/dev/null || true
+CLIENT_ZONES=\$(uci -X show firewall 2>/dev/null | grep '=forwarding\$' | sed 's/=forwarding//' | while read fsec; do uci get \$fsec.src 2>/dev/null; done | sort -u)
+for ZONE in \$CLIENT_ZONES; do
+  RULE="parental_dns_redir_\${SEC}_\${ZONE}"
+  uci set firewall.\$RULE=redirect
+  uci set firewall.\$RULE.name="\$RULE"
+  uci set firewall.\$RULE.src="\$ZONE"
+  uci set firewall.\$RULE.dest='wan'
+  uci set firewall.\$RULE.proto='tcp udp'
+  uci set firewall.\$RULE.src_dport='53'
+  uci set firewall.\$RULE.reflection='0'
+  uci delete firewall.\$RULE.src_mac 2>/dev/null || true
+  for m in $macsStr; do uci add_list firewall.\$RULE.src_mac="\$m"; done
+  ${primaryIpv4.isNotEmpty && !primaryIpv4.contains(':') ? "uci set firewall.\$RULE.dest_ip='$primaryIpv4'" : ""}
+  uci set firewall.\$RULE.dest_port='53'
+  uci set firewall.\$RULE.target='DNAT'
+  uci reorder firewall.\$RULE=0 2>/dev/null || true
+done
 
+# DoT (port 853) block — src='*' works for filter rules, covers ALL zones including guest
 uci set firewall.parental_dot_block_\$SEC=rule
 uci set firewall.parental_dot_block_\$SEC.name="parental_dot_block_\$SEC"
-uci set firewall.parental_dot_block_\$SEC.src='lan'
+uci set firewall.parental_dot_block_\$SEC.src='*'
 uci set firewall.parental_dot_block_\$SEC.dest='wan'
 uci set firewall.parental_dot_block_\$SEC.proto='tcp'
 uci set firewall.parental_dot_block_\$SEC.dest_port='853'
@@ -2852,7 +3355,7 @@ uci delete firewall.parental_dns_in6_\$SEC 2>/dev/null || true
         dhcpTagScript = '''
 T="p_tag_\$SEC"
 uci delete dhcp.\$T 2>/dev/null || true
-for sec_h in \$(uci show dhcp 2>/dev/null | grep -i '@host' | grep "\\.mac=" | cut -d. -f2 | sort -u); do
+for sec_h in \$(uci show dhcp 2>/dev/null | grep -E '=host' | grep "\\.mac=" | cut -d. -f2 | sort -u); do
   cur_tag=\$(uci get dhcp.\$sec_h.tag 2>/dev/null)
   if [ "\$cur_tag" = "\$T" ]; then
     uci delete dhcp.\$sec_h.tag 2>/dev/null || true
@@ -2963,6 +3466,8 @@ for m in $macsStr; do
     conntrack -D -s "\$ip" -p tcp --dport 53 >/dev/null 2>&1 || true
     conntrack -D -d "\$ip" -p udp --sport 53 >/dev/null 2>&1 || true
     conntrack -D -d "\$ip" -p tcp --sport 53 >/dev/null 2>&1 || true
+    conntrack -D -s "\$ip" -p tcp --dport 853 >/dev/null 2>&1 || true
+    conntrack -D -d "\$ip" -p tcp --sport 853 >/dev/null 2>&1 || true
   done
 done
 $conntrackScript
@@ -3175,21 +3680,20 @@ T="p_tag_\$SEC"
 uci delete parental.\$SEC 2>/dev/null || true
 uci commit parental
 
-uci delete firewall.parental_pause_\$SEC 2>/dev/null || true
-uci delete firewall.parental_sched_\${SEC}_1 2>/dev/null || true
-uci delete firewall.parental_sched_\${SEC}_2 2>/dev/null || true
-uci delete firewall.parental_dns_redir_\$SEC 2>/dev/null || true
-uci delete firewall.parental_dns_redir6_\$SEC 2>/dev/null || true
-uci delete firewall.parental_dot_block_\$SEC 2>/dev/null || true
-uci delete firewall.parental_dns_block6_\$SEC 2>/dev/null || true
-uci delete firewall.parental_dns_in6_\$SEC 2>/dev/null || true
+# Remove all firewall rules for this profile (pause, schedule, dns redirect per-zone, dot block, etc.)
+for fsec in \$(uci show firewall 2>/dev/null | grep -E '^firewall\.parental_' | cut -d. -f2 | cut -d= -f1 | sort -u); do
+  case "\$fsec" in
+    *_\$SEC|*_\${SEC}_*)
+      uci delete firewall.\$fsec 2>/dev/null || true ;;
+  esac
+done
 uci commit firewall
 /etc/init.d/firewall reload 2>/dev/null || true
 
 sed -i "/parental_pause_\$SEC/d" /etc/crontabs/root 2>/dev/null || true
 
 uci delete dhcp.\$T 2>/dev/null || true
-for sec_h in \$(uci show dhcp 2>/dev/null | grep -i '@host' | grep "\\.mac=" | cut -d. -f2 | sort -u); do
+for sec_h in \$(uci show dhcp 2>/dev/null | grep -E '=host' | grep "\\.mac=" | cut -d. -f2 | sort -u); do
   cur_tag=\$(uci get dhcp.\$sec_h.tag 2>/dev/null)
   if [ "\$cur_tag" = "\$T" ]; then
     uci delete dhcp.\$sec_h.tag 2>/dev/null || true
@@ -7440,8 +7944,30 @@ exit 0
     required RouterCapabilities capabilities,
     BuildContext? context,
   }) async {
+    final result = await applyClientSpeedLimitsDetailed(
+      ipAddress,
+      sysauth,
+      useHttps,
+      limits: limits,
+      capabilities: capabilities,
+      context: context,
+    );
+    return result.isSuccess;
+  }
+
+  @override
+  Future<RpcResult<String>> applyClientSpeedLimitsDetailed(
+    String ipAddress,
+    String sysauth,
+    bool useHttps, {
+    required List<ClientSpeedLimit> limits,
+    required RouterCapabilities capabilities,
+    BuildContext? context,
+  }) async {
     final routerId = '${useHttps ? "https" : "http"}://$ipAddress';
-    return await RouterScopedOperationQueue.instance.runLocked(
+    return await RouterScopedOperationQueue.instance.runLocked<
+      RpcResult<String>
+    >(
       routerId: routerId,
       domain: 'qos',
       action: () async {
@@ -7457,7 +7983,7 @@ exit 0
           final initScript =
               ClientSpeedLimitTranslator.generateInitServiceScript();
 
-          // 1. Write /usr/sbin/yala-qos
+          // 1. Write /usr/sbin/yala-qos via file.write (preferred)
           final writeRes = await callWithContext(
             ipAddress,
             sysauth,
@@ -7471,28 +7997,76 @@ exit 0
             context: mCtx,
           );
 
+          bool isPermDenied(dynamic res) =>
+              res is List && res.isNotEmpty && res[0] == 6;
+
           bool writeOk = execSucceeded(writeRes);
+          bool sawShPermDenied = false;
+
+          // Fallback 1: fileExecParams heredoc (always try even when
+          // file.write returns [6], since Yala's rpcd ACL grants /bin/sh
+          // exec without granting file.write outside /etc/config and /tmp).
           if (!writeOk) {
-            final shRes = await callWithContext(
-              ipAddress,
-              sysauth,
-              useHttps,
-              object: 'file',
-              method: 'exec',
-              params: fileExecParams('/bin/sh', [
-                '-c',
-                "cat << 'EOF' > ${ClientSpeedLimitTranslator.scriptPath}\n$qosScript\nEOF",
-              ]),
-              context: mCtx,
-            );
-            writeOk = execSucceeded(shRes);
+            try {
+              final shRes = await callWithContext(
+                ipAddress,
+                sysauth,
+                useHttps,
+                object: 'file',
+                method: 'exec',
+                params: fileExecParams('/bin/sh', [
+                  '-c',
+                  "cat << 'EOF' > ${ClientSpeedLimitTranslator.scriptPath}\n$qosScript\nEOF",
+                ]),
+                context: mCtx,
+              );
+              writeOk = execSucceeded(shRes);
+              sawShPermDenied = isPermDenied(shRes);
+            } catch (e) {
+              if (e.toString().toLowerCase().contains('access denied')) {
+                sawShPermDenied = true;
+              }
+            }
           }
+
+          // Fallback 2: fileExecArgs heredoc (older rpcd / 19.07)
+          if (!writeOk && !sawShPermDenied) {
+            try {
+              final shRes2 = await callWithContext(
+                ipAddress,
+                sysauth,
+                useHttps,
+                object: 'file',
+                method: 'exec',
+                params: fileExecArgs('/bin/sh', [
+                  '-c',
+                  "cat << 'EOF' > ${ClientSpeedLimitTranslator.scriptPath}\n$qosScript\nEOF",
+                ]),
+                context: mCtx,
+              );
+              writeOk = execSucceeded(shRes2);
+              sawShPermDenied = isPermDenied(shRes2);
+            } catch (e) {
+              if (e.toString().toLowerCase().contains('access denied')) {
+                sawShPermDenied = true;
+              }
+            }
+          }
+
+          final sawPermDenied = sawShPermDenied && isPermDenied(writeRes);
 
           if (!writeOk) {
             Logger.warning(
-              'applyClientSpeedLimits: failed to write ${ClientSpeedLimitTranslator.scriptPath}',
+              'applyClientSpeedLimitsDetailed: failed to write ${ClientSpeedLimitTranslator.scriptPath} (permDenied=$sawPermDenied)',
             );
-            return false;
+            if (sawPermDenied) {
+              return RpcResult.permissionDenied(
+                'Router RPC write/exec permission denied. Grant RPC permissions in Settings -> RPC & Permissions.',
+              );
+            }
+            return RpcResult.failed(
+              'Failed to write QoS script to router. Check RPC write permissions.',
+            );
           }
 
           // 2. Write /etc/init.d/yala-qos service script for boot persistence
@@ -7509,7 +8083,7 @@ exit 0
             context: mCtx,
           );
           if (!execSucceeded(initWriteRes)) {
-            await callWithContext(
+            final fallback = await callWithContext(
               ipAddress,
               sysauth,
               useHttps,
@@ -7521,36 +8095,801 @@ exit 0
               ]),
               context: mCtx,
             );
+            if (!execSucceeded(fallback)) {
+              final fallback2 = await callWithContext(
+                ipAddress,
+                sysauth,
+                useHttps,
+                object: 'file',
+                method: 'exec',
+                params: fileExecArgs('/bin/sh', [
+                  '-c',
+                  "cat << 'EOF' > ${ClientSpeedLimitTranslator.initServicePath}\n$initScript\nEOF",
+                ]),
+                context: mCtx,
+              );
+              // Init service write failure is non-fatal (boot persistence only)
+              if (!execSucceeded(fallback2)) {
+                Logger.warning(
+                  'applyClientSpeedLimitsDetailed: init service write failed (non-fatal)',
+                );
+              }
+            }
           }
 
-          // 3. Make scripts executable and apply / stop
+          // 3. Make scripts executable and apply / stop.
+          // Capture exit code ($RC) before enable/cleanup so script errors
+          // (e.g. YALA_QOS_ERR:TC_MISSING / TC_APPLY_FAILED) aren't masked.
           final actionCmd = activeLimits.isEmpty
               ? 'chmod +x ${ClientSpeedLimitTranslator.scriptPath} ${ClientSpeedLimitTranslator.initServicePath} 2>/dev/null; '
-                    '${ClientSpeedLimitTranslator.scriptPath} stop 2>/dev/null; '
-                    '${ClientSpeedLimitTranslator.initServicePath} disable 2>/dev/null; '
-                    'rm -f ${ClientSpeedLimitTranslator.legacyNftablesPath} 2>/dev/null'
+                    '${ClientSpeedLimitTranslator.scriptPath} stop; RC=\$?; '
+                    'if [ "\$RC" -eq 0 ]; then '
+                    '${ClientSpeedLimitTranslator.initServicePath} disable 2>/dev/null || true; '
+                    'rm -f ${ClientSpeedLimitTranslator.legacyNftablesPath} 2>/dev/null || true; '
+                    'fi; exit \$RC'
               : 'chmod +x ${ClientSpeedLimitTranslator.scriptPath} ${ClientSpeedLimitTranslator.initServicePath} 2>/dev/null; '
-                    '${ClientSpeedLimitTranslator.scriptPath} apply 2>/dev/null; '
-                    '${ClientSpeedLimitTranslator.initServicePath} enable 2>/dev/null; '
-                    'rm -f ${ClientSpeedLimitTranslator.legacyNftablesPath} 2>/dev/null';
+                    '${ClientSpeedLimitTranslator.scriptPath} apply; RC=\$?; '
+                    'if [ "\$RC" -eq 0 ]; then '
+                    '${ClientSpeedLimitTranslator.initServicePath} enable 2>/dev/null || true; '
+                    'rm -f ${ClientSpeedLimitTranslator.legacyNftablesPath} 2>/dev/null || true; '
+                    'fi; exit \$RC';
 
-          final execRes = await callWithContext(
+          Future<dynamic> runActionWithArgsFallback() async {
+            dynamic res;
+            bool tryFallback = false;
+            try {
+              res = await callWithContext(
+                ipAddress,
+                sysauth,
+                useHttps,
+                object: 'file',
+                method: 'exec',
+                params: fileExecParams('/bin/sh', ['-c', actionCmd]),
+                context: mCtx,
+              );
+              if (res == null ||
+                  (res is List &&
+                      res.isNotEmpty &&
+                      res[0] != 0 &&
+                      res[0] != 6)) {
+                tryFallback = true;
+              }
+            } catch (e) {
+              if (e.toString().toLowerCase().contains('access denied')) {
+                rethrow;
+              }
+              tryFallback = true;
+            }
+            if (tryFallback) {
+              res = await callWithContext(
+                ipAddress,
+                sysauth,
+                useHttps,
+                object: 'file',
+                method: 'exec',
+                params: fileExecArgs('/bin/sh', ['-c', actionCmd]),
+                context: mCtx,
+              );
+            }
+            return res;
+          }
+
+          final execRes = await runActionWithArgsFallback();
+
+          final rawResult = RpcResult.classifyExecResult<String>(execRes, (
+            data,
+          ) {
+            if (data is Map && (data['code'] == null || data['code'] == 0)) {
+              final out = data['stdout']?.toString().trim() ?? '';
+              return out.isNotEmpty ? out : 'ok';
+            }
+            return '';
+          });
+
+          if (!rawResult.isSuccess) {
+            final errMsg = rawResult.errorMessage ?? '';
+            Logger.warning(
+              'applyClientSpeedLimitsDetailed: script returned error: $errMsg',
+            );
+            if (errMsg.contains('YALA_QOS_ERR:TC_MISSING')) {
+              return RpcResult.failed(
+                'tc utility missing on router. Install tc-tiny (or tc) to enforce download limits.',
+                code: rawResult.errorCode,
+              );
+            }
+            if (errMsg.contains('YALA_QOS_ERR:TC_APPLY_FAILED')) {
+              return RpcResult.failed(
+                'Failed to apply traffic control rules on router. Ensure kmod-sched-core is installed.',
+                code: rawResult.errorCode,
+              );
+            }
+          }
+
+          return rawResult;
+        } catch (e, stack) {
+          Logger.exception('applyClientSpeedLimitsDetailed failed', e, stack);
+          return RpcResult.failed(e.toString());
+        }
+      },
+    );
+  }
+
+  Future<dynamic> _runShellProbeWithFallback(
+    String ipAddress,
+    String sysauth,
+    bool useHttps,
+    String script, {
+    BuildContext? context,
+  }) async {
+    final mCtx = mountedContext(context);
+    dynamic res;
+    bool tryFallback = false;
+    try {
+      res = await callWithContext(
+        ipAddress,
+        sysauth,
+        useHttps,
+        object: 'file',
+        method: 'exec',
+        params: fileExecParams('/bin/sh', ['-c', script]),
+        context: mCtx,
+      );
+      if (res == null ||
+          (res is List && res.isNotEmpty && res[0] != 0 && res[0] != 6)) {
+        tryFallback = true;
+      }
+    } catch (e) {
+      if (!e.toString().toLowerCase().contains('access denied')) {
+        tryFallback = true;
+      } else {
+        return null;
+      }
+    }
+    if (tryFallback) {
+      try {
+        res = await callWithContext(
+          ipAddress,
+          sysauth,
+          useHttps,
+          object: 'file',
+          method: 'exec',
+          params: fileExecArgs('/bin/sh', ['-c', script]),
+          context: mCtx,
+        );
+      } catch (_) {
+        return null;
+      }
+    }
+    return res;
+  }
+
+  static String? _extractProbeStdout(dynamic probeRes) {
+    if (probeRes is List && probeRes.length > 1 && probeRes[0] == 0) {
+      final body = probeRes[1];
+      if (body is Map) {
+        return body['stdout']?.toString();
+      }
+    } else if (probeRes is Map) {
+      return probeRes['stdout']?.toString();
+    }
+    return null;
+  }
+
+  @override
+  Future<BandwidthThrottlingPrerequisites>
+  checkBandwidthThrottlingPrerequisites(
+    String ipAddress,
+    String sysauth,
+    bool useHttps, {
+    BuildContext? context,
+  }) async {
+    final mCtx = mountedContext(context);
+
+    // Shell probe script: outputs key=value lines for each binary/module
+    const probeScript = r'''
+KVER=$(uname -r 2>/dev/null)
+has_mod() {
+  [ -d "/sys/module/$1" ] && return 0
+  for f in /lib/modules/"$KVER"/"$1".ko* /lib/modules/"$KVER"/kernel/net/sched/"$1".ko*; do
+    [ -e "$f" ] && return 0
+  done
+  grep -q "$1" /lib/modules/"$KVER"/modules.builtin 2>/dev/null && return 0
+  return 1
+}
+TC_CAND=$(command -v tc 2>/dev/null || ([ -x /usr/sbin/tc ] && echo /usr/sbin/tc) || ([ -x /sbin/tc ] && echo /sbin/tc) || true)
+if [ -n "$TC_CAND" ] && "$TC_CAND" -V >/dev/null 2>&1; then
+  echo "TC=1"
+else
+  echo "TC=0"
+fi
+if command -v nft >/dev/null 2>&1 || [ -x /usr/sbin/nft ] || [ -x /sbin/nft ]; then
+  echo "NFT=1"
+else
+  echo "NFT=0"
+fi
+if has_mod sch_htb; then echo "HTB=1"; else echo "HTB=0"; fi
+if has_mod cls_u32; then echo "U32=1"; else echo "U32=0"; fi
+if has_mod act_police; then echo "POLICE=1"; else echo "POLICE=0"; fi
+''';
+
+    Future<dynamic> runProbeExec() => _runShellProbeWithFallback(
+      ipAddress,
+      sysauth,
+      useHttps,
+      probeScript,
+      context: mCtx,
+    );
+
+    (bool, bool) parseFlowOffload(dynamic fwRes) {
+      bool softwareOffload = false;
+      bool hardwareOffload = false;
+      Map<String, dynamic>? fwValues;
+      if (fwRes is List && fwRes.length > 1 && fwRes[0] == 0) {
+        final body = fwRes[1];
+        if (body is Map && body['values'] is Map) {
+          fwValues = Map<String, dynamic>.from(body['values'] as Map);
+        } else if (body is Map) {
+          fwValues = Map<String, dynamic>.from(body);
+        }
+      } else if (fwRes is Map && fwRes['values'] is Map) {
+        fwValues = Map<String, dynamic>.from(fwRes['values'] as Map);
+      }
+      if (fwValues != null) {
+        for (final sec in fwValues.values) {
+          if (sec is Map && sec['.type'] == 'defaults') {
+            softwareOffload =
+                sec['flow_offloading'] == '1' ||
+                sec['flow_offloading'] == 1 ||
+                sec['flow_offloading'] == true;
+            hardwareOffload =
+                sec['flow_offloading_hw'] == '1' ||
+                sec['flow_offloading_hw'] == 1 ||
+                sec['flow_offloading_hw'] == true;
+            break;
+          }
+        }
+      }
+      return (softwareOffload, hardwareOffload);
+    }
+
+    Future<(bool, bool)> extractBinaryFlags(
+      String ip,
+      String sid,
+      bool https,
+      BuildContext? ctx,
+    ) async {
+      // Fallback using standard stock LuCI file.list / file.stat ACLs
+      final listRes = await Future.wait([
+        callWithContext(
+          ip,
+          sid,
+          https,
+          object: 'file',
+          method: 'list',
+          params: {'path': '/sbin'},
+          context: ctx,
+        ).catchError((_) => null),
+        callWithContext(
+          ip,
+          sid,
+          https,
+          object: 'file',
+          method: 'list',
+          params: {'path': '/usr/sbin'},
+          context: ctx,
+        ).catchError((_) => null),
+      ]);
+
+      int listSuccessCount = 0;
+      bool tcCandidateFound = false;
+      bool nftFound = false;
+      for (final res in listRes) {
+        if (res is List && res.length > 1 && res[0] == 0 && res[1] is Map) {
+          final entries = res[1]['entries'];
+          if (entries is List) {
+            listSuccessCount++;
+            for (final item in entries) {
+              if (item is Map) {
+                final name = item['name']?.toString();
+                if (name == 'tc') tcCandidateFound = true;
+                if (name == 'nft') nftFound = true;
+              }
+            }
+          }
+        }
+      }
+      bool isRealTcStat(dynamic statRes) {
+        if (statRes is List &&
+            statRes.length > 1 &&
+            statRes[0] == 0 &&
+            statRes[1] is Map) {
+          final targetPath = statRes[1]['path']?.toString() ?? '';
+          // OpenWrt apk alternatives leaves a /sbin/tc -> /bin/busybox stub after tc-tiny removal
+          return !targetPath.endsWith('/busybox');
+        }
+        return false;
+      }
+
+      if (listSuccessCount < 2) {
+        // Secondary file.stat check if either directory listing was restricted
+        final statRes = await Future.wait([
+          callWithContext(
+            ip,
+            sid,
+            https,
+            object: 'file',
+            method: 'stat',
+            params: {'path': '/usr/sbin/tc'},
+            context: ctx,
+          ).catchError((_) => null),
+          callWithContext(
+            ip,
+            sid,
+            https,
+            object: 'file',
+            method: 'stat',
+            params: {'path': '/sbin/tc'},
+            context: ctx,
+          ).catchError((_) => null),
+          callWithContext(
+            ip,
+            sid,
+            https,
+            object: 'file',
+            method: 'stat',
+            params: {'path': '/usr/sbin/nft'},
+            context: ctx,
+          ).catchError((_) => null),
+        ]);
+        final tcUsr = isRealTcStat(statRes[0]);
+        final tcSbin = isRealTcStat(statRes[1]);
+        final nftUsr =
+            statRes[2] is List && statRes[2].isNotEmpty && statRes[2][0] == 0;
+        final anyStatResponded = statRes.any(
+          (r) => r is List && r.isNotEmpty && (r[0] == 0 || r[0] == 4),
+        );
+        if (!anyStatResponded) {
+          throw StateError('file.list and file.stat unavailable');
+        }
+        return (tcUsr || tcSbin, nftFound || nftUsr);
+      }
+
+      bool tcVerified = false;
+      if (tcCandidateFound) {
+        final tcStats = await Future.wait([
+          callWithContext(
+            ip,
+            sid,
+            https,
+            object: 'file',
+            method: 'stat',
+            params: {'path': '/usr/sbin/tc'},
+            context: ctx,
+          ).catchError((_) => null),
+          callWithContext(
+            ip,
+            sid,
+            https,
+            object: 'file',
+            method: 'stat',
+            params: {'path': '/sbin/tc'},
+            context: ctx,
+          ).catchError((_) => null),
+        ]);
+        tcVerified = isRealTcStat(tcStats[0]) || isRealTcStat(tcStats[1]);
+      }
+      return (tcVerified, nftFound);
+    }
+
+    Future<BandwidthThrottlingPrerequisites?> probeViaStockLuciAcls(
+      dynamic fwRes,
+    ) async {
+      try {
+        final binFuture = extractBinaryFlags(
+          ipAddress,
+          sysauth,
+          useHttps,
+          mCtx,
+        );
+        final boardFuture = callWithContext(
+          ipAddress,
+          sysauth,
+          useHttps,
+          object: 'system',
+          method: 'board',
+          params: {},
+          context: mCtx,
+        ).catchError((_) => null);
+        final sysModFuture = callWithContext(
+          ipAddress,
+          sysauth,
+          useHttps,
+          object: 'file',
+          method: 'list',
+          params: {'path': '/sys/module'},
+          context: mCtx,
+        ).catchError((_) => null);
+
+        final results = await Future.wait([
+          binFuture,
+          boardFuture,
+          sysModFuture,
+        ]);
+        final (tcAvail, nftAvail) = results[0] as (bool, bool);
+        final boardRes = results[1];
+        final sysModRes = results[2];
+
+        String? kernelVer;
+        if (boardRes is List &&
+            boardRes.length > 1 &&
+            boardRes[0] == 0 &&
+            boardRes[1] is Map) {
+          kernelVer = boardRes[1]['kernel']?.toString();
+        }
+
+        final modNames = <String>{};
+        if (sysModRes is List &&
+            sysModRes.length > 1 &&
+            sysModRes[0] == 0 &&
+            sysModRes[1] is Map) {
+          final entries = sysModRes[1]['entries'];
+          if (entries is List) {
+            for (final item in entries) {
+              if (item is Map && item['name'] != null) {
+                modNames.add(item['name'].toString());
+              }
+            }
+          }
+        }
+
+        if (kernelVer != null && kernelVer.isNotEmpty) {
+          final modListRes = await callWithContext(
+            ipAddress,
+            sysauth,
+            useHttps,
+            object: 'file',
+            method: 'list',
+            params: {'path': '/lib/modules/$kernelVer'},
+            context: mCtx,
+          ).catchError((_) => null);
+          if (modListRes is List &&
+              modListRes.length > 1 &&
+              modListRes[0] == 0 &&
+              modListRes[1] is Map) {
+            final entries = modListRes[1]['entries'];
+            if (entries is List) {
+              for (final item in entries) {
+                final name =
+                    (item is Map ? item['name']?.toString() : null) ?? '';
+                if (name.startsWith('sch_htb.ko')) modNames.add('sch_htb');
+                if (name.startsWith('cls_u32.ko')) modNames.add('cls_u32');
+                if (name.startsWith('act_police.ko'))
+                  modNames.add('act_police');
+              }
+            }
+          }
+        }
+
+        bool htbAvail = modNames.contains('sch_htb');
+        bool u32Avail = modNames.contains('cls_u32');
+        bool policeAvail = modNames.contains('act_police');
+
+        // Also check stock LuCI package-manager-call list-installed if kmods appear absent
+        // (covers built-in kernel scheduler configs where /lib/modules lacks .ko files)
+        if (!htbAvail || !u32Avail) {
+          final pmcRes = await callWithContext(
             ipAddress,
             sysauth,
             useHttps,
             object: 'file',
             method: 'exec',
-            params: fileExecParams('/bin/sh', ['-c', actionCmd]),
+            params: fileExecParams('/usr/libexec/package-manager-call', [
+              'list-installed',
+            ]),
             context: mCtx,
-          );
-
-          return execSucceeded(execRes);
-        } catch (e, stack) {
-          Logger.exception('applyClientSpeedLimits failed', e, stack);
-          return false;
+          ).catchError((_) => null);
+          if (pmcRes is List &&
+              pmcRes.length > 1 &&
+              pmcRes[0] == 0 &&
+              pmcRes[1] is Map) {
+            final out = pmcRes[1]['stdout']?.toString() ?? '';
+            if (out.contains('kmod-sched-core')) {
+              htbAvail = true;
+              u32Avail = true;
+            }
+            if (out.contains('kmod-sched-act-police')) {
+              policeAvail = true;
+            }
+          }
         }
-      },
-    );
+
+        final (softwareOffload, hardwareOffload) = parseFlowOffload(fwRes);
+
+        return BandwidthThrottlingPrerequisites(
+          tcAvailable: tcAvail,
+          schedModulesAvailable: htbAvail && u32Avail,
+          nftAvailable: nftAvail,
+          actPoliceAvailable: policeAvail,
+          softwareFlowOffloading: softwareOffload,
+          hardwareFlowOffloading: hardwareOffload,
+        );
+      } catch (_) {
+        return null;
+      }
+    }
+
+    try {
+      // Run probe and firewall UCI read concurrently
+      final results = await Future.wait([
+        runProbeExec(),
+        callWithContext(
+          ipAddress,
+          sysauth,
+          useHttps,
+          object: 'uci',
+          method: 'get',
+          params: {'config': 'firewall'},
+          context: mCtx,
+        ).catchError((_) => null),
+      ]);
+
+      final probeRes = results[0];
+      final fwRes = results[1];
+
+      // Parse probe output — if /bin/sh exec is ACL-restricted, fall back to
+      // stock LuCI file.list / file.stat / system.board / package-manager-call.
+      final probeOutput = _extractProbeStdout(probeRes);
+
+      if (probeOutput == null || probeOutput.isEmpty) {
+        final stockFallback = await probeViaStockLuciAcls(fwRes);
+        if (stockFallback != null) {
+          return stockFallback;
+        }
+        Logger.warning(
+          'checkBandwidthThrottlingPrerequisites: probe returned no output — treating as failed probe',
+        );
+        return const BandwidthThrottlingPrerequisites.failed();
+      }
+
+      bool tcAvail = false;
+      bool nftAvail = false;
+      bool htbAvail = false;
+      bool u32Avail = false;
+      bool policeAvail = false;
+
+      for (final line in probeOutput.split('\n')) {
+        final parts = line.trim().split('=');
+        if (parts.length != 2) continue;
+        final key = parts[0].trim();
+        final val = parts[1].trim() == '1';
+        switch (key) {
+          case 'TC':
+            tcAvail = val;
+          case 'NFT':
+            nftAvail = val;
+          case 'HTB':
+            htbAvail = val;
+          case 'U32':
+            u32Avail = val;
+          case 'POLICE':
+            policeAvail = val;
+        }
+      }
+
+      // Parse firewall flow offloading state
+      final (softwareOffload, hardwareOffload) = parseFlowOffload(fwRes);
+
+      return BandwidthThrottlingPrerequisites(
+        tcAvailable: tcAvail,
+        schedModulesAvailable: htbAvail && u32Avail,
+        nftAvailable: nftAvail,
+        actPoliceAvailable: policeAvail,
+        softwareFlowOffloading: softwareOffload,
+        hardwareFlowOffloading: hardwareOffload,
+      );
+    } catch (e, stack) {
+      Logger.exception(
+        'checkBandwidthThrottlingPrerequisites failed',
+        e,
+        stack,
+      );
+      return const BandwidthThrottlingPrerequisites.failed();
+    }
+  }
+
+  @override
+  Future<FlowOffloadingRuntimeProbe> probeFlowOffloadingRuntime(
+    String ipAddress,
+    String sysauth,
+    bool useHttps, {
+    BuildContext? context,
+  }) async {
+    final mCtx = mountedContext(context);
+
+    const probeScript = r'''
+KVER=$(uname -r 2>/dev/null)
+if [ -d /sys/kernel/debug/ppe0 ] || [ -d /sys/kernel/debug/ppe1 ]; then echo "PPE=1"; else echo "PPE=0"; fi
+if [ -d /sys/module/nf_flow_table_hw ] || [ -e /etc/modules.d/nf-flow ] || grep -q "nf_flow_table_hw" /lib/modules/"$KVER"/modules.builtin /lib/modules/"$KVER"/modules.dep 2>/dev/null; then
+  echo "HW_MOD=1"
+else
+  echo "HW_MOD=0"
+fi
+WED=""
+for f in /sys/module/mt7915e/parameters/wed_enable /sys/module/mt7996e/parameters/wed_enable; do
+  if [ -r "$f" ]; then
+    WED=$(cat "$f" 2>/dev/null | tr -d ' \r\n')
+    break
+  fi
+done
+echo "WED=$WED"
+FT_OUT=$(nft list flowtables inet 2>/dev/null || true)
+if echo "$FT_OUT" | grep -q "flowtable "; then echo "FT_PRESENT=1"; else echo "FT_PRESENT=0"; fi
+if echo "$FT_OUT" | grep -q "flags offload"; then echo "FT_HW=1"; else echo "FT_HW=0"; fi
+BND=$(cat /sys/kernel/debug/ppe0/bind /sys/kernel/debug/ppe1/bind 2>/dev/null | grep -c "BND" 2>/dev/null)
+[ -n "$BND" ] || BND=0
+echo "PPE_BND=$BND"
+''';
+
+    bool? parseLuciOffloading(dynamic featuresRes) {
+      if (featuresRes is List &&
+          featuresRes.length > 1 &&
+          featuresRes[0] == 0) {
+        final body = featuresRes[1];
+        if (body is Map && body['offloading'] is bool) {
+          return body['offloading'] as bool;
+        }
+      } else if (featuresRes is Map && featuresRes['offloading'] is bool) {
+        return featuresRes['offloading'] as bool;
+      }
+      return null;
+    }
+
+    int? statCode(dynamic res) {
+      if (res is List && res.isNotEmpty && res[0] is int) {
+        return res[0] as int;
+      }
+      return null;
+    }
+
+    try {
+      final results = await Future.wait([
+        callWithContext(
+          ipAddress,
+          sysauth,
+          useHttps,
+          object: 'luci',
+          method: 'getFeatures',
+          params: {},
+          context: mCtx,
+        ).catchError((_) => null),
+        _runShellProbeWithFallback(
+          ipAddress,
+          sysauth,
+          useHttps,
+          probeScript,
+          context: mCtx,
+        ),
+      ]);
+
+      final luciOffloading = parseLuciOffloading(results[0]);
+      final stdoutStr = _extractProbeStdout(results[1]);
+
+      if (stdoutStr != null && stdoutStr.isNotEmpty) {
+        bool? hasPpe;
+        bool? hwMod;
+        bool? wedEnabled;
+        bool? ftPresent;
+        bool? ftHw;
+        int? ppeBindCount;
+
+        for (final rawLine in stdoutStr.split('\n')) {
+          final idx = rawLine.indexOf('=');
+          if (idx <= 0) continue;
+          final key = rawLine.substring(0, idx).trim();
+          final val = rawLine.substring(idx + 1).trim();
+          switch (key) {
+            case 'PPE':
+              hasPpe = val == '1';
+            case 'HW_MOD':
+              hwMod = val == '1';
+            case 'WED':
+              if (val.toUpperCase() == 'Y' || val == '1') {
+                wedEnabled = true;
+              } else if (val.toUpperCase() == 'N' || val == '0') {
+                wedEnabled = false;
+              }
+            case 'FT_PRESENT':
+              ftPresent = val == '1';
+            case 'FT_HW':
+              ftHw = val == '1';
+            case 'PPE_BND':
+              ppeBindCount = int.tryParse(val);
+          }
+        }
+
+        return FlowOffloadingRuntimeProbe(
+          luciOffloadingSupported: luciOffloading,
+          hasPpeDebugfs: hasPpe,
+          hasHwOffloadModule: hwMod,
+          wedEnabled: wedEnabled,
+          flowtablePresent: ftPresent,
+          flowtableHwFlagActive: ftHw,
+          residualHwBoundFlows: ppeBindCount,
+          probeRestricted: false,
+        );
+      }
+
+      // Stock LuCI ACL fallback (no /bin/sh exec): read-only stat/read checks
+      final fallbackResults = await Future.wait([
+        callWithContext(
+          ipAddress,
+          sysauth,
+          useHttps,
+          object: 'file',
+          method: 'stat',
+          params: {'path': '/sys/kernel/debug/ppe0'},
+          context: mCtx,
+        ).catchError((_) => null),
+        callWithContext(
+          ipAddress,
+          sysauth,
+          useHttps,
+          object: 'file',
+          method: 'read',
+          params: {'path': '/sys/module/mt7915e/parameters/wed_enable'},
+          context: mCtx,
+        ).catchError((_) => null),
+        callWithContext(
+          ipAddress,
+          sysauth,
+          useHttps,
+          object: 'file',
+          method: 'stat',
+          params: {'path': '/etc/modules.d/nf-flow'},
+          context: mCtx,
+        ).catchError((_) => null),
+      ]);
+
+      final ppeCode = statCode(fallbackResults[0]);
+      final hwModCode = statCode(fallbackResults[2]);
+
+      bool? hasPpe;
+      if (ppeCode == 0) {
+        hasPpe = true;
+      } else if (ppeCode == 4) {
+        hasPpe = false;
+      }
+
+      bool? hwMod;
+      if (hwModCode == 0) {
+        hwMod = true;
+      } else if (hwModCode == 4) {
+        hwMod = false;
+      }
+
+      bool? wedEnabled;
+      final wedRes = fallbackResults[1];
+      if (wedRes is List && wedRes.length > 1 && wedRes[0] == 0) {
+        final data = (wedRes[1] is Map) ? wedRes[1]['data']?.toString() : null;
+        final trimmed = data?.trim().toUpperCase();
+        if (trimmed == 'Y' || trimmed == '1') {
+          wedEnabled = true;
+        } else if (trimmed == 'N' || trimmed == '0') {
+          wedEnabled = false;
+        }
+      }
+
+      return FlowOffloadingRuntimeProbe(
+        luciOffloadingSupported: luciOffloading,
+        hasPpeDebugfs: hasPpe,
+        hasHwOffloadModule: hwMod,
+        wedEnabled: wedEnabled,
+        probeRestricted: hasPpe == null,
+      );
+    } catch (e, stack) {
+      Logger.exception('probeFlowOffloadingRuntime failed', e, stack);
+      return const FlowOffloadingRuntimeProbe.failed();
+    }
   }
 
   @override
@@ -9943,6 +11282,477 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
     }
   }
 
+  static ({int? statusCode, String? data}) _extractConntrackFileRead(
+    dynamic res,
+  ) {
+    if (res is List && res.isNotEmpty) {
+      final code = res[0] is int ? res[0] as int : null;
+      if (code != null && code != 0) {
+        return (statusCode: code, data: null);
+      }
+      if (res.length > 1) {
+        final payload = res[1];
+        if (payload is Map && payload['data'] is String) {
+          return (statusCode: code ?? 0, data: payload['data'] as String);
+        }
+        if (payload is String) {
+          return (statusCode: code ?? 0, data: payload);
+        }
+      }
+      return (statusCode: code, data: null);
+    }
+    if (res is Map && res['data'] is String) {
+      return (statusCode: 0, data: res['data'] as String);
+    }
+    return (statusCode: null, data: null);
+  }
+
+  /// Convenience wrapper around [ConntrackFlow.parseList] and
+  /// [ConntrackFlow.aggregateByIp] for testing or static callers.
+  @visibleForTesting
+  static Map<String, ConntrackClientBytes> parseConntrackTable(
+    String raw, {
+    Set<String>? knownClientIps,
+    String? excludePeerIp,
+  }) {
+    final flows = ConntrackFlow.parseList(raw);
+    return ConntrackFlow.aggregateByIp(
+      flows,
+      knownClientIps: knownClientIps,
+      excludePeerIp: excludePeerIp,
+    );
+  }
+
+  String _conntrackCacheKey(String ipAddress, bool useHttps) =>
+      '$ipAddress-$useHttps';
+
+  /// `/proc/net/*_conntrack` uses Linux `seq_file`, which caps a single read()
+  /// to one 4 KB kernel page while `rpcd` still reports status 0.
+  static bool _isLikelyTruncatedProcRead(String data) =>
+      data.length >= _conntrackTruncationThresholdBytes;
+
+  void _cacheConntrackStrategy(
+    String key,
+    String path,
+    _ConntrackTransport mode,
+  ) {
+    if (_conntrackStrategyCache.length >= _conntrackCacheMaxEntries &&
+        !_conntrackStrategyCache.containsKey(key)) {
+      _conntrackStrategyCache.remove(_conntrackStrategyCache.keys.first);
+    }
+    _conntrackStrategyCache[key] = (path: path, mode: mode);
+  }
+
+  static ({int? ubusStatus, int? exitCode, String? stdout})
+  _extractFileExecOutput(dynamic res) {
+    if (res is List && res.isNotEmpty) {
+      final ubusStatus = res[0] is int ? res[0] as int : null;
+      if (res.length > 1 && res[1] is Map) {
+        final payload = res[1] as Map;
+        return (
+          ubusStatus: ubusStatus,
+          exitCode: payload['code'] is int
+              ? payload['code'] as int
+              : (payload['rc'] is int ? payload['rc'] as int : null),
+          stdout: payload['stdout'] as String?,
+        );
+      }
+      return (ubusStatus: ubusStatus, exitCode: null, stdout: null);
+    }
+    if (res is Map) {
+      return (
+        ubusStatus: 0,
+        exitCode: res['code'] is int
+            ? res['code'] as int
+            : (res['rc'] is int ? res['rc'] as int : null),
+        stdout: res['stdout'] as String?,
+      );
+    }
+    return (ubusStatus: null, exitCode: null, stdout: null);
+  }
+
+  Future<({int? statusCode, String? data})> _readConntrackViaFileRead(
+    String ipAddress,
+    String sysauth,
+    bool useHttps,
+    String path, {
+    BuildContext? context,
+  }) async {
+    try {
+      final res = await callWithContext(
+        ipAddress,
+        sysauth,
+        useHttps,
+        object: 'file',
+        method: 'read',
+        params: {'path': path},
+        context: mountedContext(context),
+      );
+      return _extractConntrackFileRead(res);
+    } catch (_) {
+      return (statusCode: null, data: null);
+    }
+  }
+
+  Future<String?> _readConntrackViaCgi(
+    String ipAddress,
+    String sysauth,
+    bool useHttps,
+    String path, {
+    BuildContext? context,
+  }) => _postDirectCgi(
+    ipAddress,
+    sysauth,
+    useHttps,
+    command: '/bin/cat',
+    params: [path],
+    receiveTimeout: _conntrackCgiTimeout,
+    context: mountedContext(context),
+  );
+
+  Future<
+    ({
+      bool hitSizeLimit,
+      bool permissionDenied,
+      _ConntrackTransport? usedMode,
+      String? data,
+    })
+  >
+  _readConntrackViaFileExec(
+    String ipAddress,
+    String sysauth,
+    bool useHttps,
+    String path, {
+    _ConntrackTransport? preferredMode,
+    BuildContext? context,
+  }) async {
+    final modes = preferredMode != null
+        ? [preferredMode]
+        : const [
+            _ConntrackTransport.fileExecParams,
+            _ConntrackTransport.fileExecArgs,
+          ];
+
+    for (final mode in modes) {
+      try {
+        final params = mode == _ConntrackTransport.fileExecArgs
+            ? fileExecArgs('/bin/cat', [path])
+            : fileExecParams('/bin/cat', [path]);
+        final res = await callWithContext(
+          ipAddress,
+          sysauth,
+          useHttps,
+          object: 'file',
+          method: 'exec',
+          params: params,
+          context: mountedContext(context),
+        );
+        final parsed = _extractFileExecOutput(res);
+        if (parsed.ubusStatus == 8) {
+          return (
+            hitSizeLimit: true,
+            permissionDenied: false,
+            usedMode: null,
+            data: null,
+          );
+        }
+        if (parsed.ubusStatus == 6) {
+          return (
+            hitSizeLimit: false,
+            permissionDenied: true,
+            usedMode: null,
+            data: null,
+          );
+        }
+        if (parsed.ubusStatus == 0 &&
+            parsed.exitCode == 0 &&
+            parsed.stdout != null) {
+          // On cold probe, retry with `'args'` if `'params'` returned empty
+          // stdout, as older rpcd builds ignore `'params'` and run `/bin/cat`
+          // with empty argv (reading `/dev/null`).
+          if (preferredMode == null &&
+              mode == _ConntrackTransport.fileExecParams &&
+              parsed.stdout!.trim().isEmpty) {
+            continue;
+          }
+          return (
+            hitSizeLimit: false,
+            permissionDenied: false,
+            usedMode: mode,
+            data: parsed.stdout,
+          );
+        }
+      } catch (_) {}
+    }
+
+    return (
+      hitSizeLimit: false,
+      permissionDenied: false,
+      usedMode: null,
+      data: null,
+    );
+  }
+
+  Future<List<ConntrackFlow>?> _escalateFullConntrackRead(
+    String ipAddress,
+    String sysauth,
+    bool useHttps, {
+    required String cacheKey,
+    required String path,
+    String? partialFileReadData,
+    bool skipCgi = false,
+    bool allowFileExec = true,
+    BuildContext? context,
+  }) async {
+    // 1. Streaming CGI (/cgi-bin/cgi-exec /bin/cat <path>): bypasses rpcd page/size caps.
+    if (!skipCgi) {
+      final cgiOut = await _readConntrackViaCgi(
+        ipAddress,
+        sysauth,
+        useHttps,
+        path,
+        context: context,
+      );
+      if (cgiOut != null && cgiOut.contains('src=')) {
+        _cacheConntrackStrategy(cacheKey, path, _ConntrackTransport.cgiExec);
+        return ConntrackFlow.parseList(cgiOut);
+      }
+    }
+
+    // 2. rpcd file.exec /bin/cat fallback (for routers without cgi-io).
+    if (allowFileExec) {
+      final execRes = await _readConntrackViaFileExec(
+        ipAddress,
+        sysauth,
+        useHttps,
+        path,
+        context: context,
+      );
+      if (!execRes.permissionDenied &&
+          !execRes.hitSizeLimit &&
+          execRes.data != null &&
+          execRes.data!.contains('src=')) {
+        if (execRes.usedMode != null) {
+          _cacheConntrackStrategy(cacheKey, path, execRes.usedMode!);
+        }
+        return ConntrackFlow.parseList(execRes.data!);
+      }
+    }
+
+    // 3. Last resort: return partial 4 KB file.read output uncached so the next
+    //    poll re-attempts full-table escalation.
+    if (partialFileReadData != null) {
+      return ConntrackFlow.parseList(partialFileReadData);
+    }
+
+    return null;
+  }
+
+  Future<List<ConntrackFlow>?> _probeAndFetchConntrack(
+    String ipAddress,
+    String sysauth,
+    bool useHttps, {
+    required String cacheKey,
+    BuildContext? context,
+    String? initialPath,
+    bool skipCgi = false,
+  }) async {
+    var targetPath = initialPath ?? _nfConntrackPath;
+    var readResult = await _readConntrackViaFileRead(
+      ipAddress,
+      sysauth,
+      useHttps,
+      targetPath,
+      context: context,
+    );
+
+    // Legacy kernel fallback when /proc/net/nf_conntrack does not exist (status 4).
+    if (readResult.statusCode == 4 && targetPath == _nfConntrackPath) {
+      targetPath = _ipConntrackPath;
+      readResult = await _readConntrackViaFileRead(
+        ipAddress,
+        sysauth,
+        useHttps,
+        targetPath,
+        context: context,
+      );
+      if (readResult.statusCode == 4) {
+        return null;
+      }
+    }
+
+    // Do not bypass explicit rpcd ACL denial via CGI or file.exec.
+    if (readResult.statusCode == 6) {
+      return null;
+    }
+
+    final fileData = readResult.data;
+    if (fileData != null &&
+        readResult.statusCode != 8 &&
+        !_isLikelyTruncatedProcRead(fileData)) {
+      _cacheConntrackStrategy(
+        cacheKey,
+        targetPath,
+        _ConntrackTransport.fileRead,
+      );
+      return ConntrackFlow.parseList(fileData);
+    }
+
+    return _escalateFullConntrackRead(
+      ipAddress,
+      sysauth,
+      useHttps,
+      cacheKey: cacheKey,
+      path: targetPath,
+      partialFileReadData: fileData,
+      skipCgi: skipCgi,
+      allowFileExec: readResult.statusCode != null,
+      context: context,
+    );
+  }
+
+  Future<List<ConntrackFlow>?> _fetchConntrackWithCachedStrategy(
+    String ipAddress,
+    String sysauth,
+    bool useHttps, {
+    required String cacheKey,
+    required _ConntrackCacheEntry cached,
+    BuildContext? context,
+  }) async {
+    switch (cached.mode) {
+      case _ConntrackTransport.cgiExec:
+        final cgiOut = await _readConntrackViaCgi(
+          ipAddress,
+          sysauth,
+          useHttps,
+          cached.path,
+          context: context,
+        );
+        if (cgiOut != null && cgiOut.contains('src=')) {
+          return ConntrackFlow.parseList(cgiOut);
+        }
+        // Empty string (idle 0-flow router or silent error) or HTTP failure:
+        // evict cache and re-probe once while skipping CGI so idle tables
+        // settle back on fast file.read and failed CGI falls back to file.exec.
+        _conntrackStrategyCache.remove(cacheKey);
+        return _probeAndFetchConntrack(
+          ipAddress,
+          sysauth,
+          useHttps,
+          cacheKey: cacheKey,
+          initialPath: cached.path,
+          skipCgi: true,
+          context: context,
+        );
+
+      case _ConntrackTransport.fileExecParams:
+      case _ConntrackTransport.fileExecArgs:
+        final execRes = await _readConntrackViaFileExec(
+          ipAddress,
+          sysauth,
+          useHttps,
+          cached.path,
+          preferredMode: cached.mode,
+          context: context,
+        );
+        if (!execRes.permissionDenied &&
+            !execRes.hitSizeLimit &&
+            execRes.data != null) {
+          if (execRes.data!.contains('src=')) {
+            return ConntrackFlow.parseList(execRes.data!);
+          }
+          if (execRes.data!.trim().isEmpty) {
+            return const <ConntrackFlow>[];
+          }
+        }
+        _conntrackStrategyCache.remove(cacheKey);
+        if (execRes.hitSizeLimit) {
+          // Table outgrew rpcd 256 KB limit: upgrade straight to streaming CGI.
+          return _escalateFullConntrackRead(
+            ipAddress,
+            sysauth,
+            useHttps,
+            cacheKey: cacheKey,
+            path: cached.path,
+            allowFileExec: false,
+            context: context,
+          );
+        }
+        return _probeAndFetchConntrack(
+          ipAddress,
+          sysauth,
+          useHttps,
+          cacheKey: cacheKey,
+          initialPath: cached.path,
+          context: context,
+        );
+
+      case _ConntrackTransport.fileRead:
+        final readResult = await _readConntrackViaFileRead(
+          ipAddress,
+          sysauth,
+          useHttps,
+          cached.path,
+          context: context,
+        );
+        if (readResult.statusCode == 6 || readResult.statusCode == 4) {
+          _conntrackStrategyCache.remove(cacheKey);
+          return null;
+        }
+        final data = readResult.data;
+        if (readResult.statusCode == null && data == null) {
+          return null;
+        }
+        if (data != null &&
+            readResult.statusCode != 8 &&
+            !_isLikelyTruncatedProcRead(data)) {
+          return ConntrackFlow.parseList(data);
+        }
+        // Conntrack table grew past the 4 KB page threshold or 256 KB limit.
+        _conntrackStrategyCache.remove(cacheKey);
+        return _escalateFullConntrackRead(
+          ipAddress,
+          sysauth,
+          useHttps,
+          cacheKey: cacheKey,
+          path: cached.path,
+          partialFileReadData: data,
+          context: context,
+        );
+    }
+  }
+
+  @override
+  Future<List<ConntrackFlow>?> fetchConntrackFlows(
+    String ipAddress,
+    String sysauth,
+    bool useHttps, {
+    BuildContext? context,
+  }) async {
+    final ctx = mountedContext(context);
+    final cacheKey = _conntrackCacheKey(ipAddress, useHttps);
+
+    final cached = _conntrackStrategyCache[cacheKey];
+    if (cached != null) {
+      return _fetchConntrackWithCachedStrategy(
+        ipAddress,
+        sysauth,
+        useHttps,
+        cacheKey: cacheKey,
+        cached: cached,
+        context: ctx,
+      );
+    }
+
+    return _probeAndFetchConntrack(
+      ipAddress,
+      sysauth,
+      useHttps,
+      cacheKey: cacheKey,
+      context: ctx,
+    );
+  }
+
   @override
   Future<DiagnosticReport> generateFullDiagnosticReport(
     String ipAddress,
@@ -10046,24 +11856,11 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
         context: mountedContext(context),
       );
       if (tempRes is List && tempRes.length > 1 && tempRes[0] == 0) {
-        final data = tempRes[1] as Map<String, dynamic>?;
-        if (data != null && data['sensors'] is List) {
-          final list = data['sensors'] as List;
-          final parts = <String>[];
-          for (final s in list) {
-            if (s is Map<String, dynamic>) {
-              final label = s['label'] ?? s['name'] ?? 'Sensor';
-              final t = s['temp'];
-              if (t != null) {
-                final c = (t is num
-                    ? t.toDouble()
-                    : double.tryParse(t.toString()) ?? 0);
-                final deg = c > 1000 ? (c / 1000.0) : c;
-                parts.add('$label: ${deg.toStringAsFixed(1)}°C');
-              }
-            }
-          }
-          if (parts.isNotEmpty) tempSummary = parts.join(', ');
+        final parsedTemp = RouterTemperature.parse(tempRes[1]);
+        if (parsedTemp.isSupported && parsedTemp.sensors.isNotEmpty) {
+          tempSummary = parsedTemp.sensors
+              .map((s) => '${s.name}: ${s.formattedValue}')
+              .join(', ');
         }
       }
     } catch (_) {}
@@ -10414,6 +12211,36 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
     String sysauth,
     bool useHttps, {
     String groupBy = 'mac',
+    String? period,
+    BuildContext? context,
+  }) async {
+    final report = await _execNlbwmonDownload(
+      ipAddress,
+      sysauth,
+      useHttps,
+      groupBy: groupBy,
+      period: period,
+      context: context,
+    );
+    if (report != null || groupBy == 'mac') {
+      return report;
+    }
+    // Fallback to coarse MAC grouping on older nlbw versions that reject multi-column keys.
+    return _execNlbwmonDownload(
+      ipAddress,
+      sysauth,
+      useHttps,
+      groupBy: 'mac',
+      period: period,
+      context: context,
+    );
+  }
+
+  Future<NlbwmonReport?> _execNlbwmonDownload(
+    String ipAddress,
+    String sysauth,
+    bool useHttps, {
+    required String groupBy,
     String? period,
     BuildContext? context,
   }) async {

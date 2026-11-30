@@ -22,6 +22,9 @@ class ClientSpeedLimitTranslator {
         .where((l) => l.isEffectivelyRestricted)
         .toList();
 
+    final needDownloadTc = activeLimits.any((l) => l.downloadBitsPerSecond > 0);
+    final needUpload = activeLimits.any((l) => l.uploadBitsPerSecond > 0);
+
     final buffer = StringBuffer();
     buffer.writeln('#!/bin/sh');
     buffer.writeln('# YALA Client Bandwidth Throttling Manager');
@@ -30,6 +33,17 @@ class ClientSpeedLimitTranslator {
     );
     buffer.writeln('# Automatically managed by YALA - do not edit manually');
     buffer.writeln('');
+    buffer.writeln('# Resolve binaries across all OpenWrt PATH variants');
+    buffer.writeln(
+      'TC_BIN=\$(command -v tc 2>/dev/null || ([ -x /usr/sbin/tc ] && echo /usr/sbin/tc) || ([ -x /sbin/tc ] && echo /sbin/tc) || true)',
+    );
+    buffer.writeln(
+      'if [ -n "\$TC_BIN" ] && ! "\$TC_BIN" -V >/dev/null 2>&1; then TC_BIN=""; fi',
+    );
+    buffer.writeln(
+      'NFT_BIN=\$(command -v nft 2>/dev/null || ([ -x /usr/sbin/nft ] && echo /usr/sbin/nft) || ([ -x /sbin/nft ] && echo /sbin/nft) || true)',
+    );
+    buffer.writeln('');
     buffer.writeln('# Detect all active bridge interfaces, fallback to br-lan');
     buffer.writeln(
       "BRIDGES=\$(ls -d /sys/class/net/*/bridge 2>/dev/null | awk -F'/' '{print \$(NF-1)}')",
@@ -37,36 +51,49 @@ class ClientSpeedLimitTranslator {
     buffer.writeln('[ -z "\$BRIDGES" ] && BRIDGES="br-lan"');
     buffer.writeln('');
     buffer.writeln('stop_qos() {');
-    buffer.writeln('    for dev in \$BRIDGES; do');
+    buffer.writeln('    if [ -n "\$TC_BIN" ]; then');
+    buffer.writeln('        for dev in \$BRIDGES; do');
     buffer.writeln(
-      '        tc filter del dev "\$dev" parent 1:0 prio 1 2>/dev/null',
+      '            "\$TC_BIN" filter del dev "\$dev" parent 1:0 prio 1 2>/dev/null || true',
     );
-    buffer.writeln('        for cid in \$(seq 100 150); do');
+    buffer.writeln('            for cid in \$(seq 100 150); do');
     buffer.writeln(
-      '            tc class del dev "\$dev" classid 1:\$cid 2>/dev/null',
+      '                "\$TC_BIN" class del dev "\$dev" classid 1:\$cid 2>/dev/null || true',
+    );
+    buffer.writeln('            done');
+    buffer.writeln(
+      '            if [ \$("\$TC_BIN" class show dev "\$dev" 2>/dev/null | grep -c "class htb") -le 2 ]; then',
+    );
+    buffer.writeln(
+      '                "\$TC_BIN" qdisc del dev "\$dev" root 2>/dev/null || true',
+    );
+    buffer.writeln('            fi');
+    buffer.writeln(
+      '            "\$TC_BIN" qdisc del dev "\$dev" ingress 2>/dev/null || true',
     );
     buffer.writeln('        done');
+    buffer.writeln('    fi');
+    buffer.writeln('    if [ -n "\$NFT_BIN" ]; then');
     buffer.writeln(
-      '        if [ \$(tc class show dev "\$dev" 2>/dev/null | grep -c "class htb") -le 2 ]; then',
+      '        "\$NFT_BIN" delete table netdev yala_qos 2>/dev/null || true',
     );
-    buffer.writeln('            tc qdisc del dev "\$dev" root 2>/dev/null');
-    buffer.writeln('        fi');
-    buffer.writeln('        tc qdisc del dev "\$dev" ingress 2>/dev/null');
-    buffer.writeln('    done');
-    buffer.writeln('    if which nft >/dev/null 2>&1; then');
-    buffer.writeln('        nft delete table netdev yala_qos 2>/dev/null');
     buffer.writeln('    fi');
-    buffer.writeln('    if which iptables >/dev/null 2>&1; then');
-    buffer.writeln('        iptables -D FORWARD -j YALA_QOS_FWD 2>/dev/null');
-    buffer.writeln('        iptables -F YALA_QOS_FWD 2>/dev/null');
-    buffer.writeln('        iptables -X YALA_QOS_FWD 2>/dev/null');
+    buffer.writeln('    if command -v iptables >/dev/null 2>&1; then');
+    buffer.writeln(
+      '        iptables -D FORWARD -j YALA_QOS_FWD 2>/dev/null || true',
+    );
+    buffer.writeln('        iptables -F YALA_QOS_FWD 2>/dev/null || true');
+    buffer.writeln('        iptables -X YALA_QOS_FWD 2>/dev/null || true');
     buffer.writeln('    fi');
-    buffer.writeln('    if which ip6tables >/dev/null 2>&1; then');
-    buffer.writeln('        ip6tables -D FORWARD -j YALA_QOS_FWD 2>/dev/null');
-    buffer.writeln('        ip6tables -F YALA_QOS_FWD 2>/dev/null');
-    buffer.writeln('        ip6tables -X YALA_QOS_FWD 2>/dev/null');
+    buffer.writeln('    if command -v ip6tables >/dev/null 2>&1; then');
+    buffer.writeln(
+      '        ip6tables -D FORWARD -j YALA_QOS_FWD 2>/dev/null || true',
+    );
+    buffer.writeln('        ip6tables -F YALA_QOS_FWD 2>/dev/null || true');
+    buffer.writeln('        ip6tables -X YALA_QOS_FWD 2>/dev/null || true');
     buffer.writeln('    fi');
     buffer.writeln('    rm -f /etc/nftables.d/10-yala-qos.nft 2>/dev/null');
+    buffer.writeln('    return 0');
     buffer.writeln('}');
     buffer.writeln('');
     buffer.writeln('apply_qos() {');
@@ -76,47 +103,107 @@ class ClientSpeedLimitTranslator {
       buffer.writeln('    return 0');
       buffer.writeln('}');
     } else {
-      buffer.writeln('    if ! which tc >/dev/null 2>&1; then');
+      buffer.writeln('    HAS_NFT=0');
+      buffer.writeln('    if [ -n "\$NFT_BIN" ]; then');
+      buffer.writeln('        HAS_NFT=1');
       buffer.writeln(
-        '        logger -t yala-qos "Warning: tc not found on system"',
+        '        "\$NFT_BIN" add table netdev yala_qos 2>/dev/null',
       );
       buffer.writeln('    fi');
-      buffer.writeln('    HAS_NFT=0');
-      buffer.writeln('    if which nft >/dev/null 2>&1; then');
-      buffer.writeln('        HAS_NFT=1');
-      buffer.writeln('        nft add table netdev yala_qos 2>/dev/null');
+      buffer.writeln('');
+      buffer.writeln('    NEED_DOWNLOAD_TC=${needDownloadTc ? 1 : 0}');
+      buffer.writeln('    NEED_UPLOAD_TC=0');
+      buffer.writeln(
+        '    [ "\$HAS_NFT" -eq 0 ] && [ "${needUpload ? 1 : 0}" -eq 1 ] && NEED_UPLOAD_TC=1',
+      );
+      buffer.writeln(
+        '    if [ "\$NEED_DOWNLOAD_TC" -eq 1 ] || [ "\$NEED_UPLOAD_TC" -eq 1 ]; then',
+      );
+      buffer.writeln('        if [ -z "\$TC_BIN" ]; then');
+      buffer.writeln(
+        '            logger -t yala-qos "Error: tc not found on system"',
+      );
+      buffer.writeln('            echo "YALA_QOS_ERR:TC_MISSING" >&2');
+      buffer.writeln('            return 1');
+      buffer.writeln('        fi');
+      buffer.writeln(
+        '        for m in sch_htb cls_u32 sch_fq_codel; do modprobe "\$m" 2>/dev/null || true; done',
+      );
+      buffer.writeln('        if [ "\$HAS_NFT" -eq 0 ]; then');
+      buffer.writeln(
+        '            for m in sch_ingress act_police; do modprobe "\$m" 2>/dev/null || true; done',
+      );
+      buffer.writeln('        fi');
       buffer.writeln('    fi');
+      buffer.writeln('');
       buffer.writeln('    for dev in \$BRIDGES; do');
       buffer.writeln('        [ ! -d "/sys/class/net/\$dev" ] && continue');
       buffer.writeln(
-        '        if ! tc qdisc show dev "\$dev" 2>/dev/null | grep -q "htb 1:"; then',
+        '        if [ -n "\$TC_BIN" ] && [ "\$NEED_DOWNLOAD_TC" -eq 1 ]; then',
       );
-      buffer.writeln(
-        '            tc qdisc add dev "\$dev" root handle 1: htb default 10 2>/dev/null',
-      );
-      buffer.writeln(
-        '            tc class add dev "\$dev" parent 1: classid 1:1 htb rate 1000mbit 2>/dev/null',
-      );
-      buffer.writeln(
-        '            tc class add dev "\$dev" parent 1:1 classid 1:10 htb rate 1000mbit ceil 1000mbit 2>/dev/null',
-      );
-      buffer.writeln('        fi');
-      buffer.writeln('        if [ "\$HAS_NFT" -eq 1 ]; then');
-      buffer.writeln(
-        '            nft add chain netdev yala_qos "\${dev}_upload" \'{ type filter hook ingress device "\'\$dev\'" priority filter - 10; policy accept; }\' 2>/dev/null',
-      );
+      buffer.writeln('            MAX_SPEED=1000');
       buffer.writeln(
         '            for port in \$(ls -1 "/sys/class/net/\$dev/brif" 2>/dev/null); do',
       );
       buffer.writeln(
-        '                nft add chain netdev yala_qos "\${port}_upload" \'{ type filter hook ingress device "\'\$port\'" priority filter - 10; policy accept; }\' 2>/dev/null',
+        '                PSPEED=\$(cat "/sys/class/net/\$port/speed" 2>/dev/null)',
       );
-      buffer.writeln('            done');
-      buffer.writeln('        else');
+      buffer.writeln('                case "\$PSPEED" in');
+      buffer.writeln("                    ''|*[!0-9]*) ;;");
       buffer.writeln(
-        '            tc qdisc add dev "\$dev" ingress 2>/dev/null',
+        '                    *) [ "\$PSPEED" -gt "\$MAX_SPEED" ] && MAX_SPEED="\$PSPEED" ;;',
       );
+      buffer.writeln('                esac');
+      buffer.writeln('            done');
+      buffer.writeln('            if [ "\$MAX_SPEED" -gt 1000 ]; then');
+      buffer.writeln('                ROOT_RATE="10000mbit"');
+      buffer.writeln('            else');
+      buffer.writeln('                ROOT_RATE="1000mbit"');
+      buffer.writeln('            fi');
+      buffer.writeln(
+        '            if ! "\$TC_BIN" qdisc show dev "\$dev" 2>/dev/null | grep -q "htb 1:"; then',
+      );
+      buffer.writeln(
+        '                if ! "\$TC_BIN" qdisc add dev "\$dev" root handle 1: htb default 10 2>/dev/null || \\',
+      );
+      buffer.writeln(
+        '                   ! "\$TC_BIN" class add dev "\$dev" parent 1: classid 1:1 htb rate "\$ROOT_RATE" 2>/dev/null || \\',
+      );
+      buffer.writeln(
+        '                   ! "\$TC_BIN" class add dev "\$dev" parent 1:1 classid 1:10 htb rate "\$ROOT_RATE" ceil "\$ROOT_RATE" 2>/dev/null; then',
+      );
+      buffer.writeln(
+        '                    logger -t yala-qos "Error: failed to initialize tc HTB root on \$dev"',
+      );
+      buffer.writeln(
+        '                    echo "YALA_QOS_ERR:TC_APPLY_FAILED" >&2',
+      );
+      buffer.writeln('                    return 2');
+      buffer.writeln('                fi');
+      buffer.writeln('            fi');
       buffer.writeln('        fi');
+      if (needUpload) {
+        buffer.writeln('        if [ "\$HAS_NFT" -eq 1 ]; then');
+        buffer.writeln(
+          '            BR_PORTS=\$(ls -1 "/sys/class/net/\$dev/brif" 2>/dev/null)',
+        );
+        buffer.writeln('            if [ -n "\$BR_PORTS" ]; then');
+        buffer.writeln('                for port in \$BR_PORTS; do');
+        buffer.writeln(
+          '                    "\$NFT_BIN" add chain netdev yala_qos "\${port}_upload" \'{ type filter hook ingress device "\'\$port\'" priority filter - 10; policy accept; }\' 2>/dev/null',
+        );
+        buffer.writeln('                done');
+        buffer.writeln('            else');
+        buffer.writeln(
+          '                "\$NFT_BIN" add chain netdev yala_qos "\${dev}_upload" \'{ type filter hook ingress device "\'\$dev\'" priority filter - 10; policy accept; }\' 2>/dev/null',
+        );
+        buffer.writeln('            fi');
+        buffer.writeln('        elif [ -n "\$TC_BIN" ]; then');
+        buffer.writeln(
+          '            "\$TC_BIN" qdisc add dev "\$dev" ingress 2>/dev/null || true',
+        );
+        buffer.writeln('        fi');
+      }
       buffer.writeln('    done');
       buffer.writeln('');
       for (var i = 0; i < activeLimits.length; i++) {
@@ -126,9 +213,18 @@ class ClientSpeedLimitTranslator {
         final mac = limit.targetMac.trim();
         final macLower = mac.toLowerCase();
         final ip = limit.ipAddress.trim();
-        final dlKbps = (limit.downloadBitsPerSecond / 1000.0).round();
-        final ulKbps = (limit.uploadBitsPerSecond / 1000.0).round();
-        final ulKbytes = (limit.uploadBitsPerSecond / 8000.0).round();
+        final dlKbps = limit.downloadBitsPerSecond > 0
+            ? (limit.downloadBitsPerSecond / 1000.0).round().clamp(1, 10000000)
+            : 0;
+        final ulKbps = limit.uploadBitsPerSecond > 0
+            ? (limit.uploadBitsPerSecond / 1000.0).round().clamp(1, 10000000)
+            : 0;
+        final ulKbytes = limit.uploadBitsPerSecond > 0
+            ? (limit.uploadBitsPerSecond / 8000.0).round().clamp(1, 1250000)
+            : 0;
+        final ulBurstKbytes = limit.uploadBitsPerSecond > 0
+            ? (limit.uploadBurstBytes / 1000.0).ceil().clamp(32, 10240)
+            : 32;
         final staticV6List = limit.ipv6Addresses
             .map((v) => v.trim())
             .where((v) => v.isNotEmpty)
@@ -138,7 +234,10 @@ class ClientSpeedLimitTranslator {
         buffer.writeln('    for dev in \$BRIDGES; do');
         buffer.writeln('        [ ! -d "/sys/class/net/\$dev" ] && continue');
         buffer.writeln(
-          '        PORTS="\$dev \$(ls -1 "/sys/class/net/\$dev/brif" 2>/dev/null)"',
+          '        BR_PORTS=\$(ls -1 "/sys/class/net/\$dev/brif" 2>/dev/null)',
+        );
+        buffer.writeln(
+          '        if [ -n "\$BR_PORTS" ]; then PORTS="\$BR_PORTS"; else PORTS="\$dev"; fi',
         );
         buffer.writeln(
           '        # Resolve all IPv6 addresses for $mac from neighbor cache and host hints',
@@ -151,58 +250,83 @@ class ClientSpeedLimitTranslator {
         );
 
         if (dlKbps > 0) {
+          final quantumArg = dlKbps < 200 ? ' quantum 1514' : '';
           buffer.writeln('        # Download: $dlKbps kbit/s');
           buffer.writeln(
-            '        tc class add dev "\$dev" parent 1:1 classid 1:$classid htb rate ${dlKbps}kbit ceil ${dlKbps}kbit 2>/dev/null',
+            '        if ! "\$TC_BIN" class add dev "\$dev" parent 1:1 classid 1:$classid htb rate ${dlKbps}kbit ceil ${dlKbps}kbit$quantumArg 2>/dev/null; then',
           );
           buffer.writeln(
-            '        tc qdisc add dev "\$dev" parent 1:$classid handle $classid: fq_codel 2>/dev/null || tc qdisc add dev "\$dev" parent 1:$classid handle $classid: pfifo_fast 2>/dev/null',
+            '            logger -t yala-qos "Error: failed to add tc HTB class 1:$classid on \$dev"',
+          );
+          buffer.writeln('            echo "YALA_QOS_ERR:TC_APPLY_FAILED" >&2');
+          buffer.writeln('            return 2');
+          buffer.writeln('        fi');
+          buffer.writeln(
+            '        "\$TC_BIN" qdisc add dev "\$dev" parent 1:$classid handle $classid: fq_codel 2>/dev/null || "\$TC_BIN" qdisc add dev "\$dev" parent 1:$classid handle $classid: pfifo_fast 2>/dev/null || true',
           );
           if (ip.isNotEmpty && ip != 'N/A') {
             buffer.writeln(
-              '        tc filter add dev "\$dev" parent 1:0 prio 1 protocol ip u32 match ip dst $ip flowid 1:$classid 2>/dev/null',
+              '        if ! "\$TC_BIN" filter add dev "\$dev" parent 1:0 prio 1 protocol ip u32 match ip dst $ip flowid 1:$classid 2>/dev/null; then',
             );
+            buffer.writeln(
+              '            logger -t yala-qos "Error: failed to add tc u32 filter on \$dev"',
+            );
+            buffer.writeln(
+              '            echo "YALA_QOS_ERR:TC_APPLY_FAILED" >&2',
+            );
+            buffer.writeln('            return 2');
+            buffer.writeln('        fi');
           }
           buffer.writeln('        for v6 in \$ALL_V6; do');
           buffer.writeln('            [ -z "\$v6" ] && continue');
           buffer.writeln(
-            '            tc filter add dev "\$dev" parent 1:0 prio 1 protocol ipv6 u32 match ip6 dst "\$v6" flowid 1:$classid 2>/dev/null',
+            '            "\$TC_BIN" filter add dev "\$dev" parent 1:0 prio 1 protocol ipv6 u32 match ip6 dst "\$v6" flowid 1:$classid 2>/dev/null || true',
           );
           buffer.writeln('        done');
         }
 
         if (ulKbytes > 0) {
-          buffer.writeln('        # Upload: $ulKbytes kbytes/s');
+          buffer.writeln(
+            '        # Upload: $ulKbytes kbytes/s (burst ${ulBurstKbytes}k)',
+          );
           buffer.writeln('        if [ "\$HAS_NFT" -eq 1 ]; then');
           buffer.writeln('            for p in \$PORTS; do');
           buffer.writeln(
             '                # Match by MAC address (covers both IPv4 and IPv6 traffic)',
           );
           buffer.writeln(
-            '                nft add rule netdev yala_qos "\${p}_upload" ether saddr $macLower limit rate over $ulKbytes kbytes/second drop 2>/dev/null',
+            '                "\$NFT_BIN" add rule netdev yala_qos "\${p}_upload" ether saddr $macLower limit rate over $ulKbytes kbytes/second burst $ulBurstKbytes kbytes drop 2>/dev/null',
           );
           if (ip.isNotEmpty && ip != 'N/A') {
             buffer.writeln(
-              '                nft add rule netdev yala_qos "\${p}_upload" ip saddr $ip limit rate over $ulKbytes kbytes/second drop 2>/dev/null',
+              '                "\$NFT_BIN" add rule netdev yala_qos "\${p}_upload" ip saddr $ip limit rate over $ulKbytes kbytes/second burst $ulBurstKbytes kbytes drop 2>/dev/null',
             );
           }
           buffer.writeln('                for v6 in \$ALL_V6; do');
           buffer.writeln('                    [ -z "\$v6" ] && continue');
           buffer.writeln(
-            '                    nft add rule netdev yala_qos "\${p}_upload" ip6 saddr "\$v6" limit rate over $ulKbytes kbytes/second drop 2>/dev/null',
+            '                    "\$NFT_BIN" add rule netdev yala_qos "\${p}_upload" ip6 saddr "\$v6" limit rate over $ulKbytes kbytes/second burst $ulBurstKbytes kbytes drop 2>/dev/null',
           );
           buffer.writeln('                done');
           buffer.writeln('            done');
           buffer.writeln('        else');
           if (ip.isNotEmpty && ip != 'N/A') {
             buffer.writeln(
-              '            tc filter add dev "\$dev" parent ffff: protocol ip prio 1 u32 match ip src $ip police rate ${ulKbps}kbit burst 64k drop flowid :1 2>/dev/null',
+              '            if ! "\$TC_BIN" filter add dev "\$dev" parent ffff: protocol ip prio 1 u32 match ip src $ip police rate ${ulKbps}kbit burst 64k drop flowid :1 2>/dev/null; then',
             );
+            buffer.writeln(
+              '                logger -t yala-qos "Error: failed to add tc ingress policer on \$dev"',
+            );
+            buffer.writeln(
+              '                echo "YALA_QOS_ERR:TC_APPLY_FAILED" >&2',
+            );
+            buffer.writeln('                return 2');
+            buffer.writeln('            fi');
           }
           buffer.writeln('            for v6 in \$ALL_V6; do');
           buffer.writeln('                [ -z "\$v6" ] && continue');
           buffer.writeln(
-            '                tc filter add dev "\$dev" parent ffff: protocol ipv6 prio 1 u32 match ip6 src "\$v6" police rate ${ulKbps}kbit burst 64k drop flowid :1 2>/dev/null',
+            '                "\$TC_BIN" filter add dev "\$dev" parent ffff: protocol ipv6 prio 1 u32 match ip6 src "\$v6" police rate ${ulKbps}kbit burst 64k drop flowid :1 2>/dev/null || true',
           );
           buffer.writeln('            done');
           buffer.writeln('        fi');
@@ -210,6 +334,7 @@ class ClientSpeedLimitTranslator {
 
         buffer.writeln('    done');
       }
+      buffer.writeln('    return 0');
       buffer.writeln('}');
     }
 

@@ -13,8 +13,10 @@ import 'package:url_launcher/url_launcher_string.dart';
 import 'package:yet_another_luci_app/config/app_config.dart';
 import 'package:yet_another_luci_app/services/local_network_permission_service.dart';
 import 'package:yet_another_luci_app/main.dart';
+import 'package:yet_another_luci_app/utils/gateway_utils.dart';
 import 'package:yet_another_luci_app/utils/url_parser.dart';
 import 'package:yet_another_luci_app/widgets/luci_toast.dart';
+import 'package:yet_another_luci_app/widgets/router_discovery_sheet.dart';
 import 'package:yet_another_luci_app/widgets/theme_router_logo.dart';
 import 'package:yet_another_luci_app/widgets/luci_smooth_spinner.dart';
 import 'package:yet_another_luci_app/screens/main_screen.dart';
@@ -109,16 +111,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
 
       // 1. Check for active Wi-Fi or Ethernet interfaces (wlan, wifi, wl, eth, en, lan)
       for (final interface in interfaces) {
-        final name = interface.name.toLowerCase();
-        final isWifiOrEth =
-            name.contains('wlan') ||
-            name.contains('wifi') ||
-            name.contains('wl') ||
-            name.contains('eth') ||
-            (name.contains('en') && !name.contains('entry')) ||
-            name.contains('lan');
-
-        if (isWifiOrEth &&
+        if (GatewayUtils.isWifiOrEthernetInterface(interface.name) &&
             interface.addresses.any(
               (a) => !a.isLoopback && a.type == InternetAddressType.IPv4,
             )) {
@@ -129,21 +122,9 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
 
       // 2. Check if mobile data / cellular interface is active and NO Wi-Fi/Ethernet interface is found
       if (wifiOrEthInterface == null) {
-        final hasMobileInterface = interfaces.any((interface) {
-          final name = interface.name.toLowerCase();
-          return name.startsWith('rmnet') ||
-              name.startsWith('ccmni') ||
-              name.startsWith('pdp') ||
-              name.startsWith('wwan') ||
-              name.startsWith('cellular') ||
-              name.startsWith('mobile') ||
-              name.startsWith('gprs') ||
-              name.startsWith('3g') ||
-              name.startsWith('4g') ||
-              name.startsWith('5g') ||
-              name.startsWith('lte') ||
-              name.startsWith('ppp');
-        });
+        final hasMobileInterface = interfaces.any(
+          (interface) => GatewayUtils.isMobileDataInterface(interface.name),
+        );
 
         if (hasMobileInterface) {
           isMobileData = true;
@@ -602,6 +583,23 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
     _logoAnimController.dispose();
     _progressAnimController.dispose();
     super.dispose();
+  }
+
+  Future<void> _openRouterDiscovery() async {
+    final selected = await RouterDiscoverySheet.show(context);
+    if (selected == null || !mounted) return;
+    _autoFillHintTimer?.cancel();
+    _autoFillHintTimer = null;
+    if (_showAutoFillHint) {
+      setState(() {
+        _showAutoFillHint = false;
+      });
+    }
+    _ipController.text = selected.formattedAddress;
+    ref.read(appStateProvider).setError(null);
+    if (_passwordController.text.isEmpty) {
+      _passwordFocusNode.requestFocus();
+    }
   }
 
   Future<void> _connect() async {
@@ -1285,6 +1283,37 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
                       ),
                       maxLines: 2,
                       softWrap: true,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  InkWell(
+                    key: const ValueKey('login_find_routers_btn'),
+                    onTap: _openRouterDiscovery,
+                    borderRadius: BorderRadius.circular(8),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 2,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.wifi_find_rounded,
+                            size: 14,
+                            color: primaryColor,
+                          ),
+                          const SizedBox(width: 4),
+                          Text(
+                            l10n?.loginFindRouters ?? 'Find Routers',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: primaryColor,
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                 ],

@@ -367,6 +367,46 @@ hwmon|ath10k_hwmon|hwmon1/temp1_input|55000
     );
 
     test(
+      'RouterTemperature indicates areSensorsOffline when sensors and handler exist but readings are inactive',
+      () {
+        final offline = RouterTemperature.unavailable(
+          hasPhysicalSensors: true,
+          isHandlerInstalled: true,
+          reason:
+              'Temperature script is installed, but thermal sensors are currently offline or inactive.',
+        );
+        expect(offline.isSupported, isFalse);
+        expect(offline.hasPhysicalSensors, isTrue);
+        expect(offline.isHandlerInstalled, isTrue);
+        expect(offline.areSensorsOffline, isTrue);
+        expect(offline.needsNativeHandler, isFalse);
+        expect(offline.isHardwareUnsupported, isFalse);
+        expect(offline.isFullySupported, isFalse);
+      },
+    );
+
+    test(
+      'RouterTemperature.parse handles empty luci.temp-status map and flat sensor lists',
+      () {
+        final emptyMap = RouterTemperature.parse({
+          'sensors': {'0': [], '1': []},
+        });
+        expect(emptyMap.isSupported, isFalse);
+        expect(emptyMap.sensors, isEmpty);
+
+        final flatList = RouterTemperature.parse({
+          'sensors': [
+            {'label': 'CPU Core', 'temp': 51500},
+            {'name': 'ath10k_hwmon', 'id': 'hwmon0/temp1_input', 'temp': 48.0},
+          ],
+        });
+        expect(flatList.isSupported, isTrue);
+        expect(flatList.sensors.length, equals(2));
+        expect(flatList.mainTemperature, equals(51.5));
+      },
+    );
+
+    test(
       'RouterTemperature indicates isFullySupported when supported and valid',
       () {
         final temp = RouterTemperature.mock();

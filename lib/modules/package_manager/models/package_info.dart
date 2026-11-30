@@ -6,6 +6,7 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:yet_another_luci_app/models/router_capabilities.dart';
+import 'package:yet_another_luci_app/models/rpc_result.dart';
 
 /// Unify package manager enum across application
 typedef PackageManagerType = PackageManagerEngine;
@@ -790,6 +791,15 @@ class PackageManagerOverview {
       if (upgradable.isEmpty) {
         upgradable.addAll([
           OpenWrtPackage(
+            name: 'luci-base',
+            version: 'git-23.330.60124',
+            newVersion: 'git-24.010.00001',
+            description: 'LuCI core JavaScript and MVC framework',
+            isInstalled: true,
+            hasUpdate: true,
+            managerType: type,
+          ),
+          OpenWrtPackage(
             name: 'luci-app-firewall',
             version: 'git-23.332',
             newVersion: 'git-24.010',
@@ -1060,4 +1070,143 @@ class OpenWrtPackageRepository {
       engine: PackageManagerEngine.apk,
     );
   }
+}
+
+/// Outcome of a single package step inside a bulk upgrade run.
+enum PackageUpgradeOutcome { upgraded, alreadyUpToDate, failed, skipped }
+
+/// Detailed single-command result retaining shell command line, stdout, stderr,
+/// and classified RPC status for live console logs and error reporting.
+class PackageUpgradeExecutionResult {
+  final String packageName;
+  final RpcResult<String> rpcResult;
+  final String commandLine;
+  final String stdout;
+  final String stderr;
+  final int? exitCode;
+  final bool alreadyUpToDate;
+  final bool isFatalSystemError;
+
+  const PackageUpgradeExecutionResult({
+    required this.packageName,
+    required this.rpcResult,
+    required this.commandLine,
+    this.stdout = '',
+    this.stderr = '',
+    this.exitCode,
+    this.alreadyUpToDate = false,
+    this.isFatalSystemError = false,
+  });
+
+  bool get isSuccess => rpcResult.isSuccess;
+
+  /// Combined raw console output prioritizing command line, stdout, and stderr.
+  String get combinedOutput {
+    final parts = <String>[
+      if (stdout.trim().isNotEmpty) stdout.trim(),
+      if (stderr.trim().isNotEmpty) stderr.trim(),
+      if (stdout.trim().isEmpty &&
+          stderr.trim().isEmpty &&
+          (rpcResult.errorMessage?.trim().isNotEmpty ?? false))
+        rpcResult.errorMessage!.trim(),
+    ];
+    return parts.join('\n');
+  }
+
+  bool get hasStorageOrReadOnlyError {
+    final lower = combinedOutput.toLowerCase();
+    return rpcResult.isInsufficientStorage ||
+        lower.contains('read-only file system') ||
+        lower.contains('no space left on device');
+  }
+
+  bool get hasMemoryError => rpcResult.isMemoryExhausted;
+}
+
+/// Per-package outcome entry emitted during and after a bulk upgrade batch.
+class PackageUpgradeItemResult {
+  final OpenWrtPackage package;
+  final PackageUpgradeOutcome outcome;
+  final String commandLine;
+  final String stdout;
+  final String stderr;
+  final int? exitCode;
+  final String? errorMessage;
+  final Duration duration;
+  final bool isCore;
+  final bool isStorageOrReadOnlyError;
+  final bool isMemoryError;
+
+  const PackageUpgradeItemResult({
+    required this.package,
+    required this.outcome,
+    this.commandLine = '',
+    this.stdout = '',
+    this.stderr = '',
+    this.exitCode,
+    this.errorMessage,
+    this.duration = Duration.zero,
+    this.isCore = false,
+    this.isStorageOrReadOnlyError = false,
+    this.isMemoryError = false,
+  });
+
+  bool get isSuccess =>
+      outcome == PackageUpgradeOutcome.upgraded ||
+      outcome == PackageUpgradeOutcome.alreadyUpToDate;
+}
+
+/// Live snapshot & final summary state for a bulk package upgrade session.
+class PackageBulkUpgradeProgress {
+  final int totalCount;
+  final int completedCount;
+  final int currentIndex;
+  final OpenWrtPackage? currentPackage;
+  final String consoleOutput;
+  final List<PackageUpgradeItemResult> itemResults;
+  final bool isFinished;
+  final bool isCancelled;
+  final bool isStopping;
+  final bool stoppedDueToFatalError;
+
+  const PackageBulkUpgradeProgress({
+    required this.totalCount,
+    required this.completedCount,
+    required this.currentIndex,
+    this.currentPackage,
+    this.consoleOutput = '',
+    this.itemResults = const [],
+    this.isFinished = false,
+    this.isCancelled = false,
+    this.isStopping = false,
+    this.stoppedDueToFatalError = false,
+  });
+
+  int get upgradedCount => itemResults
+      .where((r) => r.outcome == PackageUpgradeOutcome.upgraded)
+      .length;
+
+  int get upToDateCount => itemResults
+      .where((r) => r.outcome == PackageUpgradeOutcome.alreadyUpToDate)
+      .length;
+
+  int get succeededCount => upgradedCount + upToDateCount;
+
+  int get failedCount => itemResults
+      .where((r) => r.outcome == PackageUpgradeOutcome.failed)
+      .length;
+
+  int get skippedCount => itemResults
+      .where((r) => r.outcome == PackageUpgradeOutcome.skipped)
+      .length;
+
+  List<PackageUpgradeItemResult> get failedItems => itemResults
+      .where((r) => r.outcome == PackageUpgradeOutcome.failed)
+      .toList();
+
+  double get progressFraction =>
+      totalCount > 0 ? (completedCount / totalCount).clamp(0.0, 1.0) : 1.0;
+
+  bool get hasStorageOrMemoryIssue =>
+      itemResults.any((r) => r.isStorageOrReadOnlyError || r.isMemoryError);
 }

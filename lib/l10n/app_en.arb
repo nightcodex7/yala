@@ -2770,9 +2770,17 @@
   "@sysMonUnsupportedHardware": {
     "description": "Badge label indicating router hardware does not have thermal sensors"
   },
+  "sysMonSensorsOffline": "Sensors Offline",
+  "@sysMonSensorsOffline": {
+    "description": "Badge label indicating physical thermal sensors and RPC handler exist, but sensors are currently offline or inactive"
+  },
   "sysMonNeedsHandlerDesc": "Hardware thermal sensors are physically present on this router, but the lightweight native OpenWrt RPC handler (/usr/libexec/rpcd/luci.temp-status) or ACL permission is missing.",
   "@sysMonNeedsHandlerDesc": {
     "description": "Explanation when hardware supports temperature but RPC handler is not found"
+  },
+  "sysMonSensorsOfflineDesc": "Temperature script is installed, but thermal sensors are currently offline or inactive (e.g. Wi-Fi radio sensors while wireless interfaces are disabled).",
+  "@sysMonSensorsOfflineDesc": {
+    "description": "Explanation when hardware thermal sensors and RPC handler are present, but no active readings are returned"
   },
   "sysMonUnsupportedHardwareDesc": "This router does not possess physical hardware thermal sensors or diodes (common on MIPS-based architectures such as QCA956x and virtualized environments). Hardware temperature monitoring is unsupported on this device.",
   "@sysMonUnsupportedHardwareDesc": {
@@ -6519,7 +6527,7 @@
   "@modSqmFlowOffloadDialogTitle": {
     "description": "Title of dialog warning that flow offloading is active before enabling SQM"
   },
-  "modSqmFlowOffloadDialogContent": "Flow offloading is currently enabled in your router's firewall settings.\n\nWhen flow offloading is active, network traffic bypasses the Linux kernel networking stack and Traffic Control (tc) queueing disciplines. As a result, SQM cannot shape forwarded traffic or mitigate bufferbloat effectively.\n\nTo get the full benefit of SQM, flow offloading should be disabled in Firewall settings.\n\nDo you want to proceed with enabling SQM anyway?",
+  "modSqmFlowOffloadDialogContent": "Flow offloading is currently enabled in your router's firewall settings.\n\nHardware flow offloading completely bypasses Traffic Control (tc), while software flow offloading skips netfilter QoS/DSCP marks and bridge hooks. As a result, SQM cannot reliably shape forwarded traffic or mitigate bufferbloat.\n\nTo get the full benefit of SQM, flow offloading should be disabled in Firewall settings.\n\nDo you want to proceed with enabling SQM anyway?",
   "@modSqmFlowOffloadDialogContent": {
     "description": "Content explaining that flow offloading prevents SQM from shaping forwarded traffic"
   },
@@ -6527,7 +6535,7 @@
   "@modSqmFlowOffloadBtnProceed": {
     "description": "Button to enable SQM despite flow offloading being active"
   },
-  "modSqmFlowOffloadWarningBanner": "Flow offloading is active in Firewall. Forwarded traffic will bypass SQM queue shaping.",
+  "modSqmFlowOffloadWarningBanner": "Flow offloading is active in Firewall. Offloaded traffic skips netfilter QoS hooks, and hardware offload bypasses SQM tc shaping completely.",
   "@modSqmFlowOffloadWarningBanner": {
     "description": "Warning banner shown when flow offloading is active on router"
   },
@@ -8554,7 +8562,7 @@
   "@firewallSoftwareOffloadingTitle": {
     "description": "Title for software flow offloading switch"
   },
-  "firewallSoftwareOffloadingSubtitle": "Software-based packet offloading for routing/NAT. Reduces CPU load and boosts throughput, but bypasses SQM shaping.",
+  "firewallSoftwareOffloadingSubtitle": "Software fast-path for forwarded TCP/UDP routing and NAT. Reduces CPU load on heavy traffic, though it bypasses netfilter firewall/QoS hooks and may interfere with SQM shaping.",
   "@firewallSoftwareOffloadingSubtitle": {
     "description": "Subtitle explaining software flow offloading"
   },
@@ -8562,11 +8570,11 @@
   "@firewallHardwareOffloadingTitle": {
     "description": "Title for hardware flow offloading switch"
   },
-  "firewallHardwareOffloadingSubtitle": "Requires chipset hardware NAT support. Only active when Software Flow Offloading is enabled.",
+  "firewallHardwareOffloadingSubtitle": "Offloads eligible flows to chipset hardware routing/NAT engines, bypassing Linux netfilter and tc. Only active when Software Flow Offloading is enabled.",
   "@firewallHardwareOffloadingSubtitle": {
     "description": "Subtitle explaining hardware flow offloading"
   },
-  "firewallFlowOffloadingSqmWarning": "Flow offloading bypasses Traffic Control (tc). When enabled, SQM (Smart Queue Management) cannot shape forwarded traffic or mitigate bufferbloat.",
+  "firewallFlowOffloadingSqmWarning": "SQM shaping cannot control hardware-offloaded traffic or mitigate bufferbloat.",
   "@firewallFlowOffloadingSqmWarning": {
     "description": "Warning notice when flow offloading is active with SQM"
   },
@@ -11197,5 +11205,505 @@
   "localNetworkPermissionRequiredIos": "Local network permission required. Please allow access in iOS Settings > Yet Another LuCI App.",
   "@localNetworkPermissionRequiredIos": {
     "description": "Error message when local network permission is missing on iOS"
+  },
+  "loginFindRouters": "Find Routers",
+  "@loginFindRouters": {
+    "description": "Compact button label on the login screen to scan the LAN for OpenWrt routers"
+  },
+  "discoverRoutersTitle": "Find Routers on Network",
+  "@discoverRoutersTitle": {
+    "description": "Title of the on-demand LAN router discovery bottom sheet and action"
+  },
+  "discoverRoutersSubtitle": "Scan your local Wi-Fi or LAN subnet for OpenWrt routers.",
+  "@discoverRoutersSubtitle": {
+    "description": "Subtitle explaining local LAN router discovery"
+  },
+  "discoverRoutersScanning": "Scanning network... ({scanned}/{total})",
+  "@discoverRoutersScanning": {
+    "description": "Live progress label while scanning subnet hosts",
+    "placeholders": {
+      "scanned": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
+  "discoverRoutersCompleteCount": "{count, plural, =0{Scan complete • No routers found} =1{Scan complete • 1 router found} other{Scan complete • {count} routers found}}",
+  "@discoverRoutersCompleteCount": {
+    "description": "Summary status when LAN discovery scan completes",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "discoverRoutersNoLanTitle": "No Local Wi-Fi or LAN Detected",
+  "@discoverRoutersNoLanTitle": {
+    "description": "Empty state title when no private Wi-Fi or Ethernet interface is active"
+  },
+  "discoverRoutersNoLanDesc": "Connect to your router's Wi-Fi or local Ethernet network (private IPv4 subnet) to scan for routers.",
+  "@discoverRoutersNoLanDesc": {
+    "description": "Empty state description when no local private LAN is available"
+  },
+  "discoverRoutersNoneFoundTitle": "No OpenWrt Routers Found",
+  "@discoverRoutersNoneFoundTitle": {
+    "description": "Empty state title when LAN scan completes with no OpenWrt routers detected"
+  },
+  "discoverRoutersNoneFoundDesc": "No devices responded as OpenWrt/LuCI on ports 80 or 443. You can still enter the router IP manually.",
+  "@discoverRoutersNoneFoundDesc": {
+    "description": "Empty state description when LAN scan finds no matching routers"
+  },
+  "discoverRoutersScanAgain": "Scan Again",
+  "@discoverRoutersScanAgain": {
+    "description": "Button to re-run LAN router discovery"
+  },
+  "discoverRoutersStopScan": "Stop Scan",
+  "@discoverRoutersStopScan": {
+    "description": "Button to cancel an in-progress LAN router discovery scan"
+  },
+  "throttlingPkgInstallTitle": "Install Traffic Control Packages",
+  "@throttlingPkgInstallTitle": {
+    "description": "Dialog title for installing tc and scheduler kernel modules for bandwidth throttling"
+  },
+  "throttlingPkgInstallDesc": "Installs tc-tiny and kmod-sched-core kernel schedulers (sch_htb, cls_u32) required on OpenWrt to enforce per-client download bandwidth limits and legacy upload policing.",
+  "@throttlingPkgInstallDesc": {
+    "description": "Description of traffic control packages required for per-client bandwidth throttling"
+  },
+  "throttlingPkgInstallNotice": "Kernel scheduler modules are included automatically (with automatic tc fallback on legacy OpenWrt). Requires active router internet access and free /overlay storage.",
+  "@throttlingPkgInstallNotice": {
+    "description": "Notice explaining dependency handling and prerequisites for tc installation"
+  },
+  "throttlingPkgMissingBannerTitle": "Traffic Control (tc) Package Missing",
+  "@throttlingPkgMissingBannerTitle": {
+    "description": "Warning banner title when tc or kmod-sched-core is not installed on the router"
+  },
+  "throttlingPkgMissingBannerDesc": "OpenWrt requires {package} to enforce download speed limits. Upload limits on nftables routers still apply, while download limits require tc.",
+  "@throttlingPkgMissingBannerDesc": {
+    "description": "Warning banner body explaining missing tc package impact",
+    "placeholders": {
+      "package": {
+        "type": "String"
+      }
+    }
+  },
+  "throttlingInstallPackagesBtn": "Install Packages",
+  "@throttlingInstallPackagesBtn": {
+    "description": "Button label to directly install required traffic control packages"
+  },
+  "throttlingFlowOffloadBannerTitle": "Flow Offloading Active",
+  "@throttlingFlowOffloadBannerTitle": {
+    "description": "Warning banner title when firewall software or hardware flow offloading is enabled"
+  },
+  "throttlingFlowOffloadBannerHwDesc": "Hardware flow offloading is enabled in your firewall. Active connections bypass both download and upload speed limits in hardware.",
+  "@throttlingFlowOffloadBannerHwDesc": {
+    "description": "Warning banner body when hardware flow offloading is enabled"
+  },
+  "throttlingFlowOffloadBannerSwDesc": "Software flow offloading is enabled in your firewall. Forwarded bridge traffic may bypass per-client download speed limits.",
+  "@throttlingFlowOffloadBannerSwDesc": {
+    "description": "Warning banner body when software flow offloading is enabled"
+  },
+  "throttlingDisableOffloadBtn": "Disable in Firewall",
+  "@throttlingDisableOffloadBtn": {
+    "description": "Button label to disable firewall flow offloading directly"
+  },
+  "throttlingFlowOffloadDialogContent": "{offloadSummary}\n\nTo make per-client download and upload limits take effect reliably on all flows, disable flow offloading in Firewall settings.\n\nDo you want to apply the limit anyway?",
+  "@throttlingFlowOffloadDialogContent": {
+    "description": "Confirmation dialog body when flow offloading conflicts with bandwidth throttling",
+    "placeholders": {
+      "offloadSummary": {
+        "type": "String"
+      }
+    }
+  },
+  "throttlingProceedAnywayBtn": "Apply Anyway",
+  "@throttlingProceedAnywayBtn": {
+    "description": "Button label to apply client speed limit despite active flow offloading"
+  },
+  "throttlingDisablingOffloadTitle": "Disabling Flow Offloading",
+  "@throttlingDisablingOffloadTitle": {
+    "description": "Loading toast title while disabling firewall flow offloading"
+  },
+  "throttlingDisablingOffloadSubtitle": "Disabling firewall flow offloading and reloading...",
+  "@throttlingDisablingOffloadSubtitle": {
+    "description": "Loading toast subtitle while disabling firewall flow offloading"
+  },
+  "throttlingOffloadDisabledTitle": "Flow Offloading Disabled",
+  "@throttlingOffloadDisabledTitle": {
+    "description": "Success toast title after disabling firewall flow offloading"
+  },
+  "throttlingOffloadDisabledSubtitle": "Firewall flow offloading disabled. Bandwidth limits are active.",
+  "@throttlingOffloadDisabledSubtitle": {
+    "description": "Success toast subtitle after disabling firewall flow offloading"
+  },
+  "throttlingOffloadDisableFailedTitle": "Failed to Disable Offloading",
+  "@throttlingOffloadDisableFailedTitle": {
+    "description": "Error toast title when disabling flow offloading fails"
+  },
+  "throttlingOffloadDisableFailedSubtitle": "Please check your firewall settings.",
+  "@throttlingOffloadDisableFailedSubtitle": {
+    "description": "Error toast subtitle when disabling flow offloading fails"
+  },
+  "firewallHwOffloadSupportedFull": "Hardware offload supported by chipset.",
+  "@firewallHwOffloadSupportedFull": {
+    "description": "Status text when router chipset supports full hardware flow offloading"
+  },
+  "firewallHwOffloadSupportedWiredOnly": "Hardware offload supported on wired Ethernet ports only.",
+  "@firewallHwOffloadSupportedWiredOnly": {
+    "description": "Status text when hardware flow offloading only accelerates wired ports"
+  },
+  "firewallHwOffloadWedDisabledReason": "Wi-Fi stays on software path (MediaTek WED is disabled).",
+  "@firewallHwOffloadWedDisabledReason": {
+    "description": "Detail explaining Wi-Fi does not use hardware offload when WED is disabled"
+  },
+  "firewallHwOffloadWifiSwFallbackReason": "Wi-Fi interfaces stay on software path.",
+  "@firewallHwOffloadWifiSwFallbackReason": {
+    "description": "Detail explaining Wi-Fi uses software path"
+  },
+  "firewallHwOffloadTunnelSwFallbackReason": "VPN/tunnel traffic ({interfaces}) stays on software path.",
+  "@firewallHwOffloadTunnelSwFallbackReason": {
+    "description": "Detail explaining tunnel interfaces are not hardware offloaded",
+    "placeholders": {
+      "interfaces": {
+        "type": "String"
+      }
+    }
+  },
+  "firewallHwOffloadUnsupported": "No chipset hardware offload engine detected; flows remain in software offloading if enabled.",
+  "@firewallHwOffloadUnsupported": {
+    "description": "Status text when router lacks a hardware flow offloading engine"
+  },
+  "firewallHwOffloadUnknown": "Hardware offload support unverified (chipset probe restricted by router RPC ACLs).",
+  "@firewallHwOffloadUnknown": {
+    "description": "Status text when hardware offload support cannot be probed due to RPC permissions"
+  },
+  "firewallOffloadImpactHwHeader": "Hardware flow offloading bypasses Linux netfilter and Traffic Control (tc) for offloaded wired flows:",
+  "@firewallOffloadImpactHwHeader": {
+    "description": "Header for conflict notice when hardware flow offloading is active"
+  },
+  "firewallOffloadImpactSwHeader": "Software flow offloading skips netfilter forward/QoS hooks and bridge shaping (not fully compatible with QoS/SQM):",
+  "@firewallOffloadImpactSwHeader": {
+    "description": "Header for conflict notice when only software flow offloading is active"
+  },
+  "firewallOffloadImpactSqmSw": "SQM/QoS features relying on netfilter marks or Diffserv rules may be bypassed.",
+  "@firewallOffloadImpactSqmSw": {
+    "description": "Impact bullet for SQM under software flow offloading"
+  },
+  "firewallOffloadImpactThrottlingHw": "Per-client Bandwidth Throttling (yala-qos) is bypassed for hardware-offloaded flows.",
+  "@firewallOffloadImpactThrottlingHw": {
+    "description": "Impact bullet for yala-qos throttling under hardware flow offloading"
+  },
+  "firewallOffloadImpactThrottlingSw": "Per-client download limits on bridged traffic may be bypassed.",
+  "@firewallOffloadImpactThrottlingSw": {
+    "description": "Impact bullet for yala-qos throttling under software flow offloading"
+  },
+  "firewallOffloadImpactNlbwmon": "Bandwidth statistics (nlbwmon) may undercount offloaded flows because conntrack counters are skipped.",
+  "@firewallOffloadImpactNlbwmon": {
+    "description": "Impact bullet explaining nlbwmon counter inaccuracy with flow offloading"
+  },
+  "firewallOffloadImpactGenericHw": "Forwarded TCP/UDP flows skip iptables/nftables rules and tc queues after offload.",
+  "@firewallOffloadImpactGenericHw": {
+    "description": "Generic impact bullet under hardware flow offloading when no QoS/monitor package is installed"
+  },
+  "firewallOffloadImpactGenericSw": "Forwarded TCP/UDP flows skip netfilter forward/mangle chains once offloaded.",
+  "@firewallOffloadImpactGenericSw": {
+    "description": "Generic impact bullet under software flow offloading when no QoS/monitor package is installed"
+  },
+  "firewallOffloadResidualFlowsNotice": "Offloading is disabled for new connections, but {count} existing flow(s) remain hardware-bound until they close or idle out.",
+  "@firewallOffloadResidualFlowsNotice": {
+    "description": "Informational notice when previously bound PPE flows remain active after disabling offloading",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "sshTerminalShowKeyboard": "Show Keyboard",
+  "@sshTerminalShowKeyboard": {
+    "description": "Tooltip for button to open the soft keyboard in SSH console"
+  },
+  "sshTerminalHideKeyboard": "Hide Keyboard",
+  "@sshTerminalHideKeyboard": {
+    "description": "Tooltip for button to hide the soft keyboard in SSH console"
+  },
+  "sshTerminalScrollToBottom": "Jump to bottom",
+  "@sshTerminalScrollToBottom": {
+    "description": "Button label/tooltip to jump back to bottom of SSH console output"
+  },
+  "pkgBtnUpgradeAll": "Upgrade All",
+  "@pkgBtnUpgradeAll": {
+    "description": "Button label to upgrade all updatable packages"
+  },
+  "pkgBtnUpgradeExceptCore": "Upgrade Except Core",
+  "@pkgBtnUpgradeExceptCore": {
+    "description": "Button label to upgrade all updatable packages excluding critical core packages"
+  },
+  "pkgUpdatesAvailableCount": "{count, plural, =1{1 update available} other{{count} updates available}}",
+  "@pkgUpdatesAvailableCount": {
+    "description": "Header count of available package updates",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "pkgUpdatesCoreSplit": "{nonCoreCount} non-core • {coreCount} core",
+  "@pkgUpdatesCoreSplit": {
+    "description": "Split of non-core vs core updates",
+    "placeholders": {
+      "nonCoreCount": {
+        "type": "int"
+      },
+      "coreCount": {
+        "type": "int"
+      }
+    }
+  },
+  "pkgUpdatesOnlyCoreNotice": "Only core package updates are available",
+  "@pkgUpdatesOnlyCoreNotice": {
+    "description": "Notice when all pending updates are core packages"
+  },
+  "pkgCoreUpgradeWarnTitle": "Core Package Warning",
+  "@pkgCoreUpgradeWarnTitle": {
+    "description": "Title of dialog warning against upgrading core system packages individually"
+  },
+  "pkgCoreUpgradeWarnBody": "{count, plural, =1{Upgrading 1 core system package manually is not recommended. Live core updates may cause dependency mismatches or break network and LuCI access.\n\nUse Firmware Upgrade for core updates instead.} other{Upgrading {count} core system packages manually is not recommended. Live core updates may cause dependency mismatches or break network and LuCI access.\n\nUse Firmware Upgrade for core updates instead.}}",
+  "@pkgCoreUpgradeWarnBody": {
+    "description": "Short advisory warning explaining why manual core package upgrades are not recommended",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "pkgCoreUpgradeRecommendedHint": "{count, plural, =1{Recommended: Upgrade the 1 non-core package safely instead.} other{Recommended: Upgrade the {count} non-core packages safely instead.}}",
+  "@pkgCoreUpgradeRecommendedHint": {
+    "description": "Recommended prompt inside the core warning dialog suggesting upgrading only non-core packages",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "pkgCoreUpgradeOnlyCoreHint": "All pending updates are core system packages. A firmware upgrade is recommended instead.",
+  "@pkgCoreUpgradeOnlyCoreHint": {
+    "description": "Hint shown inside the core warning dialog when there are no non-core updates"
+  },
+  "pkgCoreUpgradeAffectedList": "Core packages: {packages}",
+  "@pkgCoreUpgradeAffectedList": {
+    "description": "Preview list of core packages included in updates",
+    "placeholders": {
+      "packages": {
+        "type": "String"
+      }
+    }
+  },
+  "pkgBtnUpgradeExceptCoreRecommended": "Upgrade Except Core (Recommended)",
+  "@pkgBtnUpgradeExceptCoreRecommended": {
+    "description": "Primary recommended action button inside core warning dialog"
+  },
+  "pkgBtnUpgradeAllAnyway": "Upgrade All Anyway",
+  "@pkgBtnUpgradeAllAnyway": {
+    "description": "Secondary action button to proceed with upgrading all packages including core"
+  },
+  "pkgConfirmBulkUpgradeTitle": "{count, plural, =1{Upgrade 1 Package?} other{Upgrade {count} Packages?}}",
+  "@pkgConfirmBulkUpgradeTitle": {
+    "description": "Confirmation dialog title before starting bulk package upgrade",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "pkgConfirmBulkNonCoreBody": "{count, plural, =1{Upgrade 1 non-core package now? Core system packages ({skipped}) will be skipped safely.} other{Upgrade {count} non-core packages now? Core system packages ({skipped}) will be skipped safely.}}",
+  "@pkgConfirmBulkNonCoreBody": {
+    "description": "Confirmation text for non-core package batch upgrade when core packages are skipped",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "skipped": {
+        "type": "int"
+      }
+    }
+  },
+  "pkgConfirmBulkAllSafeBody": "{count, plural, =1{Upgrade 1 package now?} other{Upgrade {count} packages now?}}",
+  "@pkgConfirmBulkAllSafeBody": {
+    "description": "Confirmation text for batch upgrade when no core packages are excluded",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "pkgUpgradeProgressTitle": "Upgrading Packages",
+  "@pkgUpgradeProgressTitle": {
+    "description": "Title shown while bulk package upgrade is running"
+  },
+  "pkgUpgradeStepStatus": "Upgrading {current} of {total}: {name}",
+  "@pkgUpgradeStepStatus": {
+    "description": "Step progress text showing active package index and name",
+    "placeholders": {
+      "current": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      },
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "pkgUpgradeStoppingStatus": "Stopping after current package...",
+  "@pkgUpgradeStoppingStatus": {
+    "description": "Status message shown after user taps Stop during bulk upgrade"
+  },
+  "pkgUpgradeConsoleTitle": "Console Output",
+  "@pkgUpgradeConsoleTitle": {
+    "description": "Collapsible header title for live console log panel"
+  },
+  "pkgUpgradeSummaryAllSuccess": "All Upgrades Completed",
+  "@pkgUpgradeSummaryAllSuccess": {
+    "description": "Summary dialog title when every package upgraded without errors"
+  },
+  "pkgUpgradeSummaryWithErrors": "Completed with Errors",
+  "@pkgUpgradeSummaryWithErrors": {
+    "description": "Summary dialog title when one or more package upgrades failed"
+  },
+  "pkgUpgradeSummaryStopped": "Upgrade Stopped",
+  "@pkgUpgradeSummaryStopped": {
+    "description": "Summary dialog title when user stopped the batch upgrade early"
+  },
+  "pkgUpgradeStatUpgraded": "{count} Upgraded",
+  "@pkgUpgradeStatUpgraded": {
+    "description": "Summary count pill for upgraded packages",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "pkgUpgradeStatFailed": "{count} Failed",
+  "@pkgUpgradeStatFailed": {
+    "description": "Summary count pill for failed packages",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "pkgUpgradeStatSkipped": "{count} Skipped",
+  "@pkgUpgradeStatSkipped": {
+    "description": "Summary count pill for skipped packages",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "pkgUpgradeFailedListTitle": "Failed Packages",
+  "@pkgUpgradeFailedListTitle": {
+    "description": "Section title above list of failed packages in upgrade summary"
+  },
+  "pkgBtnStopUpgrade": "Stop",
+  "@pkgBtnStopUpgrade": {
+    "description": "Button label to stop remaining bulk package upgrades"
+  },
+  "pkgBtnStopping": "Stopping...",
+  "@pkgBtnStopping": {
+    "description": "Disabled button label while waiting for active package step to finish"
+  },
+  "pkgBtnDone": "Done",
+  "@pkgBtnDone": {
+    "description": "Close button label after bulk upgrade finishes"
+  },
+  "pkgBtnCopyLog": "Copy Log",
+  "@pkgBtnCopyLog": {
+    "description": "Button label to copy console output to clipboard"
+  },
+  "pkgLogCopiedToast": "Log copied to clipboard",
+  "@pkgLogCopiedToast": {
+    "description": "Toast feedback shown after copying package console log"
+  },
+  "pkgUpgradeStorageOrMemNotice": "Stopped early because router storage is full, read-only, or out of memory.",
+  "@pkgUpgradeStorageOrMemNotice": {
+    "description": "Diagnostic banner when bulk upgrade halts on disk full, read-only overlay, or OOM"
+  },
+  "pkgBadgeCore": "CORE",
+  "@pkgBadgeCore": {
+    "description": "Short uppercase badge marking critical core system packages"
+  },
+  "pkgAvailableNoMatching": "No available packages matching \"{query}\".",
+  "@pkgAvailableNoMatching": {
+    "description": "Empty state text when available packages filter matches nothing",
+    "placeholders": {
+      "query": {
+        "type": "String"
+      }
+    }
+  },
+  "pkgAvailableEmpty": "No repository packages available. Tap \"Update lists...\" to refresh feeds.",
+  "@pkgAvailableEmpty": {
+    "description": "Empty state text when no repository packages are loaded yet"
+  },
+  "pkgUpdatesNoMatching": "No updates matching \"{query}\".",
+  "@pkgUpdatesNoMatching": {
+    "description": "Empty state text when updates filter matches nothing",
+    "placeholders": {
+      "query": {
+        "type": "String"
+      }
+    }
+  },
+  "pkgUpdatesEmpty": "All packages are up to date.",
+  "@pkgUpdatesEmpty": {
+    "description": "Empty state text when there are no pending package updates"
+  },
+  "pkgUpgradeFailedDefault": "Upgrade failed",
+  "@pkgUpgradeFailedDefault": {
+    "description": "Fallback error text for a failed package in the bulk upgrade summary"
+  },
+  "pkgUpgradeConsoleInitializing": "Initializing...",
+  "@pkgUpgradeConsoleInitializing": {
+    "description": "Initial live console placeholder before the first command runs"
+  },
+  "pkgCmdExitCode": "Exit code: {code}",
+  "@pkgCmdExitCode": {
+    "description": "Label showing the numeric process exit code in the command output dialog",
+    "placeholders": {
+      "code": {
+        "type": "int"
+      }
+    }
+  },
+  "pkgCmdNoOutput": "No output returned.",
+  "@pkgCmdNoOutput": {
+    "description": "Fallback message when a package manager command produces no stdout or stderr"
+  },
+  "pkgOverlayReadOnlyAdvice": "The router's root filesystem is mounted read-only because there is no space left in the flash overlay partition (/overlay).\n\nTo resolve this:\n• Free up flash space or remove unused packages\n• Run \"firstboot\" via SSH to reset the overlay\n• Use Extroot (USB drive) for expanded storage",
+  "@pkgOverlayReadOnlyAdvice": {
+    "description": "Actionable guidance shown when the router root overlay filesystem is full and mounted read-only"
+  },
+  "pkgOverviewLoadError": "Could not read package overview from router.",
+  "@pkgOverviewLoadError": {
+    "description": "Fallback error text when fetching package overview fails without details"
+  },
+  "pkgDetailsDescription": "Description",
+  "@pkgDetailsDescription": {
+    "description": "Section header label for package description in Package Details sheet"
+  },
+  "pkgInstallFailedToast": "Installation Failed",
+  "@pkgInstallFailedToast": {
+    "description": "Toast error title when a package installation fails"
+  },
+  "pkgUninstallFailedToast": "Uninstall Failed",
+  "@pkgUninstallFailedToast": {
+    "description": "Toast error title when a package removal fails"
+  },
+  "pkgUpgradeFailedToast": "Upgrade Failed",
+  "@pkgUpgradeFailedToast": {
+    "description": "Toast error title when a package upgrade fails"
   }
 }

@@ -30,6 +30,7 @@ import 'package:yet_another_luci_app/utils/self_device_guard.dart';
 import 'package:yet_another_luci_app/utils/client_naming_helper.dart';
 import 'package:yet_another_luci_app/modules/domain_blocking/models/domain_block_rule.dart';
 import 'package:yet_another_luci_app/models/client_speed_limit.dart';
+import 'package:yet_another_luci_app/models/rpc_result.dart';
 
 /// The four approved capability profiles for Reviewer Mode and test isolation.
 enum MockCapabilityProfile {
@@ -60,6 +61,7 @@ class MockApiService implements IApiService {
   static bool simulateRollbackFailure = false;
   static bool simulateVerificationFailure = false;
   static bool simulateRpcLossAfterApply = false;
+  static Map<String, String> mockPackageUpgradeFailures = {};
   static Set<int> mockDiscoveredManagementPorts = {22, 80, 443};
   static final List<FirewallPortForwarding> _mockPortForwards = [];
   static final List<FirewallCustomRule> _mockCustomRules = [];
@@ -127,6 +129,7 @@ class MockApiService implements IApiService {
     simulateRollbackFailure = false;
     simulateVerificationFailure = false;
     simulateRpcLossAfterApply = false;
+    mockPackageUpgradeFailures = {};
     mockDiscoveredManagementPorts = {22, 80, 443};
     mockNetworkModel = NetworkModel.dsa;
     mockPackageEngine = PackageManagerEngine.opkg;
@@ -370,6 +373,9 @@ class MockApiService implements IApiService {
 
       if (object == 'uci' && method == 'get') {
         final cfg = params?['config']?.toString();
+        if (cfg == 'nlbwmon') {
+          return [0, _mockNlbwmonUciResponse()];
+        }
         String? targetFile;
         if (cfg == 'network') {
           targetFile = mockNetworkModel == NetworkModel.swconfig
@@ -539,6 +545,9 @@ class MockApiService implements IApiService {
 
       if (object == 'uci' && method == 'get') {
         final cfg = params['config']?.toString();
+        if (cfg == 'nlbwmon') {
+          return [0, _mockNlbwmonUciResponse()];
+        }
         String? targetFile;
         if (cfg == 'network') {
           targetFile = mockNetworkModel == NetworkModel.swconfig
@@ -2050,12 +2059,32 @@ class MockApiService implements IApiService {
     required RouterCapabilities capabilities,
     BuildContext? context,
   }) async {
+    final result = await applyClientSpeedLimitsDetailed(
+      ipAddress,
+      sysauth,
+      useHttps,
+      limits: limits,
+      capabilities: capabilities,
+      context: context,
+    );
+    return result.isSuccess;
+  }
+
+  @override
+  Future<RpcResult<String>> applyClientSpeedLimitsDetailed(
+    String ipAddress,
+    String sysauth,
+    bool useHttps, {
+    required List<ClientSpeedLimit> limits,
+    required RouterCapabilities capabilities,
+    BuildContext? context,
+  }) async {
     if (!capabilities.hasUciWriteAccess ||
         activeProfile == MockCapabilityProfile.readOnlyLuci) {
-      return false;
+      return RpcResult.failed('Read-only mode: speed limit apply denied');
     }
     if (activeProfile == MockCapabilityProfile.constrainedFailure) {
-      return false;
+      return RpcResult.failed('Simulated failure: constrained profile');
     }
     final routerKey = '${useHttps ? "https" : "http"}://$ipAddress';
     final routerLimits = _mockSpeedLimitsByRouter.putIfAbsent(
@@ -2072,7 +2101,35 @@ class MockApiService implements IApiService {
         _mockSpeedLimits[normMac] = normalized;
       }
     }
-    return true;
+    return RpcResult.success('');
+  }
+
+  @override
+  Future<BandwidthThrottlingPrerequisites>
+  checkBandwidthThrottlingPrerequisites(
+    String ipAddress,
+    String sysauth,
+    bool useHttps, {
+    BuildContext? context,
+  }) async {
+    // Reviewer Mode / Mock: all capabilities present, no offloading active
+    if (activeProfile == MockCapabilityProfile.constrainedFailure) {
+      return const BandwidthThrottlingPrerequisites.failed();
+    }
+    return const BandwidthThrottlingPrerequisites.allCapable();
+  }
+
+  @override
+  Future<FlowOffloadingRuntimeProbe> probeFlowOffloadingRuntime(
+    String ipAddress,
+    String sysauth,
+    bool useHttps, {
+    BuildContext? context,
+  }) async {
+    if (activeProfile == MockCapabilityProfile.constrainedFailure) {
+      return const FlowOffloadingRuntimeProbe.failed();
+    }
+    return const FlowOffloadingRuntimeProbe.mockFull();
   }
 
   @override
@@ -2951,14 +3008,36 @@ Description: Command line tool for transferring data
           ];
         }
       } else {
+        final actionArg = argsList.isNotEmpty ? argsList.first.toString() : '';
+        final targetPkg = argsList.length > 1 ? argsList[1].toString() : '';
+        final failureErr =
+            (actionArg == 'upgrade' &&
+                mockPackageUpgradeFailures.containsKey(targetPkg))
+            ? mockPackageUpgradeFailures[targetPkg]
+            : null;
+        if (failureErr != null) {
+          final payload = jsonEncode({
+            'code': 1,
+            'pkmcmd': '${mockPackageEngine.name} ${argsList.join(" ")}',
+            'stdout': 'Upgrading $targetPkg...',
+            'stderr': failureErr,
+          });
+          return [
+            0,
+            {'code': 0, 'stdout': payload, 'stderr': ''},
+          ];
+        }
+        final payload = jsonEncode({
+          'code': 0,
+          'pkmcmd': '${mockPackageEngine.name} ${argsList.join(" ")}',
+          'stdout': targetPkg.isNotEmpty
+              ? 'Upgrading $targetPkg on root...\nOK: $targetPkg upgraded successfully'
+              : 'Operation completed successfully',
+          'stderr': '',
+        });
         return [
           0,
-          {
-            'code': 0,
-            'stdout':
-                '{"code":0,"pkmcmd":"${mockPackageEngine.name} ${argsList.join(" ")}","stdout":"Operation completed successfully","stderr":""}',
-            'stderr': '',
-          },
+          {'code': 0, 'stdout': payload, 'stderr': ''},
         ];
       }
     }
@@ -3183,6 +3262,16 @@ Description: Command line tool for transferring data
   }
 
   @override
+  Future<List<ConntrackFlow>?> fetchConntrackFlows(
+    String ipAddress,
+    String sysauth,
+    bool useHttps, {
+    BuildContext? context,
+  }) async {
+    return const <ConntrackFlow>[];
+  }
+
+  @override
   Future<DiagnosticReport> generateFullDiagnosticReport(
     String ipAddress,
     String sysauth,
@@ -3301,6 +3390,32 @@ Description: Command line tool for transferring data
     return true;
   }
 
+  Map<String, dynamic> _mockNlbwmonUciResponse() => {
+    'values': {
+      'cfg015d22': {
+        '.anonymous': true,
+        '.type': 'nlbwmon',
+        '.name': 'cfg015d22',
+        'commit_interval': '24h',
+        'refresh_interval': '30s',
+        'database_generations': '10',
+        'database_interval': '1',
+      },
+    },
+  };
+
+  List<String> _defaultMockNlbwmonPeriods() {
+    final now = DateTime.now();
+    final cur = DateTime.utc(now.year, now.month, 1);
+    final prevYear = now.month == 1 ? now.year - 1 : now.year;
+    final prevMonth = now.month == 1 ? 12 : now.month - 1;
+    final prev = DateTime.utc(prevYear, prevMonth, 1);
+    return [
+      NlbwmonPeriodOption.formatIsoDate(cur),
+      NlbwmonPeriodOption.formatIsoDate(prev),
+    ];
+  }
+
   @override
   Future<NlbwmonReport?> fetchNlbwmonData(
     String ipAddress,
@@ -3310,8 +3425,12 @@ Description: Command line tool for transferring data
     String? period,
     BuildContext? context,
   }) async {
+    final isArchived = period != null && period.isNotEmpty;
     final mockJson = {
       'columns': [
+        'family',
+        'proto',
+        'port',
         'mac',
         'ip',
         'conns',
@@ -3321,40 +3440,107 @@ Description: Command line tool for transferring data
         'tx_pkts',
         'layer7',
       ],
-      'data': [
-        [
-          'AA:BB:CC:DD:EE:01',
-          '192.168.1.101',
-          42,
-          542000000,
-          412000,
-          89000000,
-          112000,
-          'HTTPS',
-        ],
-        [
-          'AA:BB:CC:DD:EE:02',
-          '192.168.1.102',
-          18,
-          120000000,
-          95000,
-          34000000,
-          45000,
-          'QUIC',
-        ],
-        [
-          'AA:BB:CC:DD:EE:03',
-          '192.168.1.103',
-          5,
-          23000000,
-          18000,
-          5000000,
-          6000,
-          'DNS',
-        ],
-      ],
+      'data': isArchived
+          ? [
+              [
+                4,
+                'TCP',
+                443,
+                'AA:BB:CC:DD:EE:01',
+                '192.168.1.101',
+                85,
+                812000000,
+                620000,
+                142000000,
+                195000,
+                'HTTPS',
+              ],
+              [
+                6,
+                'UDP',
+                443,
+                'AA:BB:CC:DD:EE:01',
+                'fd00::101',
+                19,
+                184000000,
+                138000,
+                29000000,
+                34000,
+                'QUIC',
+              ],
+              [
+                4,
+                'UDP',
+                443,
+                'AA:BB:CC:DD:EE:02',
+                '192.168.1.102',
+                31,
+                310000000,
+                220000,
+                62000000,
+                75000,
+                'QUIC',
+              ],
+            ]
+          : [
+              [
+                4,
+                'TCP',
+                443,
+                'AA:BB:CC:DD:EE:01',
+                '192.168.1.101',
+                34,
+                410000000,
+                310000,
+                64000000,
+                88000,
+                'HTTPS',
+              ],
+              [
+                6,
+                'UDP',
+                443,
+                'AA:BB:CC:DD:EE:01',
+                'fd00::101',
+                8,
+                132000000,
+                102000,
+                25000000,
+                24000,
+                'QUIC',
+              ],
+              [
+                4,
+                'UDP',
+                443,
+                'AA:BB:CC:DD:EE:02',
+                '192.168.1.102',
+                18,
+                120000000,
+                95000,
+                34000000,
+                45000,
+                'QUIC',
+              ],
+              [
+                4,
+                'UDP',
+                53,
+                'AA:BB:CC:DD:EE:03',
+                '192.168.1.103',
+                5,
+                23000000,
+                18000,
+                5000000,
+                6000,
+                'DNS',
+              ],
+            ],
     };
-    return NlbwmonReport.fromJson(mockJson, period ?? '2026-10-01');
+    return NlbwmonReport.fromJson(
+      mockJson,
+      period ?? _defaultMockNlbwmonPeriods().first,
+    );
   }
 
   @override
@@ -3364,7 +3550,7 @@ Description: Command line tool for transferring data
     bool useHttps, {
     BuildContext? context,
   }) async {
-    return const ['2026-10-01', '2026-09-01'];
+    return _defaultMockNlbwmonPeriods();
   }
 
   @override

@@ -18,6 +18,7 @@ import 'package:yet_another_luci_app/modules/log_viewer/models/log_fetch_result.
 import 'package:yet_another_luci_app/modules/bandwidth_monitor/models/bandwidth_data.dart';
 import 'package:yet_another_luci_app/models/network_access_policy.dart';
 import 'package:yet_another_luci_app/models/client_speed_limit.dart';
+import 'package:yet_another_luci_app/models/rpc_result.dart';
 import 'package:yet_another_luci_app/models/router_capabilities.dart';
 import 'package:yet_another_luci_app/modules/firewall_security/models/firewall_info.dart';
 
@@ -447,6 +448,47 @@ abstract class IApiService {
     required RouterCapabilities capabilities,
     BuildContext? context,
   });
+
+  /// Detailed version of [applyClientSpeedLimits] that returns a structured
+  /// [RpcResult] with the script output and exit code.
+  ///
+  /// The [applyClientSpeedLimits] override delegates to this for backward
+  /// compatibility. The result's [RpcResult.isSuccess] indicates whether the
+  /// full write-chmod-apply pipeline succeeded; [RpcResult.errorMessage]
+  /// carries structured `YALA_QOS_ERR:` markers when the script itself fails.
+  Future<RpcResult<String>> applyClientSpeedLimitsDetailed(
+    String ipAddress,
+    String sysauth,
+    bool useHttps, {
+    required List<ClientSpeedLimit> limits,
+    required RouterCapabilities capabilities,
+    BuildContext? context,
+  });
+
+  /// Probes the router for bandwidth throttling prerequisites concurrently:
+  /// 1. Shell probe (`tc`, `nft`, `sch_htb`, `cls_u32`, `act_police` via `file.exec`).
+  /// 2. UCI firewall read to detect `flow_offloading` / `flow_offloading_hw`.
+  ///
+  /// Returns [BandwidthThrottlingPrerequisites.failed] when the RPC probe itself
+  /// fails so that UI does not show spurious package-install prompts on transient
+  /// network blips.
+  Future<BandwidthThrottlingPrerequisites>
+  checkBandwidthThrottlingPrerequisites(
+    String ipAddress,
+    String sysauth,
+    bool useHttps, {
+    BuildContext? context,
+  });
+
+  /// Read-only runtime probe for hardware/software flow offloading support
+  /// (`luci.getFeatures`, MediaTek PPE debugfs, `wed_enable`, active `fw4`
+  /// flowtable flags, and residual PPE-bound entries).
+  Future<FlowOffloadingRuntimeProbe> probeFlowOffloadingRuntime(
+    String ipAddress,
+    String sysauth,
+    bool useHttps, {
+    BuildContext? context,
+  });
   Future<Set<int>> discoverManagementPorts(
     String ipAddress,
     String sysauth,
@@ -709,6 +751,17 @@ abstract class IApiService {
 
   /// Fetches conntrack table count and max
   Future<ConntrackInfo?> fetchConntrackInfo(
+    String ipAddress,
+    String sysauth,
+    bool useHttps, {
+    BuildContext? context,
+  });
+
+  /// Fetches parsed connection-tracking 5-tuple flow entries from
+  /// `/proc/net/nf_conntrack` (or `/proc/net/ip_conntrack` / CGI fallback).
+  ///
+  /// Returns `null` if conntrack is unreadable or unsupported on the router.
+  Future<List<ConntrackFlow>?> fetchConntrackFlows(
     String ipAddress,
     String sysauth,
     bool useHttps, {

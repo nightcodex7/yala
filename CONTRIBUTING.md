@@ -29,6 +29,7 @@ All contributions to this repository must be licensed under the **GNU General Pu
 
 - Flutter SDK (version 3.47.1 recommended; 3.27.0 or higher supported)
 - Dart SDK (version 3.8.1 or higher)
+- OpenJDK 21 (17 or higher supported for Android builds)
 - Git
 - An IDE (VS Code, Android Studio, or IntelliJ IDEA)
 - OpenWrt router for testing (optional but recommended)
@@ -124,15 +125,15 @@ git checkout -b feature/your-feature-name
 # Run tests
 flutter test
 
-# Analyze code
-flutter analyze
+# Analyze code (matches CI)
+flutter analyze --fatal-warnings --no-fatal-infos
 
-# Format code
-dart format .
+# Format code (matches CI check)
+dart format --output=none --set-exit-if-changed .
 
 # Build for different platforms
-flutter build apk --split-per-abi
-flutter build ios --no-codesign
+flutter build apk --release --split-per-abi --flavor community
+flutter build ios --no-codesign --release
 ```
 
 ### 4. Commit Your Changes

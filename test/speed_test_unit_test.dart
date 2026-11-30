@@ -369,6 +369,30 @@ void main() {
         expect(yalaAclCaps.isRpcComplete, isTrue);
       },
     );
+
+    test(
+      'Fallback probe populated with only /bin/ping reports hasFileExec false but canExecCommand(/bin/ping) true',
+      () {
+        final fallbackPingCaps = RouterCapabilities(
+          routerId: 'test_router_ping_only',
+          ubusObjects: const {'file', 'system', 'luci-rpc'},
+          ubusMethods: const {
+            'file': ['exec', 'read', 'stat'],
+          },
+          filePermissions: const {
+            '/bin/ping': ['exec'],
+          },
+          probedAt: DateTime.now(),
+        );
+
+        expect(fallbackPingCaps.hasLuciRpc, isTrue);
+        expect(fallbackPingCaps.canExecCommand('/bin/ping'), isTrue);
+        expect(fallbackPingCaps.canExecCommand('/bin/sh'), isFalse);
+        expect(fallbackPingCaps.canExecCommand('/usr/bin/curl'), isFalse);
+        expect(fallbackPingCaps.hasFileExec, isFalse);
+        expect(fallbackPingCaps.isRpcComplete, isFalse);
+      },
+    );
   });
 
   group('SpeedTestController Tests', () {

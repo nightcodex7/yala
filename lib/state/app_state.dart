@@ -430,6 +430,8 @@ class AppState extends ChangeNotifier {
       setErrorState: setError,
       notifyListeners: notifyListeners,
       onSessionReset: () {
+        _activeCombinedFetchFuture = null;
+        _activeCombinedFetchRouterId = null;
         _markSessionDataLoading();
         _customGuestSections.clear();
         _excludedGuestSections.clear();
@@ -709,6 +711,9 @@ class AppState extends ChangeNotifier {
   Future<void> selectRouter(String id, {BuildContext? context}) async {
     _customGuestSections.clear();
     _excludedGuestSections.clear();
+    _throttlingPrereqsByRouter.clear();
+    _flowOffloadingProbeByRouter.clear();
+    lastSpeedLimitError = null;
     ParentalControlsController.instance.reset();
     _clientController?.resetState();
     _networkActionsController?.resetState();
@@ -752,8 +757,13 @@ class AppState extends ChangeNotifier {
   );
 
   Future<void> logout() async {
+    _activeCombinedFetchFuture = null;
+    _activeCombinedFetchRouterId = null;
     _customGuestSections.clear();
     _excludedGuestSections.clear();
+    _throttlingPrereqsByRouter.clear();
+    _flowOffloadingProbeByRouter.clear();
+    lastSpeedLimitError = null;
     ParentalControlsController.instance.reset();
     _clientController?.resetState();
     _networkActionsController?.resetState();
@@ -765,6 +775,8 @@ class AppState extends ChangeNotifier {
 
   /// Action to re-detect capabilities for the active router
   Future<void> redetectCapabilities() async {
+    _throttlingPrereqsByRouter.clear();
+    _flowOffloadingProbeByRouter.clear();
     await _dashboardController?.redetectCapabilities();
   }
 
@@ -785,6 +797,8 @@ class AppState extends ChangeNotifier {
 
   Completer<void>? _activeSessionDataCompleter;
   bool _isActiveSessionDataReady = false;
+  Future<void>? _activeCombinedFetchFuture;
+  String? _activeCombinedFetchRouterId;
 
   /// Whether the initial core session data (dashboard vitals, network interfaces,
   /// and selected router clients) has completed loading for the currently active router profile.
@@ -824,15 +838,32 @@ class AppState extends ChangeNotifier {
     _activeSessionDataCompleter = null;
   }
 
-  Future<void> fetchDashboardData({bool force = false}) async {
-    final completer = _activeSessionDataCompleter ?? Completer<void>();
-    _activeSessionDataCompleter = completer;
-    try {
-      await _dashboardController?.fetchDashboardData(force: force);
-      await fetchClientsForSelectedRouter();
-    } finally {
-      _markSessionDataReady();
+  Future<void> fetchDashboardData({bool force = false}) {
+    final currentRouterId = _routerService?.selectedRouter?.id;
+    if (!force &&
+        _activeCombinedFetchFuture != null &&
+        _activeCombinedFetchRouterId == currentRouterId) {
+      return _activeCombinedFetchFuture!;
     }
+
+    late final Future<void> runFuture;
+    runFuture = () async {
+      final completer = _activeSessionDataCompleter ?? Completer<void>();
+      _activeSessionDataCompleter = completer;
+      try {
+        await _dashboardController?.fetchDashboardData(force: force);
+        await fetchClientsForSelectedRouter();
+      } finally {
+        if (identical(_activeCombinedFetchFuture, runFuture)) {
+          _activeCombinedFetchFuture = null;
+          _activeCombinedFetchRouterId = null;
+        }
+        _markSessionDataReady();
+      }
+    }();
+    _activeCombinedFetchFuture = runFuture;
+    _activeCombinedFetchRouterId = currentRouterId;
+    return runFuture;
   }
 
   /// Lazy capability-aware fetch returning a list of installed OpenWrtPackage objects
@@ -1064,6 +1095,44 @@ class AppState extends ChangeNotifier {
   /// Safely upgrade single package by exact name
   Future<RpcResult<String>> upgradePackage(String packageName) =>
       _packageController!.upgradePackage(packageName);
+
+  /// Safely upgrade single package returning full command/stdout/stderr details
+  Future<PackageUpgradeExecutionResult> upgradePackageDetailed(
+    String packageName, {
+    bool refreshDashboardOnSuccess = false,
+  }) => _packageController!.upgradePackageDetailed(
+    packageName,
+    refreshDashboardOnSuccess: refreshDashboardOnSuccess,
+  );
+
+  /// Sequentially upgrades [packages] (optionally skipping critical core packages)
+  /// with live console progress snapshots.
+  Future<PackageBulkUpgradeProgress> upgradePackagesBatch(
+    List<OpenWrtPackage> packages, {
+    bool includeCore = false,
+    bool Function()? isCancelled,
+    void Function(PackageBulkUpgradeProgress progress)? onProgress,
+  }) {
+    final controller = _packageController;
+    if (controller == null) {
+      const errProgress = PackageBulkUpgradeProgress(
+        totalCount: 0,
+        completedCount: 0,
+        currentIndex: 0,
+        consoleOutput: 'Package manager controller is unavailable.',
+        isFinished: true,
+        stoppedDueToFatalError: true,
+      );
+      onProgress?.call(errProgress);
+      return Future.value(errProgress);
+    }
+    return controller.upgradePackagesBatch(
+      packages,
+      includeCore: includeCore,
+      isCancelled: isCancelled,
+      onProgress: onProgress,
+    );
+  }
 
   /// Install custom package from URL or custom name
   Future<RpcResult<String>> installCustomPackage(String target) =>
@@ -2977,12 +3046,21 @@ class AppState extends ChangeNotifier {
     required bool hardware,
     String sectionKey = '@defaults[0]',
     BuildContext? context,
-  }) => _networkActionsController!.updateFirewallFlowOffloading(
-    software: software,
-    hardware: hardware,
-    sectionKey: sectionKey,
-    context: context,
-  );
+  }) async {
+    final success = await _networkActionsController!
+        .updateFirewallFlowOffloading(
+          software: software,
+          hardware: hardware,
+          sectionKey: sectionKey,
+          context: context,
+        );
+    if (success) {
+      // Invalidate throttling & flow-offload runtime caches so next probe reflects updated state
+      _throttlingPrereqsByRouter.clear();
+      _flowOffloadingProbeByRouter.clear();
+    }
+    return success;
+  }
 
   Future<void> refreshFirewallState() async {
     final ip =
@@ -3013,6 +3091,7 @@ class AppState extends ChangeNotifier {
         }
         notifyListeners();
       }
+      await probeFlowOffloadingRuntime(forceRefresh: true);
     } catch (e, stack) {
       Logger.exception('refreshFirewallState failed', e, stack);
     }
@@ -3345,6 +3424,95 @@ class AppState extends ChangeNotifier {
 
   final Map<String, Map<String, ClientSpeedLimit>> _speedLimitsByRouter = {};
 
+  /// Per-router cache of [BandwidthThrottlingPrerequisites].
+  /// Cleared on router switch, capability re-detect, package install, and
+  /// firewall flow-offloading updates.
+  final Map<String, BandwidthThrottlingPrerequisites>
+  _throttlingPrereqsByRouter = {};
+
+  /// Per-router cache of read-only [FlowOffloadingRuntimeProbe] results.
+  final Map<String, FlowOffloadingRuntimeProbe> _flowOffloadingProbeByRouter =
+      {};
+
+  /// Returns cached [FlowOffloadingRuntimeProbe] for [routerId], if any.
+  FlowOffloadingRuntimeProbe? getCachedFlowOffloadingProbe({String? routerId}) {
+    final rKey = _getEffectiveSpeedLimitRouterKey(routerId);
+    if (_flowOffloadingProbeByRouter.containsKey(rKey)) {
+      return _flowOffloadingProbeByRouter[rKey];
+    }
+    if (reviewerModeEnabled) {
+      return const FlowOffloadingRuntimeProbe.mockFull();
+    }
+    return null;
+  }
+
+  /// Sets cached flow offloading runtime probe for unit/widget tests.
+  @visibleForTesting
+  void setFlowOffloadingProbeForTesting(
+    FlowOffloadingRuntimeProbe? probe, {
+    String? routerId,
+  }) {
+    final rKey = _getEffectiveSpeedLimitRouterKey(routerId);
+    if (probe == null) {
+      _flowOffloadingProbeByRouter.remove(rKey);
+    } else {
+      _flowOffloadingProbeByRouter[rKey] = probe;
+    }
+    notifyListeners();
+  }
+
+  /// Probes router hardware/runtime flow offloading status (read-only) and caches
+  /// per router. Returns cached value unless [forceRefresh] is true.
+  Future<FlowOffloadingRuntimeProbe?> probeFlowOffloadingRuntime({
+    String? routerId,
+    bool forceRefresh = false,
+  }) async {
+    final rKey = _getEffectiveSpeedLimitRouterKey(routerId);
+    if (!forceRefresh && _flowOffloadingProbeByRouter.containsKey(rKey)) {
+      return _flowOffloadingProbeByRouter[rKey];
+    }
+    if (reviewerModeEnabled && _apiService == null) {
+      const mock = FlowOffloadingRuntimeProbe.mockFull();
+      _flowOffloadingProbeByRouter[rKey] = mock;
+      return mock;
+    }
+
+    final router = selectedRouter;
+    final ip =
+        router?.ipAddress ??
+        ((reviewerModeEnabled || _apiService is MockApiService)
+            ? '192.168.1.1'
+            : null);
+    final token =
+        _authService?.sysauth ??
+        ((reviewerModeEnabled || _apiService is MockApiService)
+            ? 'mock_sysauth'
+            : null);
+    final useHttps = router?.useHttps ?? false;
+
+    if (_apiService == null || ip == null || token == null) {
+      return _flowOffloadingProbeByRouter[rKey];
+    }
+
+    try {
+      final probe = await _apiService!.probeFlowOffloadingRuntime(
+        ip,
+        token,
+        useHttps,
+      );
+      _flowOffloadingProbeByRouter[rKey] = probe;
+      notifyListeners();
+      return probe;
+    } catch (e) {
+      Logger.warning('probeFlowOffloadingRuntime error: $e');
+      return _flowOffloadingProbeByRouter[rKey];
+    }
+  }
+
+  /// Last error message from [setClientSpeedLimit] / [removeClientSpeedLimit].
+  /// Surfaced in UI toasts when the router rejects the QoS apply.
+  String? lastSpeedLimitError;
+
   String _getEffectiveSpeedLimitRouterKey(String? routerId) {
     return routerId ?? selectedRouter?.id ?? 'default';
   }
@@ -3424,29 +3592,231 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  Future<bool> setClientSpeedLimit({
-    required ClientSpeedLimit speedLimit,
+  /// Returns the cached [BandwidthThrottlingPrerequisites] for [routerId], if any.
+  BandwidthThrottlingPrerequisites? getCachedThrottlingPrerequisites({
     String? routerId,
-    BuildContext? context,
+  }) {
+    if (reviewerModeEnabled) {
+      return const BandwidthThrottlingPrerequisites.allCapable();
+    }
+    final rKey = _getEffectiveSpeedLimitRouterKey(routerId);
+    return _throttlingPrereqsByRouter[rKey];
+  }
+
+  /// Sets cached throttling prerequisites for unit/widget tests.
+  @visibleForTesting
+  void setThrottlingPrerequisitesForTesting(
+    BandwidthThrottlingPrerequisites? prereqs, {
+    String? routerId,
+  }) {
+    final rKey = _getEffectiveSpeedLimitRouterKey(routerId);
+    if (prereqs == null) {
+      _throttlingPrereqsByRouter.remove(rKey);
+    } else {
+      _throttlingPrereqsByRouter[rKey] = prereqs;
+    }
+    notifyListeners();
+  }
+
+  /// Returns the cached (or freshly probed) [BandwidthThrottlingPrerequisites]
+  /// for the active router.
+  ///
+  /// In Reviewer Mode, always returns [BandwidthThrottlingPrerequisites.allCapable].
+  Future<BandwidthThrottlingPrerequisites>
+  checkBandwidthThrottlingPrerequisites({
+    String? routerId,
+    bool forceRefresh = false,
   }) async {
     final rKey = _getEffectiveSpeedLimitRouterKey(routerId);
-    final normMac = ClientNamingHelper.normalizeMac(speedLimit.targetMac);
-    final normalizedLimit = speedLimit.copyWith(targetMac: normMac);
 
-    if (!_speedLimitsByRouter.containsKey(rKey)) {
-      _speedLimitsByRouter[rKey] = {};
+    if (reviewerModeEnabled) {
+      return const BandwidthThrottlingPrerequisites.allCapable();
     }
 
-    if (normalizedLimit.isEffectivelyRestricted) {
-      _speedLimitsByRouter[rKey]![normMac] = normalizedLimit;
-    } else {
-      _speedLimitsByRouter[rKey]!.remove(normMac);
+    if (!forceRefresh && _throttlingPrereqsByRouter.containsKey(rKey)) {
+      return _throttlingPrereqsByRouter[rKey]!;
     }
 
-    final allLimits = _speedLimitsByRouter[rKey]!.values.toList();
-
+    final router = selectedRouter;
     final ip =
-        _routerService?.selectedRouter?.ipAddress ??
+        router?.ipAddress ??
+        (_apiService is MockApiService ? '192.168.1.1' : null);
+    final token =
+        _authService?.sysauth ??
+        (_apiService is MockApiService ? 'mock_sysauth' : null);
+    final useHttps = router?.useHttps ?? false;
+
+    if (_apiService == null || ip == null || token == null) {
+      return const BandwidthThrottlingPrerequisites.failed();
+    }
+
+    try {
+      final prereqs = await _apiService!.checkBandwidthThrottlingPrerequisites(
+        ip,
+        token,
+        useHttps,
+      );
+      _throttlingPrereqsByRouter[rKey] = prereqs;
+      return prereqs;
+    } catch (e) {
+      Logger.warning('checkBandwidthThrottlingPrerequisites error: $e');
+      return const BandwidthThrottlingPrerequisites.failed();
+    }
+  }
+
+  /// Installs the missing bandwidth throttling packages on the active router.
+  ///
+  /// Follows the same pattern as [BandwidthMonitorController.installNlbwmonPackage]:
+  /// - Protected by a [RouterScopedOperationQueue] lock.
+  /// - Automatically updates package lists once if the local index is stale.
+  /// - Attempts `tc-tiny` first; falls back to `tc` for legacy OpenWrt 19.07 `opkg`.
+  /// - After `tc` succeeds, re-probes and installs `kmod-sched-core` or
+  ///   `kmod-sched-act-police` if still missing.
+  /// - Clears [_throttlingPrereqsByRouter] and calls [redetectCapabilities] on success.
+  ///
+  /// Returns the [RpcResult] of the final install step (or update if that failed).
+  Future<RpcResult<String>> installBandwidthThrottlingPackages({
+    String? routerId,
+    VoidCallback? onUpdatingPackageLists,
+    VoidCallback? onInstallingPackage,
+    @visibleForTesting
+    Future<RpcResult<String>> Function(String pkg)? packageInstallerOverride,
+    @visibleForTesting
+    Future<RpcResult<String>> Function()? packageListUpdaterOverride,
+  }) async {
+    final rKey = _getEffectiveSpeedLimitRouterKey(routerId);
+
+    if (reviewerModeEnabled) {
+      _throttlingPrereqsByRouter[rKey] =
+          const BandwidthThrottlingPrerequisites.allCapable();
+      return RpcResult.success('');
+    }
+
+    Future<RpcResult<String>> runInstall(String pkgName) {
+      if (packageInstallerOverride != null) {
+        return packageInstallerOverride(pkgName);
+      }
+      return installPackage(pkgName);
+    }
+
+    Future<RpcResult<String>> runUpdate() {
+      if (packageListUpdaterOverride != null) {
+        return packageListUpdaterOverride();
+      }
+      return updatePackageLists();
+    }
+
+    bool isFatalError(RpcResult<String> res) {
+      return res.isInsufficientStorage ||
+          res.isMemoryExhausted ||
+          res.isPermissionDenied ||
+          (res.errorMessage ?? '').toLowerCase().contains(
+            'read-only file system',
+          );
+    }
+
+    return await RouterScopedOperationQueue.instance
+        .runLocked<RpcResult<String>>(
+          routerId: rKey,
+          domain: '*',
+          timeout: const Duration(seconds: 15),
+          action: () async {
+            // Step 1: Probe current state to determine what to install
+            final prereqs = await checkBandwidthThrottlingPrerequisites(
+              routerId: routerId,
+              forceRefresh: packageInstallerOverride == null,
+            );
+
+            if (prereqs.probeFailed && packageInstallerOverride == null) {
+              return RpcResult.failed(
+                'Unable to verify router package state before installation.',
+              );
+            }
+
+            if (!prereqs.probeFailed && !prereqs.hasMissingRequiredPackages) {
+              return RpcResult.success('');
+            }
+
+            final primaryPkg = prereqs.probeFailed
+                ? 'tc-tiny'
+                : prereqs.primaryPackageToInstall;
+            onInstallingPackage?.call();
+            var res = await runInstall(primaryPkg);
+
+            // If stale package index, update and retry once
+            if (!res.isSuccess &&
+                !isFatalError(res) &&
+                res.isMissingPackageIndex) {
+              onUpdatingPackageLists?.call();
+              final updateRes = await runUpdate();
+              if (!updateRes.isSuccess) return updateRes;
+              onInstallingPackage?.call();
+              res = await runInstall(primaryPkg);
+            }
+
+            // Legacy 19.07 fallback: if 'tc-tiny' unknown, try 'tc'
+            if (!res.isSuccess &&
+                !isFatalError(res) &&
+                primaryPkg == 'tc-tiny' &&
+                res.isMissingPackageIndex) {
+              onInstallingPackage?.call();
+              res = await runInstall('tc');
+            }
+
+            if (!res.isSuccess) return res;
+
+            // Step 2: Re-probe and install remaining missing modules if needed
+            if (packageInstallerOverride == null) {
+              final postInstallPrereqs =
+                  await checkBandwidthThrottlingPrerequisites(
+                    routerId: routerId,
+                    forceRefresh: true,
+                  );
+
+              if (!postInstallPrereqs.probeFailed) {
+                if (!postInstallPrereqs.schedModulesAvailable) {
+                  onInstallingPackage?.call();
+                  final schedRes = await runInstall('kmod-sched-core');
+                  if (!schedRes.isSuccess) return schedRes;
+                }
+
+                if (!postInstallPrereqs.nftAvailable &&
+                    !postInstallPrereqs.actPoliceAvailable) {
+                  onInstallingPackage?.call();
+                  final policeRes = await runInstall('kmod-sched-act-police');
+                  if (!policeRes.isSuccess) return policeRes;
+                }
+              }
+            }
+
+            // Refresh capabilities and update prereq cache
+            _throttlingPrereqsByRouter.remove(rKey);
+            try {
+              await redetectCapabilities();
+            } catch (_) {}
+            if (packageInstallerOverride == null) {
+              await checkBandwidthThrottlingPrerequisites(
+                routerId: routerId,
+                forceRefresh: true,
+              );
+            } else {
+              _throttlingPrereqsByRouter[rKey] =
+                  const BandwidthThrottlingPrerequisites.allCapable();
+            }
+            notifyListeners();
+
+            return res;
+          },
+        );
+  }
+
+  Future<RpcResult<String>> _applyLimitsListForRouter(
+    List<ClientSpeedLimit> allLimits, {
+    BuildContext? context,
+  }) async {
+    final router = selectedRouter;
+    final ip =
+        router?.ipAddress ??
         (reviewerModeEnabled || _apiService is MockApiService
             ? '192.168.1.1'
             : null);
@@ -3460,10 +3830,10 @@ class AppState extends ChangeNotifier {
         (reviewerModeEnabled || _apiService is MockApiService
             ? RouterCapabilities.mock()
             : null);
-    final useHttps = _routerService?.selectedRouter?.useHttps ?? false;
+    final useHttps = router?.useHttps ?? false;
 
     if (_apiService != null && ip != null && token != null && caps != null) {
-      final success = await _apiService!.applyClientSpeedLimits(
+      return await _apiService!.applyClientSpeedLimitsDetailed(
         ip,
         token,
         useHttps,
@@ -3471,12 +3841,79 @@ class AppState extends ChangeNotifier {
         capabilities: caps,
         context: context,
       );
+    }
+    return RpcResult.success('');
+  }
 
-      if (!success) {
-        return false;
-      }
+  /// Re-applies currently configured speed limits on the active router (if any).
+  ///
+  /// Used after installing missing QoS packages (`tc-tiny`) or disabling
+  /// firewall flow offloading so existing rules immediately take effect.
+  Future<bool> reapplyClientSpeedLimits({
+    String? routerId,
+    BuildContext? context,
+  }) async {
+    final rKey = _getEffectiveSpeedLimitRouterKey(routerId);
+    final activeLimits = getActiveSpeedLimitsForRouter(routerId: rKey);
+    if (activeLimits.isEmpty) return true;
+
+    final result = await _applyLimitsListForRouter(
+      activeLimits,
+      context: context,
+    );
+    if (!result.isSuccess) {
+      lastSpeedLimitError =
+          (result.errorMessage != null &&
+              result.errorMessage!.trim().isNotEmpty)
+          ? result.errorMessage
+          : result.userFriendlyActionError;
+      return false;
+    }
+    lastSpeedLimitError = null;
+    return true;
+  }
+
+  Future<bool> setClientSpeedLimit({
+    required ClientSpeedLimit speedLimit,
+    String? routerId,
+    BuildContext? context,
+  }) async {
+    final rKey = _getEffectiveSpeedLimitRouterKey(routerId);
+    final normMac = ClientNamingHelper.normalizeMac(speedLimit.targetMac);
+    final normalizedLimit = speedLimit.copyWith(targetMac: normMac);
+
+    if (!_speedLimitsByRouter.containsKey(rKey)) {
+      _speedLimitsByRouter[rKey] = {};
     }
 
+    // Snapshot previous entry for rollback on API failure
+    final previousEntry = _speedLimitsByRouter[rKey]![normMac];
+
+    if (normalizedLimit.isEffectivelyRestricted) {
+      _speedLimitsByRouter[rKey]![normMac] = normalizedLimit;
+    } else {
+      _speedLimitsByRouter[rKey]!.remove(normMac);
+    }
+
+    final allLimits = _speedLimitsByRouter[rKey]!.values.toList();
+    final result = await _applyLimitsListForRouter(allLimits, context: context);
+
+    if (!result.isSuccess) {
+      // Rollback in-memory state to avoid phantom 'Throttled' entries
+      if (previousEntry != null) {
+        _speedLimitsByRouter[rKey]![normMac] = previousEntry;
+      } else {
+        _speedLimitsByRouter[rKey]!.remove(normMac);
+      }
+      lastSpeedLimitError =
+          (result.errorMessage != null &&
+              result.errorMessage!.trim().isNotEmpty)
+          ? result.errorMessage
+          : result.userFriendlyActionError;
+      return false;
+    }
+
+    lastSpeedLimitError = null;
     await _persistSpeedLimitsForRouter(rKey);
     notifyListeners();
     return true;
@@ -3495,41 +3932,27 @@ class AppState extends ChangeNotifier {
       return true;
     }
 
+    // Snapshot for rollback on API failure
+    final previousEntry = _speedLimitsByRouter[rKey]![normMac];
+
     _speedLimitsByRouter[rKey]!.remove(normMac);
     final allLimits = _speedLimitsByRouter[rKey]!.values.toList();
+    final result = await _applyLimitsListForRouter(allLimits, context: context);
 
-    final ip =
-        _routerService?.selectedRouter?.ipAddress ??
-        (reviewerModeEnabled || _apiService is MockApiService
-            ? '192.168.1.1'
-            : null);
-    final token =
-        _authService?.sysauth ??
-        (reviewerModeEnabled || _apiService is MockApiService
-            ? 'mock_sysauth'
-            : null);
-    final caps =
-        capabilities ??
-        (reviewerModeEnabled || _apiService is MockApiService
-            ? RouterCapabilities.mock()
-            : null);
-    final useHttps = _routerService?.selectedRouter?.useHttps ?? false;
-
-    if (_apiService != null && ip != null && token != null && caps != null) {
-      final success = await _apiService!.applyClientSpeedLimits(
-        ip,
-        token,
-        useHttps,
-        limits: allLimits,
-        capabilities: caps,
-        context: context,
-      );
-
-      if (!success) {
-        return false;
+    if (!result.isSuccess) {
+      // Rollback: restore the removed entry to avoid phantom 'Unrestricted' state
+      if (previousEntry != null) {
+        _speedLimitsByRouter[rKey]![normMac] = previousEntry;
       }
+      lastSpeedLimitError =
+          (result.errorMessage != null &&
+              result.errorMessage!.trim().isNotEmpty)
+          ? result.errorMessage
+          : result.userFriendlyActionError;
+      return false;
     }
 
+    lastSpeedLimitError = null;
     await _persistSpeedLimitsForRouter(rKey);
     notifyListeners();
     return true;

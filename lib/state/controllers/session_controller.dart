@@ -897,11 +897,17 @@ class SessionController {
               await updateRouter(router);
             }
           }
-          _startThroughputTimer();
           _setLoadingState(false);
           _notifyListeners();
-          // Trigger dashboard data fetching asynchronously so UI transitions immediately to MainScreen
-          unawaited(_fetchDashboardData());
+          // Trigger dashboard data fetching asynchronously so UI transitions immediately to MainScreen,
+          // and start periodic throughput polling only once the initial fetch settles.
+          unawaited(
+            _fetchDashboardData().whenComplete(() {
+              if (_authService?.isAuthenticated == true) {
+                _startThroughputTimer();
+              }
+            }),
+          );
         } else if (actualUseHttps != useHttps && _routerService != null) {
           final router = _routerService!.selectedRouter;
           if (router != null) {

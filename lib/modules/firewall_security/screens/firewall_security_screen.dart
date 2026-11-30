@@ -48,6 +48,15 @@ class _FirewallSecurityScreenState
       (_stagedSoftwareFlowOffload != null ? 1 : 0) +
       (_stagedHardwareFlowOffload != null ? 1 : 0);
 
+  @override
+  void initState() {
+    super.initState();
+    Future.microtask(() {
+      if (!mounted) return;
+      unawaited(ref.read(appStateProvider).probeFlowOffloadingRuntime());
+    });
+  }
+
   void _toggleCustomRuleState(FirewallCustomRule rule, bool newValue) {
     setState(() {
       if (newValue == rule.enabled) {
@@ -217,6 +226,9 @@ class _FirewallSecurityScreenState
     }
 
     unawaited(appState.fetchDashboardData());
+    if (isFlowOffloadStaged && flowOffloadSuccess) {
+      unawaited(appState.probeFlowOffloadingRuntime(forceRefresh: true));
+    }
 
     if (!mounted) {
       return !caughtError && failedRules.isEmpty && flowOffloadSuccess;
@@ -283,22 +295,37 @@ class _FirewallSecurityScreenState
 
   @override
   Widget build(BuildContext context) {
-    final backend = ref.watch(
-      appStateProvider.select(
-        (s) => s.capabilities?.firewallBackend ?? FirewallBackend.fw4,
-      ),
+    final capabilities = ref.watch(
+      appStateProvider.select((s) => s.capabilities),
     );
+    final backend = capabilities?.firewallBackend ?? FirewallBackend.fw4;
     final uciFirewall = ref.watch(
       appStateProvider.select((s) => s.dashboardData?['uciFirewallConfig']),
     );
     final isReviewerMode = ref.watch(
       appStateProvider.select((s) => s.reviewerModeEnabled),
     );
+    final runtimeProbe = ref.watch(
+      appStateProvider.select((s) => s.getCachedFlowOffloadingProbe()),
+    );
+    final activeThrottlingCount = ref.watch(
+      appStateProvider.select((s) => s.getActiveSpeedLimitsForRouter().length),
+    );
+    final dashboardData = ref.watch(
+      appStateProvider.select((s) => s.dashboardData),
+    );
 
     final overview = FirewallOverview.fromUciData(
       uciFirewall,
       backend: backend,
       isReviewerMode: isReviewerMode,
+    );
+    final offloadContext = FlowOffloadingContext.fromDashboardData(
+      dashboardData,
+      overview: overview,
+      capabilities: capabilities,
+      activeThrottlingCount: activeThrottlingCount,
+      runtimeProbe: runtimeProbe,
     );
 
     final l10n = AppLocalizations.of(context);
@@ -388,7 +415,11 @@ class _FirewallSecurityScreenState
                       Icons.speed_rounded,
                     ),
                     const SizedBox(height: 8),
-                    _buildFlowOffloadingCard(context, overview.defaultPolicy),
+                    _buildFlowOffloadingCard(
+                      context,
+                      overview.defaultPolicy,
+                      offloadContext,
+                    ),
                     const SizedBox(height: 16),
                     _buildSectionHeader(
                       context,
@@ -789,6 +820,7 @@ class _FirewallSecurityScreenState
   Widget _buildFlowOffloadingCard(
     BuildContext context,
     FirewallDefaultPolicy def,
+    FlowOffloadingContext offloadContext,
   ) {
     final l10n = AppLocalizations.of(context);
     final theme = Theme.of(context);
@@ -838,7 +870,7 @@ class _FirewallSecurityScreenState
                       const SizedBox(height: 4),
                       Text(
                         l10n?.firewallSoftwareOffloadingSubtitle ??
-                            'Software-based packet offloading for routing/NAT. Reduces CPU load and boosts throughput, but bypasses SQM shaping.',
+                            'Software fast-path for forwarded TCP/UDP routing and NAT. Reduces CPU load on heavy traffic, though it bypasses netfilter firewall/QoS hooks and may interfere with SQM shaping.',
                         style: theme.textTheme.bodySmall?.copyWith(
                           color: theme.colorScheme.onSurfaceVariant,
                           height: 1.35,
@@ -886,7 +918,7 @@ class _FirewallSecurityScreenState
                         const SizedBox(height: 4),
                         Text(
                           l10n?.firewallHardwareOffloadingSubtitle ??
-                              'Requires chipset hardware NAT support. Only active when Software Flow Offloading is enabled.',
+                              'Offloads eligible flows to chipset hardware routing/NAT engines, bypassing Linux netfilter and tc. Only active when Software Flow Offloading is enabled.',
                           style: theme.textTheme.bodySmall?.copyWith(
                             color: theme.colorScheme.onSurfaceVariant,
                             height: 1.35,
@@ -905,43 +937,254 @@ class _FirewallSecurityScreenState
                 ],
               ),
             ),
+            const SizedBox(height: 12),
+            _buildHardwareStatusNote(context, offloadContext),
             if (hasAnyOffload) ...[
-              const SizedBox(height: 16),
-              Container(
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: Colors.amber.shade900.withValues(alpha: 0.1),
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(
-                    color: Colors.amber.shade700.withValues(alpha: 0.3),
-                  ),
-                ),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Icon(
-                      Icons.warning_amber_rounded,
-                      color: Colors.amber.shade800,
-                      size: 20,
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Text(
-                        l10n?.firewallFlowOffloadingSqmWarning ??
-                            'Flow offloading bypasses Traffic Control (tc). When enabled, SQM (Smart Queue Management) cannot shape forwarded traffic or mitigate bufferbloat.',
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: Colors.amber.shade900,
-                          height: 1.4,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
+              const SizedBox(height: 12),
+              _buildOffloadImpactBanner(
+                context,
+                offloadContext,
+                isHardware: currentHardware,
+              ),
+            ] else if (offloadContext.residualHwBoundFlows > 0) ...[
+              const SizedBox(height: 12),
+              _buildResidualFlowsNotice(
+                context,
+                offloadContext.residualHwBoundFlows,
               ),
             ],
           ],
         ),
+      ),
+    );
+  }
+
+  Widget _buildHardwareStatusNote(
+    BuildContext context,
+    FlowOffloadingContext offloadContext,
+  ) {
+    final l10n = AppLocalizations.of(context);
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+
+    IconData icon;
+    Color iconColor;
+    Color bgColor;
+    Color borderColor;
+    String text;
+
+    switch (offloadContext.hwSupport) {
+      case HardwareOffloadSupport.supportedFull:
+        icon = Icons.check_circle_outline_rounded;
+        iconColor = isDark ? Colors.green.shade300 : Colors.green.shade800;
+        bgColor = iconColor.withValues(alpha: 0.08);
+        borderColor = iconColor.withValues(alpha: 0.28);
+        text =
+            l10n?.firewallHwOffloadSupportedFull ??
+            'Hardware offload supported by chipset.';
+      case HardwareOffloadSupport.supportedWiredOnly:
+        icon = Icons.info_outline_rounded;
+        iconColor = isDark ? Colors.lightBlue.shade300 : Colors.blue.shade800;
+        bgColor = iconColor.withValues(alpha: 0.08);
+        borderColor = iconColor.withValues(alpha: 0.28);
+        final parts = <String>[
+          l10n?.firewallHwOffloadSupportedWiredOnly ??
+              'Hardware offload supported on wired Ethernet ports only.',
+        ];
+        if (offloadContext.hasWireless) {
+          if (offloadContext.wedEnabled == false) {
+            parts.add(
+              l10n?.firewallHwOffloadWedDisabledReason ??
+                  'Wi-Fi stays on software path (MediaTek WED is disabled).',
+            );
+          } else {
+            parts.add(
+              l10n?.firewallHwOffloadWifiSwFallbackReason ??
+                  'Wi-Fi interfaces stay on software path.',
+            );
+          }
+        }
+        if (offloadContext.hasTunnelInterfaces &&
+            offloadContext.tunnelInterfaces.isNotEmpty) {
+          final ifaces = offloadContext.tunnelInterfaces.join(', ');
+          parts.add(
+            l10n?.firewallHwOffloadTunnelSwFallbackReason(ifaces) ??
+                'VPN/tunnel traffic ($ifaces) stays on software path.',
+          );
+        }
+        text = parts.join(' ');
+      case HardwareOffloadSupport.unsupported:
+        icon = Icons.info_outline_rounded;
+        iconColor = isDark ? Colors.amber.shade300 : Colors.amber.shade900;
+        bgColor = iconColor.withValues(alpha: 0.09);
+        borderColor = iconColor.withValues(alpha: 0.28);
+        text =
+            l10n?.firewallHwOffloadUnsupported ??
+            'No chipset hardware offload engine detected; flows remain in software offloading if enabled.';
+      case HardwareOffloadSupport.unknown:
+        icon = Icons.help_outline_rounded;
+        iconColor = theme.colorScheme.onSurfaceVariant;
+        bgColor = theme.colorScheme.surfaceContainerHighest.withValues(
+          alpha: 0.45,
+        );
+        borderColor = theme.colorScheme.outlineVariant.withValues(alpha: 0.5);
+        text =
+            l10n?.firewallHwOffloadUnknown ??
+            'Hardware offload support unverified (chipset probe restricted by router RPC ACLs).';
+    }
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: bgColor,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: borderColor),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(icon, color: iconColor, size: 18),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              text,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.onSurface.withValues(alpha: 0.9),
+                height: 1.35,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildOffloadImpactBanner(
+    BuildContext context,
+    FlowOffloadingContext offloadContext, {
+    required bool isHardware,
+  }) {
+    final l10n = AppLocalizations.of(context);
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final accent = isDark ? Colors.amber.shade300 : Colors.amber.shade900;
+
+    final header = isHardware
+        ? (l10n?.firewallOffloadImpactHwHeader ??
+              'Hardware flow offloading bypasses Linux netfilter and Traffic Control (tc) for offloaded wired flows:')
+        : (l10n?.firewallOffloadImpactSwHeader ??
+              'Software flow offloading skips netfilter forward/QoS hooks and bridge shaping (not fully compatible with QoS/SQM):');
+
+    final bullets = <String>[];
+    if (offloadContext.sqmInstalled) {
+      bullets.add(
+        isHardware
+            ? (l10n?.firewallFlowOffloadingSqmWarning ??
+                  'SQM shaping cannot control hardware-offloaded traffic or mitigate bufferbloat.')
+            : (l10n?.firewallOffloadImpactSqmSw ??
+                  'SQM/QoS features relying on netfilter marks or Diffserv rules may be bypassed.'),
+      );
+    }
+    if (offloadContext.throttlingInstalled) {
+      bullets.add(
+        isHardware
+            ? (l10n?.firewallOffloadImpactThrottlingHw ??
+                  'Per-client Bandwidth Throttling (yala-qos) is bypassed for hardware-offloaded flows.')
+            : (l10n?.firewallOffloadImpactThrottlingSw ??
+                  'Per-client download limits on bridged traffic may be bypassed.'),
+      );
+    }
+    if (offloadContext.nlbwmonInstalled) {
+      bullets.add(
+        l10n?.firewallOffloadImpactNlbwmon ??
+            'Bandwidth statistics (nlbwmon) may undercount offloaded flows because conntrack counters are skipped.',
+      );
+    }
+    if (bullets.isEmpty) {
+      bullets.add(
+        isHardware
+            ? (l10n?.firewallOffloadImpactGenericHw ??
+                  'Forwarded TCP/UDP flows skip iptables/nftables rules and tc queues after offload.')
+            : (l10n?.firewallOffloadImpactGenericSw ??
+                  'Forwarded TCP/UDP flows skip netfilter forward/mangle chains once offloaded.'),
+      );
+    }
+
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: accent.withValues(alpha: 0.1),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: accent.withValues(alpha: 0.35)),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(Icons.warning_amber_rounded, color: accent, size: 20),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  header,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: accent,
+                    fontWeight: FontWeight.w600,
+                    height: 1.35,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                for (final b in bullets)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 3),
+                    child: Text(
+                      '• $b',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        fontSize: 12,
+                        color: theme.colorScheme.onSurface.withValues(
+                          alpha: 0.9,
+                        ),
+                        height: 1.35,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildResidualFlowsNotice(BuildContext context, int count) {
+    final l10n = AppLocalizations.of(context);
+    final theme = Theme.of(context);
+    final accent = theme.colorScheme.primary;
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: accent.withValues(alpha: 0.08),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: accent.withValues(alpha: 0.25)),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(Icons.sync_alt_rounded, color: accent, size: 18),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              l10n?.firewallOffloadResidualFlowsNotice(count) ??
+                  'Offloading is disabled for new connections, but $count existing flow(s) remain hardware-bound until they close or idle out.',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.onSurface.withValues(alpha: 0.9),
+                height: 1.35,
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }

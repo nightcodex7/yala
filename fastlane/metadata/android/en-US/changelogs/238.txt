@@ -1,0 +1,7 @@
+What's new in v2.8.14:
+• Throttled startup RPCs & initial fetch bursts to prevent router crashes (GL.iNet, OpenWrt 18.06/19.07+)
+• Added LAN router discovery & OpenWrt 18.06/19.07 auth/HTTPS redirect fallback
+• Fixed wired traffic monitoring in Bandwidth Monitor
+• Now, update all or non-core packages in Package Manager.
+• Upgraded SSH console & Firewall rules
+• Fixed multi-sensor thermal parsing & hwmon detection

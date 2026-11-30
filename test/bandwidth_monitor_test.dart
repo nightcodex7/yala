@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:yet_another_luci_app/design/luci_theme.dart';
 import 'package:yet_another_luci_app/l10n/app_localizations.dart';
 import 'package:yet_another_luci_app/main.dart';
 import 'package:yet_another_luci_app/models/client.dart';
@@ -552,6 +553,359 @@ void main() {
         // Verify connection badge pills are removed
         expect(find.text('Connected'), findsNothing);
         expect(find.text('Not Connected'), findsNothing);
+      },
+    );
+  });
+
+  group('NlbwmonConfig & NlbwmonPeriodOption Tests', () {
+    test('Parses UCI nlbwmon config and resolves monthly billing cycles', () {
+      final cfg = NlbwmonConfig.fromUciResponse([
+        0,
+        {
+          'values': {
+            'cfg01': {
+              '.type': 'nlbwmon',
+              'database_interval': '15',
+              'commit_interval': '12h',
+              'refresh_interval': '30s',
+              'database_generations': '10',
+            },
+          },
+        },
+      ]);
+
+      expect(cfg.databaseInterval, equals('15'));
+      expect(cfg.commitInterval, equals('12h'));
+      expect(cfg.describeCycleSchedule(), equals('Monthly (Day 15)'));
+      expect(
+        cfg.resolveCurrentCycleStart(DateTime.utc(2026, 1, 10)),
+        equals(DateTime.utc(2025, 12, 15)),
+      );
+      expect(
+        cfg.resolveNextCycleStart(DateTime.utc(2026, 1, 10)),
+        equals(DateTime.utc(2026, 1, 15)),
+      );
+      expect(
+        cfg.resolveCurrentCycleStart(DateTime.utc(2026, 11, 29)),
+        equals(DateTime.utc(2026, 11, 15)),
+      );
+    });
+
+    test(
+      'buildPeriodOptions deduplicates active period and computes exact ranges',
+      () {
+        const cfg = NlbwmonConfig(databaseInterval: '1', commitInterval: '24h');
+        final options = NlbwmonPeriodOption.buildPeriodOptions(
+          rawPeriods: const ['2026-10-01', '2026-11-01'],
+          config: cfg,
+          referenceDate: DateTime.utc(2026, 11, 29),
+        );
+
+        expect(options.length, equals(2));
+        expect(options[0].isCurrent, isTrue);
+        expect(options[0].queryPeriod, isNull);
+        expect(options[0].periodKey, equals('2026-11-01'));
+        expect(options[0].formattedDateRange, equals('Nov 1 – 29, 2026'));
+        expect(options[0].dayCount, equals(29));
+
+        expect(options[1].isCurrent, isFalse);
+        expect(options[1].queryPeriod, equals('2026-10-01'));
+        expect(options[1].formattedDateRange, equals('Oct 1 – 31, 2026'));
+        expect(options[1].dayCount, equals(31));
+      },
+    );
+
+    test(
+      'buildPeriodOptions synthesizes active cycle when uncommitted or empty',
+      () {
+        const cfg = NlbwmonConfig(databaseInterval: '1');
+        final uncommitted = NlbwmonPeriodOption.buildPeriodOptions(
+          rawPeriods: const ['2026-10-01'],
+          config: cfg,
+          referenceDate: DateTime.utc(2026, 11, 29),
+        );
+        expect(uncommitted.length, equals(2));
+        expect(uncommitted[0].isCurrent, isTrue);
+        expect(uncommitted[0].hasSavedSnapshot, isFalse);
+        expect(uncommitted[0].formattedDateRange, equals('Nov 1 – 29, 2026'));
+        expect(uncommitted[1].queryPeriod, equals('2026-10-01'));
+        expect(uncommitted[1].formattedDateRange, equals('Oct 1 – 31, 2026'));
+
+        final emptyOpts = NlbwmonPeriodOption.buildPeriodOptions(
+          rawPeriods: const [],
+          config: cfg,
+          referenceDate: DateTime.utc(2026, 11, 29),
+        );
+        expect(emptyOpts.length, equals(1));
+        expect(emptyOpts[0].isCurrent, isTrue);
+        expect(emptyOpts[0].formattedDateRange, equals('Nov 1 – 29, 2026'));
+      },
+    );
+
+    test(
+      'NlbwmonReport.aggregatedByMac merges multi-row protocol & family rows cleanly',
+      () {
+        final report = NlbwmonReport.fromJson({
+          'columns': [
+            'family',
+            'mac',
+            'ip',
+            'conns',
+            'rx_bytes',
+            'rx_pkts',
+            'tx_bytes',
+            'tx_pkts',
+            'layer7',
+          ],
+          'data': [
+            [
+              4,
+              'aa:bb:cc:dd:ee:01',
+              '10.0.0.10',
+              20,
+              4000,
+              40,
+              1000,
+              10,
+              'HTTPS',
+            ],
+            [6, 'AA:BB:CC:DD:EE:01', 'fd00::10', 5, 1000, 10, 500, 5, 'QUIC'],
+          ],
+        });
+
+        final merged = report.aggregatedByMac;
+        expect(merged.length, equals(1));
+        expect(merged.first.mac, equals('AA:BB:CC:DD:EE:01'));
+        expect(merged.first.ip, equals('10.0.0.10'));
+        expect(merged.first.conns, equals(25));
+        expect(merged.first.rxBytes, equals(5000));
+        expect(merged.first.txBytes, equals(1500));
+        expect(merged.first.layer7, equals('HTTPS'));
+      },
+    );
+  });
+
+  group('BandwidthMonitorController Granular & Period Isolation Tests', () {
+    test(
+      'Switching to archived period keeps Live Devices baseline intact and excludes live-only session clients',
+      () async {
+        final mockApi = MockApiService();
+        final appState = AppState.instance;
+        addTearDown(() => appState.clients = const []);
+
+        appState.clients = [
+          Client(
+            ipAddress: '192.168.1.99',
+            macAddress: 'FF:EE:DD:CC:BB:99',
+            hostname: 'LiveOnlyGuest',
+            isConnected: true,
+            connectionType: ConnectionType.wireless,
+            txBytes: 9999999,
+            rxBytes: 1111111,
+          ),
+        ];
+
+        final container = ProviderContainer(
+          overrides: [
+            appStateProvider.overrideWith((ref) => appState),
+            bandwidthMonitorProvider.overrideWith((ref) {
+              return BandwidthMonitorController(
+                ref,
+                apiService: mockApi,
+                autoStart: false,
+              );
+            }),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        final controller = container.read(bandwidthMonitorProvider.notifier);
+        await controller.refreshData();
+
+        var state = container.read(bandwidthMonitorProvider);
+        expect(state.nlbwmonConfig?.databaseInterval, equals('1'));
+        expect(
+          state.usageStats.any((u) => u.mac == 'FF:EE:DD:CC:BB:99'),
+          isTrue,
+        );
+        final liveReport = state.nlbwmonReport;
+        expect(liveReport, isNotNull);
+
+        final periods = await mockApi.fetchNlbwmonPeriods(
+          '192.168.1.1',
+          't',
+          false,
+        );
+        final archivedPeriod = periods.last;
+        await controller.setSelectedPeriod(archivedPeriod);
+
+        state = container.read(bandwidthMonitorProvider);
+        expect(state.selectedPeriod, equals(archivedPeriod));
+        // Live Devices baseline remains pinned to live cycle.
+        expect(identical(state.nlbwmonReport, liveReport), isTrue);
+        // Archived month does not mix in non-nlbwmon live wireless counters.
+        expect(
+          state.usageStats.any((u) => u.mac == 'FF:EE:DD:CC:BB:99'),
+          isFalse,
+        );
+        expect(state.usagePeriodSummary.ipv6Bytes, greaterThan(0));
+        expect(state.filteredAndSortedProtocols, isNotEmpty);
+
+        // Switching back to active cycle restores live session clients cleanly.
+        await controller.setSelectedPeriod(null);
+        state = container.read(bandwidthMonitorProvider);
+        expect(state.selectedPeriod, isNull);
+        expect(
+          state.usageStats.any((u) => u.mac == 'FF:EE:DD:CC:BB:99'),
+          isTrue,
+        );
+      },
+    );
+  });
+
+  group('BandwidthMonitorScreen Usage Stats Granular & Period UX Tests', () {
+    testWidgets(
+      'Renders unambiguous date ranges, period picker sheet, granular device/protocol views, search, sort, and 360dp portrait scale without overflow',
+      (tester) async {
+        tester.view.physicalSize = const Size(360, 640);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final mockApi = MockApiService();
+        final appState = AppState.instance;
+        addTearDown(() => appState.clients = const []);
+        appState.clients = [
+          Client(
+            ipAddress: '192.168.1.101',
+            macAddress: 'AA:BB:CC:DD:EE:01',
+            hostname: 'WorkStation',
+            isConnected: true,
+          ),
+          Client(
+            ipAddress: '192.168.1.102',
+            macAddress: 'AA:BB:CC:DD:EE:02',
+            hostname: 'MediaBox',
+            isConnected: false,
+          ),
+        ];
+
+        late BandwidthMonitorController controller;
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              appStateProvider.overrideWith((ref) => appState),
+              bandwidthMonitorProvider.overrideWith((ref) {
+                controller = BandwidthMonitorController(
+                  ref,
+                  apiService: mockApi,
+                  autoStart: false,
+                );
+                return controller;
+              }),
+            ],
+            child: MaterialApp(
+              theme: LuciTheme.buildDarkTheme(),
+              localizationsDelegates: AppLocalizations.localizationsDelegates,
+              supportedLocales: AppLocalizations.supportedLocales,
+              home: const MediaQuery(
+                data: MediaQueryData(
+                  size: Size(360, 640),
+                  textScaler: TextScaler.linear(1.2),
+                ),
+                child: BandwidthMonitorScreen(),
+              ),
+            ),
+          ),
+        );
+
+        await controller.refreshData();
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+
+        await tester.tap(find.text('Usage Stats'));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+
+        // Vague literal 'Current Period' and verbose daemon jargon are gone;
+        // concrete date range, LIVE badge, and clean reset line show instead.
+        expect(find.text('Current Period'), findsNothing);
+        expect(find.textContaining('Live counters'), findsNothing);
+        expect(find.textContaining('Auto-saves'), findsNothing);
+        expect(find.textContaining('+1 IP'), findsNothing);
+        expect(find.textContaining('• Resets '), findsOneWidget);
+        expect(find.text('LIVE'), findsOneWidget);
+        expect(
+          find.byKey(const Key('usage_period_selector_button')),
+          findsOneWidget,
+        );
+
+        // Step to older archived period via chevron button.
+        await tester.tap(find.byKey(const Key('usage_period_prev_button')));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(find.text('ARCHIVED'), findsOneWidget);
+        expect(find.textContaining('Saved archive ('), findsOneWidget);
+
+        // Open bottom-sheet period picker and return to Live cycle.
+        await tester.tap(find.byKey(const Key('usage_period_selector_button')));
+        await tester.pumpAndSettle();
+        expect(find.text('Accounting Period'), findsOneWidget);
+        expect(find.textContaining('Real-time daemon memory'), findsNothing);
+        expect(find.textContaining('DB auto-save'), findsNothing);
+        expect(find.text('LIVE'), findsAtLeastNWidgets(1));
+        await tester.tap(find.text('LIVE').first);
+        await tester.pumpAndSettle();
+        expect(find.text('LIVE'), findsOneWidget);
+
+        final usageScrollable = find.descendant(
+          of: find.byKey(const PageStorageKey('usage_stats_tab')),
+          matching: find.byWidgetPredicate(
+            (w) => w is Scrollable && w.axis == Axis.vertical,
+          ),
+        );
+
+        Future<void> scrollCenter(Finder target, double delta) async {
+          await tester.scrollUntilVisible(
+            target,
+            delta,
+            scrollable: usageScrollable,
+          );
+          final verticalScroll = tester.state<ScrollableState>(usageScrollable);
+          await verticalScroll.position.ensureVisible(
+            tester.renderObject(target),
+            alignment: 0.5,
+          );
+          await tester.pumpAndSettle();
+        }
+
+        // Scroll to WorkStation and tap to expand per-device Layer-7 + IPv4/IPv6 drilldown.
+        await scrollCenter(find.text('WorkStation'), 120.0);
+        await tester.tap(find.text('WorkStation'));
+        await tester.pumpAndSettle();
+        expect(find.text('Top Protocols'), findsOneWidget);
+        expect(find.text('IPs: 192.168.1.101 • fd00::101'), findsOneWidget);
+
+        // Toggle to By Protocol view and filter with search input.
+        await scrollCenter(find.text('By Protocol'), -120.0);
+        await tester.tap(find.text('By Protocol'));
+        await tester.pumpAndSettle();
+        expect(find.text('Application & Protocol Usage'), findsOneWidget);
+        expect(find.text('HTTPS'), findsOneWidget);
+        expect(find.text('QUIC'), findsOneWidget);
+
+        await scrollCenter(find.byKey(const Key('usage_search_field')), -120.0);
+        await tester.enterText(
+          find.byKey(const Key('usage_search_field')),
+          'QUIC',
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byWidgetPredicate((w) => w is Text && w.data == 'QUIC'),
+          findsOneWidget,
+        );
+        expect(find.text('HTTPS'), findsNothing);
+        expect(tester.takeException(), isNull);
       },
     );
   });

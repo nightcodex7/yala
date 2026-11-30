@@ -586,7 +586,7 @@ class _SqmScreenState extends ConsumerState<SqmScreen> {
                       Expanded(
                         child: Text(
                           l10n?.modSqmFlowOffloadWarningBanner ??
-                              'Flow offloading is active in Firewall. Forwarded traffic will bypass SQM queue shaping.',
+                              'Flow offloading is active in Firewall. Offloaded traffic skips netfilter QoS hooks, and hardware offload bypasses SQM tc shaping completely.',
                           style: theme.textTheme.bodySmall?.copyWith(
                             color: theme.colorScheme.onErrorContainer,
                             fontWeight: FontWeight.w600,

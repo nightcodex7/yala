@@ -80,6 +80,29 @@ void main() {
       },
     );
 
+    test(
+      'LicenseRegistry includes bundled Geist fonts and native androidx.core entries',
+      () async {
+        final entries = await LicenseRegistry.licenses.toList();
+        final geistEntry = entries.firstWhere(
+          (e) =>
+              e.packages.contains('Geist') && e.packages.contains('Geist Mono'),
+        );
+        expect(
+          geistEntry.paragraphs.map((p) => p.text).join('\n'),
+          contains('SIL OPEN FONT LICENSE'),
+        );
+
+        final androidxEntry = entries.firstWhere(
+          (e) => e.packages.contains('androidx.core'),
+        );
+        expect(
+          androidxEntry.paragraphs.map((p) => p.text).join('\n'),
+          contains('Apache License'),
+        );
+      },
+    );
+
     testWidgets(
       'MoreScreen displays Settings and About tiles while License & Attribution is located under Settings',
       (tester) async {

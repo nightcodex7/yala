@@ -99,6 +99,22 @@ class DashboardController {
   String? _dashboardError;
   RouterCapabilities? _capabilities;
   Future<void>? _activeFetchFuture;
+  Future<RouterCapabilities>? _activeCapabilityProbeFuture;
+  String? _activeCapabilityProbeRouterId;
+  final Map<String, RouterCapabilities> _inMemoryProbedCapabilities = {};
+  final Set<String> _routersWithAuthoritativeFileAcls = {};
+  ({
+    String routerId,
+    DateTime capturedAt,
+    dynamic boardRes,
+    dynamic rcRes,
+    dynamic serviceRes,
+    dynamic uciNetworkRes,
+    dynamic uciFirewallRes,
+  })?
+  _freshProbePrefetch;
+  static const Duration _inMemoryProbeTtl = Duration(minutes: 5);
+  static const Duration _freshPrefetchMaxAge = Duration(seconds: 10);
   int _fetchEpoch = 0;
 
   Map<String, dynamic>? get dashboardData => _dashboardData;
@@ -137,6 +153,12 @@ class DashboardController {
     _dashboardError = null;
     _isDashboardLoading = false;
     _activeFetchFuture = null;
+    _activeCapabilityProbeFuture = null;
+    _activeCapabilityProbeRouterId = null;
+    _freshProbePrefetch = null;
+    _inMemoryProbedCapabilities.clear();
+    _routersWithAuthoritativeFileAcls.clear();
+    _sshFallbackCache.clear();
     _fetchEpoch++;
     _updateConnectionStatus(DashboardConnectionStatus.connected);
   }
@@ -164,7 +186,48 @@ class DashboardController {
 
   /// Action to re-detect capabilities for the active router
   Future<void> redetectCapabilities() async {
+    final routerId = _routerService?.selectedRouter?.id;
+    if (routerId != null) {
+      _inMemoryProbedCapabilities.remove(routerId);
+      _routersWithAuthoritativeFileAcls.remove(routerId);
+    }
+    _freshProbePrefetch = null;
     await probeRouterCapabilities(forceRefresh: true);
+  }
+
+  /// Returns true unless `session.access` explicitly populated file ACLs for the
+  /// active router and denied [command].
+  bool _canAttemptFileExec(String command) {
+    final routerId = _routerService?.selectedRouter?.id;
+    final caps = _capabilities;
+    if (routerId == null ||
+        caps == null ||
+        caps.probeFailed ||
+        !_routersWithAuthoritativeFileAcls.contains(routerId)) {
+      return true;
+    }
+    return caps.canExecCommand(command);
+  }
+
+  static bool _isUciEntryNotFound(dynamic raw) =>
+      raw is List && raw.isNotEmpty && raw[0] == 4;
+
+  static Set<String> _extractServiceKeys(
+    dynamic servicesData,
+    dynamic initScriptsData,
+  ) {
+    final keys = <String>{};
+    if (servicesData is Map) {
+      for (final k in servicesData.keys) {
+        keys.add(k.toString().toLowerCase());
+      }
+    }
+    if (initScriptsData is Map) {
+      for (final k in initScriptsData.keys) {
+        keys.add(k.toString().toLowerCase());
+      }
+    }
+    return keys;
   }
 
   /// Probe and cache actual ubus objects, methods, package manager engine, firewall backend, and network model.
@@ -186,7 +249,15 @@ class DashboardController {
     final routerId = _routerService!.selectedRouter!.id;
     final cacheKey = 'router_capabilities_$routerId';
 
-    if (!forceRefresh) {
+    if (forceRefresh) {
+      _inMemoryProbedCapabilities.remove(routerId);
+      _freshProbePrefetch = null;
+    } else {
+      if (_activeCapabilityProbeFuture != null &&
+          _activeCapabilityProbeRouterId == routerId) {
+        return _activeCapabilityProbeFuture!;
+      }
+
       try {
         final cachedJsonStr = await _secureStorageService.readValue(cacheKey);
         if (cachedJsonStr != null && cachedJsonStr.isNotEmpty) {
@@ -196,6 +267,7 @@ class DashboardController {
               cachedCaps.isRpcComplete &&
               DateTime.now().difference(cachedCaps.probedAt).inHours < 24) {
             _capabilities = cachedCaps;
+            _inMemoryProbedCapabilities[routerId] = cachedCaps;
             Logger.info('Loaded router capabilities from cache for $routerId');
             _notifyListeners();
             return _capabilities!;
@@ -204,8 +276,41 @@ class DashboardController {
       } catch (e) {
         Logger.warning('Failed to load cached router capabilities: $e');
       }
+
+      // Reuse short-lived session cache even for restricted-ACL routers (where
+      // isRpcComplete is false because /bin/sh file.exec is disallowed) so
+      // refreshes do not re-run 10+ capability probes on every request.
+      final memCached = _inMemoryProbedCapabilities[routerId];
+      if (memCached != null &&
+          !memCached.probeFailed &&
+          DateTime.now().difference(memCached.probedAt) < _inMemoryProbeTtl) {
+        _capabilities = memCached;
+        Logger.info(
+          'Loaded session router capabilities from memory cache for $routerId',
+        );
+        _notifyListeners();
+        return _capabilities!;
+      }
     }
 
+    late final Future<RouterCapabilities> probeFuture;
+    probeFuture = _probeRouterCapabilitiesInternal(routerId, cacheKey);
+    _activeCapabilityProbeFuture = probeFuture;
+    _activeCapabilityProbeRouterId = routerId;
+    try {
+      return await probeFuture;
+    } finally {
+      if (identical(_activeCapabilityProbeFuture, probeFuture)) {
+        _activeCapabilityProbeFuture = null;
+        _activeCapabilityProbeRouterId = null;
+      }
+    }
+  }
+
+  Future<RouterCapabilities> _probeRouterCapabilitiesInternal(
+    String routerId,
+    String cacheKey,
+  ) async {
     final ip = _routerService!.selectedRouter!.ipAddress;
     final String sysauth = _authService?.sysauth ?? '';
     if (sysauth.isEmpty && !_isReviewerMode) {
@@ -230,7 +335,13 @@ class DashboardController {
     bool hasOdhcpd = false;
     bool hasCron = false;
     bool hasDropbear = false;
+    bool hasAuthoritativeFileAcls = false;
     Map<String, dynamic>? probedBoardJson;
+    dynamic probedRcRaw;
+    dynamic probedServiceRaw;
+    dynamic probedUciFirewallRaw;
+    dynamic probedUciNetworkRaw;
+    dynamic probedBoardRaw;
 
     try {
       // 1. Authoritative check: OpenWrt rpcd session.access returns exact effective permissions
@@ -269,7 +380,8 @@ class DashboardController {
               }
             }
             final fileMap = data['file'];
-            if (fileMap is Map) {
+            if (fileMap is Map && fileMap.isNotEmpty) {
+              hasAuthoritativeFileAcls = true;
               for (final entry in fileMap.entries) {
                 final filePath = entry.key.toString();
                 if (entry.value is List) {
@@ -347,35 +459,59 @@ class DashboardController {
 
         // Multi-binary candidate probing for file.exec
         // Linux / OpenWrt installations whitelist different binaries in ACLs:
+        // Priority candidate: /bin/sh (full command execution capability required for speed tests and system tools)
         // Candidate 1: true
         // Candidate 2: /bin/ping (whitelisted in standard luci-mod-network)
         // Candidate 3: /sbin/ip
         try {
           var fileExecSuccess = false;
-          var fileRes = await _apiService!.call(
+
+          // 1. First probe /bin/sh (full execution capability)
+          var shRes = await _apiService!.call(
             ip,
             sysauth,
             useHttps,
             object: 'file',
             method: 'exec',
-            params: {'command': 'true'},
+            params: {
+              'command': '/bin/sh',
+              'params': ['-c', 'true'],
+            },
           );
-          if (fileRes is List && fileRes.isNotEmpty && fileRes[0] == 0) {
+          if (shRes is List && shRes.isNotEmpty && shRes[0] == 0) {
             fileExecSuccess = true;
+            filePermissions['/bin/sh'] = ['exec'];
           } else {
-            fileRes = await _apiService!.call(
+            shRes = await _apiService!.call(
               ip,
               sysauth,
               useHttps,
               object: 'file',
               method: 'exec',
               params: {
-                'command': '/bin/ping',
-                'params': ['-c', '1', '127.0.0.1'],
+                'command': '/bin/sh',
+                'args': ['-c', 'true'],
               },
+            );
+            if (shRes is List && shRes.isNotEmpty && shRes[0] == 0) {
+              fileExecSuccess = true;
+              filePermissions['/bin/sh'] = ['exec'];
+            }
+          }
+
+          // 2. If /bin/sh is not permitted, test restricted binaries for individual command permissions
+          if (!filePermissions.containsKey('/bin/sh')) {
+            var fileRes = await _apiService!.call(
+              ip,
+              sysauth,
+              useHttps,
+              object: 'file',
+              method: 'exec',
+              params: {'command': 'true'},
             );
             if (fileRes is List && fileRes.isNotEmpty && fileRes[0] == 0) {
               fileExecSuccess = true;
+              filePermissions['true'] = ['exec'];
             } else {
               fileRes = await _apiService!.call(
                 ip,
@@ -383,10 +519,27 @@ class DashboardController {
                 useHttps,
                 object: 'file',
                 method: 'exec',
-                params: {'command': '/sbin/ip'},
+                params: {
+                  'command': '/bin/ping',
+                  'params': ['-c', '1', '127.0.0.1'],
+                },
               );
               if (fileRes is List && fileRes.isNotEmpty && fileRes[0] == 0) {
                 fileExecSuccess = true;
+                filePermissions['/bin/ping'] = ['exec'];
+              } else {
+                fileRes = await _apiService!.call(
+                  ip,
+                  sysauth,
+                  useHttps,
+                  object: 'file',
+                  method: 'exec',
+                  params: {'command': '/sbin/ip'},
+                );
+                if (fileRes is List && fileRes.isNotEmpty && fileRes[0] == 0) {
+                  fileExecSuccess = true;
+                  filePermissions['/sbin/ip'] = ['exec'];
+                }
               }
             }
           }
@@ -466,6 +619,7 @@ class DashboardController {
           method: 'list',
         );
         if (rcRes is List && rcRes.isNotEmpty && rcRes[0] == 0) {
+          probedRcRaw = rcRes;
           ubusObjects.add('rc');
           if (rcRes.length > 1 && rcRes[1] is Map) {
             rcServices = Map<String, dynamic>.from(rcRes[1] as Map);
@@ -486,6 +640,7 @@ class DashboardController {
               srvRes.length > 1 &&
               srvRes[0] == 0 &&
               srvRes[1] is Map) {
+            probedServiceRaw = srvRes;
             ubusObjects.add('service');
             rcServices = Map<String, dynamic>.from(srvRes[1] as Map);
           }
@@ -575,6 +730,7 @@ class DashboardController {
             params: {'config': 'firewall'},
           );
           if (uciFw is List && uciFw.length > 1 && uciFw[0] == 0) {
+            probedUciFirewallRaw = uciFw;
             final values = uciFw[1] as Map<String, dynamic>?;
             if (values != null && values.toString().contains('nftables')) {
               fwBackend = FirewallBackend.fw4;
@@ -598,6 +754,7 @@ class DashboardController {
           params: {'config': 'network'},
         );
         if (uciNet is List && uciNet.length > 1 && uciNet[0] == 0) {
+          probedUciNetworkRaw = uciNet;
           final values = uciNet[1] as Map<String, dynamic>?;
           if (values != null) {
             final strVal = values.toString();
@@ -622,6 +779,7 @@ class DashboardController {
           method: 'board',
         );
         if (boardRes is List && boardRes.length > 1 && boardRes[0] == 0) {
+          probedBoardRaw = boardRes;
           final bData = boardRes[1] as Map<String, dynamic>?;
           board =
               bData?['model']?.toString() ??
@@ -660,15 +818,33 @@ class DashboardController {
       boardJson: probedBoardJson,
     );
 
+    if (hasAuthoritativeFileAcls) {
+      _routersWithAuthoritativeFileAcls.add(routerId);
+    } else {
+      _routersWithAuthoritativeFileAcls.remove(routerId);
+    }
+
     final caps = _capabilities;
-    if (caps != null && !caps.probeFailed && caps.isRpcComplete) {
-      try {
-        await _secureStorageService.writeValue(
-          cacheKey,
-          jsonEncode(caps.toJson()),
-        );
-      } catch (e) {
-        Logger.warning('Failed to cache router capabilities: $e');
+    if (caps != null && !caps.probeFailed) {
+      _inMemoryProbedCapabilities[routerId] = caps;
+      _freshProbePrefetch = (
+        routerId: routerId,
+        capturedAt: DateTime.now(),
+        boardRes: probedBoardRaw,
+        rcRes: probedRcRaw,
+        serviceRes: probedServiceRaw,
+        uciNetworkRes: probedUciNetworkRaw,
+        uciFirewallRes: probedUciFirewallRaw,
+      );
+      if (caps.isRpcComplete) {
+        try {
+          await _secureStorageService.writeValue(
+            cacheKey,
+            jsonEncode(caps.toJson()),
+          );
+        } catch (e) {
+          Logger.warning('Failed to cache router capabilities: $e');
+        }
       }
     }
 
@@ -683,6 +859,7 @@ class DashboardController {
       _capabilities = _capabilities!.copyWith(packageEngine: engine);
       final routerId = _routerService?.selectedRouter?.id;
       if (routerId != null) {
+        _inMemoryProbedCapabilities[routerId] = _capabilities!;
         final cacheKey = 'router_capabilities_$routerId';
         try {
           _secureStorageService.writeValue(
@@ -918,22 +1095,43 @@ class DashboardController {
     final ip = _routerService!.selectedRouter!.ipAddress;
     final useHttps = _routerService!.selectedRouter!.useHttps;
 
+    final prefetch =
+        (_freshProbePrefetch != null &&
+            _freshProbePrefetch!.routerId == targetRouterId &&
+            DateTime.now().difference(_freshProbePrefetch!.capturedAt) <=
+                _freshPrefetchMaxAge)
+        ? _freshProbePrefetch
+        : null;
+    _freshProbePrefetch = null;
+
+    final currentSysauth = _authService?.sysauth;
+    if (currentSysauth == null || currentSysauth.isEmpty) {
+      if (!_isReviewerMode) {
+        Logger.warning(
+          'fetchDashboardData aborted: no sysauth session token available',
+        );
+        return;
+      }
+    }
+    final activeSysauth = currentSysauth ?? '';
+
     try {
       Future<dynamic> callOptionalRpc({
         required String object,
         required String method,
         Map<String, dynamic>? params,
+        bool rethrowOnAuthError = false,
       }) async {
         try {
-          final currentSysauth = _authService?.sysauth;
-          if (currentSysauth == null || currentSysauth.isEmpty) {
+          final currentToken = _authService?.sysauth;
+          if (currentToken == null || currentToken.isEmpty) {
             if (!_isReviewerMode) {
               throw Exception('No active sysauth token');
             }
           }
           return await _apiService!.call(
             ip,
-            currentSysauth ?? '',
+            currentToken ?? '',
             useHttps,
             object: object,
             method: method,
@@ -941,13 +1139,15 @@ class DashboardController {
           );
         } catch (e, stack) {
           final errStr = e.toString().toLowerCase();
-          if (errStr.contains('unauthenticated') ||
+          final isAuthErr =
+              errStr.contains('unauthenticated') ||
               errStr.contains('http 401') ||
               errStr.contains('http 403') ||
               errStr.contains('invalid sysauth') ||
               errStr.contains('session expired') ||
               errStr.contains('access denied') ||
-              errStr.contains('no active sysauth token')) {
+              errStr.contains('no active sysauth token');
+          if (rethrowOnAuthError && isAuthErr) {
             Logger.warning('RPC $object.$method failed with auth error: $e');
             rethrow;
           } else {
@@ -981,6 +1181,53 @@ class DashboardController {
         }
       }
 
+      // Stage 1: Fetch core system & network topology RPCs first so auth/connectivity
+      // failures fail fast and vitals are never queued behind optional fallback probes.
+      final results = await Future.wait([
+        prefetch?.boardRes != null
+            ? Future<dynamic>.value(prefetch!.boardRes)
+            : callOptionalRpc(
+                object: 'system',
+                method: 'board',
+                params: {},
+                rethrowOnAuthError: true,
+              ),
+        callOptionalRpc(
+          object: 'system',
+          method: 'info',
+          params: {},
+          rethrowOnAuthError: true,
+        ),
+        callOptionalRpc(
+          object: 'luci-rpc',
+          method: 'getNetworkDevices',
+          params: {},
+        ),
+        callOptionalRpc(
+          object: 'network.interface',
+          method: 'dump',
+          params: {},
+        ),
+      ]);
+
+      final boardInfoData = getOptionalData(results[0], 'system.board');
+      final sysInfoData = getOptionalData(results[1], 'system.info');
+      if (!_isReviewerMode && boardInfoData == null && sysInfoData == null) {
+        throw Exception(
+          'Session expired or router unreachable: core system info failed',
+        );
+      }
+      Map<String, dynamic>? networkData =
+          getOptionalData(results[2], 'luci-rpc.getNetworkDevices')
+              as Map<String, dynamic>?;
+      if (networkData != null) {
+        networkData = Map<String, dynamic>.from(networkData);
+      }
+      final interfaceDump =
+          getOptionalData(results[3], 'network.interface.dump')
+              as Map<String, dynamic>?;
+
+      // Stage 2: Optional feature & telemetry RPCs (bounded per host by RealApiService).
       final wirelessFuture = callOptionalRpc(
         object: 'luci-rpc',
         method: 'getWirelessDevices',
@@ -999,11 +1246,13 @@ class DashboardController {
         params: {'config': 'dhcp'},
       );
 
-      final uciFirewallFuture = callOptionalRpc(
-        object: 'uci',
-        method: 'get',
-        params: {'config': 'firewall'},
-      );
+      final uciFirewallFuture = prefetch?.uciFirewallRes != null
+          ? Future<dynamic>.value(prefetch!.uciFirewallRes)
+          : callOptionalRpc(
+              object: 'uci',
+              method: 'get',
+              params: {'config': 'firewall'},
+            );
 
       final uciOpenvpnFuture = callOptionalRpc(
         object: 'uci',
@@ -1017,86 +1266,59 @@ class DashboardController {
         params: {'config': 'tailscale'},
       );
 
-      final uciNetworkFuture = callOptionalRpc(
-        object: 'uci',
-        method: 'get',
-        params: {'config': 'network'},
-      );
+      final uciNetworkFuture = prefetch?.uciNetworkRes != null
+          ? Future<dynamic>.value(prefetch!.uciNetworkRes)
+          : callOptionalRpc(
+              object: 'uci',
+              method: 'get',
+              params: {'config': 'network'},
+            );
 
       Future<dynamic> fetchTailscaleExecData() async {
+        const tailscaleCandidates = [
+          (
+            command: '/usr/sbin/tailscale',
+            args: ['status', '--json'],
+            label: 'file.exec.tailscale1',
+          ),
+          (
+            command: '/usr/bin/tailscale',
+            args: ['status', '--json'],
+            label: 'file.exec.tailscale2',
+          ),
+          (
+            command: 'tailscale',
+            args: ['status', '--json'],
+            label: 'file.exec.tailscale3',
+          ),
+          (
+            command: '/usr/sbin/tailscale',
+            args: ['ip', '-4'],
+            label: 'file.exec.tailscale4',
+          ),
+        ];
         try {
-          // Attempt 1: /usr/sbin/tailscale status --json
-          final res1 = await callOptionalRpc(
-            object: 'file',
-            method: 'exec',
-            params: {
-              'command': '/usr/sbin/tailscale',
-              'params': ['status', '--json'],
-              'args': ['status', '--json'],
-            },
-          );
-          final data1 = getOptionalData(res1, 'file.exec.tailscale1');
-          if (data1 is Map &&
-              data1['stdout'] is String &&
-              (data1['stdout'] as String).trim().isNotEmpty) {
-            return data1;
-          }
-
-          // Attempt 2: /usr/bin/tailscale status --json
-          final res2 = await callOptionalRpc(
-            object: 'file',
-            method: 'exec',
-            params: {
-              'command': '/usr/bin/tailscale',
-              'params': ['status', '--json'],
-              'args': ['status', '--json'],
-            },
-          );
-          final data2 = getOptionalData(res2, 'file.exec.tailscale2');
-          if (data2 is Map &&
-              data2['stdout'] is String &&
-              (data2['stdout'] as String).trim().isNotEmpty) {
-            return data2;
-          }
-
-          // Attempt 3: tailscale status --json
-          final res3 = await callOptionalRpc(
-            object: 'file',
-            method: 'exec',
-            params: {
-              'command': 'tailscale',
-              'params': ['status', '--json'],
-              'args': ['status', '--json'],
-            },
-          );
-          final data3 = getOptionalData(res3, 'file.exec.tailscale3');
-          if (data3 is Map &&
-              data3['stdout'] is String &&
-              (data3['stdout'] as String).trim().isNotEmpty) {
-            return data3;
-          }
-
-          // Attempt 4: /usr/sbin/tailscale ip -4
-          final res4 = await callOptionalRpc(
-            object: 'file',
-            method: 'exec',
-            params: {
-              'command': '/usr/sbin/tailscale',
-              'params': ['ip', '-4'],
-              'args': ['ip', '-4'],
-            },
-          );
-          final data4 = getOptionalData(res4, 'file.exec.tailscale4');
-          if (data4 is Map &&
-              data4['stdout'] is String &&
-              (data4['stdout'] as String).trim().isNotEmpty) {
-            return data4;
+          for (final candidate in tailscaleCandidates) {
+            if (!_canAttemptFileExec(candidate.command)) continue;
+            final res = await callOptionalRpc(
+              object: 'file',
+              method: 'exec',
+              params: {
+                'command': candidate.command,
+                'params': candidate.args,
+                'args': candidate.args,
+              },
+            );
+            final data = getOptionalData(res, candidate.label);
+            if (data is Map &&
+                data['stdout'] is String &&
+                (data['stdout'] as String).trim().isNotEmpty) {
+              return data;
+            }
           }
         } catch (_) {}
         return null;
       }
-
-      final tailscaleExecFuture = fetchTailscaleExecData();
 
       final uciNextdnsFuture = callOptionalRpc(
         object: 'uci',
@@ -1152,18 +1374,21 @@ class DashboardController {
             return (data1['data'] as String).split('\n');
           }
 
-          final res2 = await callOptionalRpc(
-            object: 'file',
-            method: 'exec',
-            params: {
-              'command': 'crontab',
-              'params': ['-l'],
-              'args': ['-l'],
-            },
-          );
-          final data2 = getOptionalData(res2, 'file.exec.cron');
-          if (data2 is Map && data2['stdout'] != null) {
-            return (data2['stdout'] as String).split('\n');
+          if (_canAttemptFileExec('crontab') ||
+              _canAttemptFileExec('/usr/bin/crontab')) {
+            final res2 = await callOptionalRpc(
+              object: 'file',
+              method: 'exec',
+              params: {
+                'command': 'crontab',
+                'params': ['-l'],
+                'args': ['-l'],
+              },
+            );
+            final data2 = getOptionalData(res2, 'file.exec.cron');
+            if (data2 is Map && data2['stdout'] != null) {
+              return (data2['stdout'] as String).split('\n');
+            }
           }
         } catch (_) {}
         return null;
@@ -1224,17 +1449,13 @@ class DashboardController {
       final cronFuture = fetchCronData();
       final dhcpLeasesFuture = fetchDhcpLeasesData();
 
-      final servicesFuture = callOptionalRpc(
-        object: 'service',
-        method: 'list',
-        params: {},
-      );
+      final servicesFuture = prefetch?.serviceRes != null
+          ? Future<dynamic>.value(prefetch!.serviceRes)
+          : callOptionalRpc(object: 'service', method: 'list', params: {});
 
-      final initScriptsFuture = callOptionalRpc(
-        object: 'rc',
-        method: 'list',
-        params: {},
-      );
+      final initScriptsFuture = prefetch?.rcRes != null
+          ? Future<dynamic>.value(prefetch!.rcRes)
+          : callOptionalRpc(object: 'rc', method: 'list', params: {});
 
       Future<dynamic> fetchStorageData() async {
         // If the user has disabled the system_modules card and force is not set,
@@ -1363,6 +1584,8 @@ class DashboardController {
           ];
 
           for (final dfParams in dfVariations) {
+            final cmd = dfParams['command']?.toString() ?? '';
+            if (cmd.isNotEmpty && !_canAttemptFileExec(cmd)) continue;
             final resDf = await callOptionalRpc(
               object: 'file',
               method: 'exec',
@@ -1373,42 +1596,6 @@ class DashboardController {
               final stdout = dataDf['stdout']?.toString();
               if (hasValidMounts(stdout)) return stdout;
             }
-          }
-
-          final resProc = await callOptionalRpc(
-            object: 'file',
-            method: 'read',
-            params: {'path': '/proc/mounts'},
-          );
-          final dataProc = getOptionalData(resProc, 'file.read.mounts');
-          if (dataProc is Map) {
-            final fileData = dataProc['data']?.toString();
-            if (hasValidMounts(fileData)) return fileData;
-          }
-
-          final resSelfProc = await callOptionalRpc(
-            object: 'file',
-            method: 'read',
-            params: {'path': '/proc/self/mounts'},
-          );
-          final dataSelfProc = getOptionalData(
-            resSelfProc,
-            'file.read.selfmounts',
-          );
-          if (dataSelfProc is Map) {
-            final fileData = dataSelfProc['data']?.toString();
-            if (hasValidMounts(fileData)) return fileData;
-          }
-
-          final resMtab = await callOptionalRpc(
-            object: 'file',
-            method: 'read',
-            params: {'path': '/etc/mtab'},
-          );
-          final dataMtab = getOptionalData(resMtab, 'file.read.mtab');
-          if (dataMtab is Map) {
-            final fileData = dataMtab['data']?.toString();
-            if (hasValidMounts(fileData)) return fileData;
           }
         } catch (e) {
           Logger.warning('Storage data RPC error: $e');
@@ -1455,44 +1642,46 @@ class DashboardController {
           } catch (_) {}
 
           // 2. Direct sysfs scan via file.exec
-          try {
-            const script =
-                'for f in /sys/class/thermal/thermal_zone*; do '
-                '[ -d "\$f" ] || continue; '
-                't=\$(cat "\$f/temp" 2>/dev/null); '
-                '[ -n "\$t" ] && echo "thermal|\$(cat "\$f/type" 2>/dev/null)|\${f##*/}|\$t"; '
-                'done; '
-                'for f in /sys/class/hwmon/hwmon*; do '
-                '[ -d "\$f" ] || continue; '
-                'n=\$(cat "\$f/name" 2>/dev/null); '
-                'for i in "\$f"/temp*_input; do '
-                '[ -f "\$i" ] || continue; '
-                't=\$(cat "\$i" 2>/dev/null); '
-                'l=\$(cat "\${i%_input}_label" 2>/dev/null); '
-                '[ -n "\$t" ] && echo "hwmon|\${n:-hwmon}\${l:+ (\$l)}|\${f##*/}/\${i##*/}|\$t"; '
-                'done; '
-                'done';
+          if (_canAttemptFileExec('/bin/sh')) {
+            try {
+              const script =
+                  'for f in /sys/class/thermal/thermal_zone*; do '
+                  '[ -d "\$f" ] || continue; '
+                  't=\$(cat "\$f/temp" 2>/dev/null); '
+                  '[ -n "\$t" ] && echo "thermal|\$(cat "\$f/type" 2>/dev/null)|\${f##*/}|\$t"; '
+                  'done; '
+                  'for f in /sys/class/hwmon/hwmon*; do '
+                  '[ -d "\$f" ] || continue; '
+                  'n=\$(cat "\$f/name" 2>/dev/null); '
+                  'for i in "\$f"/temp*_input; do '
+                  '[ -f "\$i" ] || continue; '
+                  't=\$(cat "\$i" 2>/dev/null); '
+                  'l=\$(cat "\${i%_input}_label" 2>/dev/null); '
+                  '[ -n "\$t" ] && echo "hwmon|\${n:-hwmon}\${l:+ (\$l)}|\${f##*/}/\${i##*/}|\$t"; '
+                  'done; '
+                  'done';
 
-            final res = await callOptionalRpc(
-              object: 'file',
-              method: 'exec',
-              params: {
-                'command': '/bin/sh',
-                'params': ['-c', script],
-                'args': ['-c', script],
-              },
-            );
-            final data = getOptionalData(res, 'file.exec.temperature');
-            if (data is Map && data['stdout'] is String) {
-              final stdout = (data['stdout'] as String).trim();
-              if (stdout.isNotEmpty) {
-                final parsed = RouterTemperature.parse(stdout);
-                if (parsed.isSupported && parsed.sensors.isNotEmpty) {
-                  return parsed;
+              final res = await callOptionalRpc(
+                object: 'file',
+                method: 'exec',
+                params: {
+                  'command': '/bin/sh',
+                  'params': ['-c', script],
+                  'args': ['-c', script],
+                },
+              );
+              final data = getOptionalData(res, 'file.exec.temperature');
+              if (data is Map && data['stdout'] is String) {
+                final stdout = (data['stdout'] as String).trim();
+                if (stdout.isNotEmpty) {
+                  final parsed = RouterTemperature.parse(stdout);
+                  if (parsed.isSupported && parsed.sensors.isNotEmpty) {
+                    return parsed;
+                  }
                 }
               }
-            }
-          } catch (_) {}
+            } catch (_) {}
+          }
 
           // 3. Fallback: file.read on primary common sysfs paths
           final fallbackPaths = [
@@ -1596,8 +1785,7 @@ class DashboardController {
                 for (final e in entries) {
                   if (e is Map && e['name'] != null) {
                     final name = e['name'].toString();
-                    if (name.startsWith('thermal_zone') ||
-                        name.startsWith('cooling_device')) {
+                    if (name.startsWith('thermal_zone')) {
                       hasPhysicalSensors = true;
                       break;
                     }
@@ -1647,49 +1835,6 @@ class DashboardController {
             )
           : Future<dynamic>.value(null);
 
-      final currentSysauth = _authService?.sysauth;
-      if (currentSysauth == null || currentSysauth.isEmpty) {
-        if (!_isReviewerMode) {
-          Logger.warning(
-            'fetchDashboardData aborted: no sysauth session token available',
-          );
-          return;
-        }
-      }
-      final activeSysauth = currentSysauth ?? '';
-
-      final results = await Future.wait([
-        callOptionalRpc(object: 'system', method: 'board', params: {}),
-        callOptionalRpc(object: 'system', method: 'info', params: {}),
-        callOptionalRpc(
-          object: 'luci-rpc',
-          method: 'getNetworkDevices',
-          params: {},
-        ),
-        callOptionalRpc(
-          object: 'network.interface',
-          method: 'dump',
-          params: {},
-        ),
-      ]);
-
-      final boardInfoData = getOptionalData(results[0], 'system.board');
-      final sysInfoData = getOptionalData(results[1], 'system.info');
-      if (!_isReviewerMode && boardInfoData == null && sysInfoData == null) {
-        throw Exception(
-          'Session expired or router unreachable: core system info failed',
-        );
-      }
-      Map<String, dynamic>? networkData =
-          getOptionalData(results[2], 'luci-rpc.getNetworkDevices')
-              as Map<String, dynamic>?;
-      if (networkData != null) {
-        networkData = Map<String, dynamic>.from(networkData);
-      }
-      final interfaceDump =
-          getOptionalData(results[3], 'network.interface.dump')
-              as Map<String, dynamic>?;
-
       final optionalResults = await Future.wait([
         wirelessFuture,
         uciWirelessFuture,
@@ -1704,7 +1849,6 @@ class DashboardController {
         uciTailscaleFuture,
         uciNextdnsFuture,
         uciCloudflaredFuture,
-        tailscaleExecFuture,
         uciDdnsFuture,
         uciNetworkFuture,
         temperatureFuture,
@@ -1728,16 +1872,42 @@ class DashboardController {
       final uciTailscaleRaw = optionalResults[10];
       final uciNextdnsRaw = optionalResults[11];
       final uciCloudflaredRaw = optionalResults[12];
-      final tailscaleExecRaw = optionalResults[13];
-      final uciDdnsRaw = optionalResults[14];
-      final uciNetworkRaw = optionalResults[15];
-      final temperatureRaw = optionalResults[16];
-      final deviceStatusRaw = optionalResults[17];
-      final swconfigRaw = optionalResults[18];
-      final uciSqmRaw = optionalResults[19];
-      final uciHttpsDnsProxyRaw = optionalResults[20];
-      final uciStubbyRaw = optionalResults[21];
-      final uciSmartdnsRaw = optionalResults[22];
+      final uciDdnsRaw = optionalResults[13];
+      final uciNetworkRaw = optionalResults[14];
+      final temperatureRaw = optionalResults[15];
+      final deviceStatusRaw = optionalResults[16];
+      final swconfigRaw = optionalResults[17];
+      final uciSqmRaw = optionalResults[18];
+      final uciHttpsDnsProxyRaw = optionalResults[19];
+      final uciStubbyRaw = optionalResults[20];
+      final uciSmartdnsRaw = optionalResults[21];
+
+      final serviceKeys = _extractServiceKeys(
+        servicesRaw != null
+            ? getOptionalData(servicesRaw, 'service.list')
+            : null,
+        initScriptsRaw != null
+            ? getOptionalData(initScriptsRaw, 'rc.list')
+            : null,
+      );
+      bool hasServiceMatching(String needle) =>
+          serviceKeys.any((k) => k.contains(needle));
+
+      final bool hasTailscaleService = hasServiceMatching('tailscale');
+      final bool hasTailscaleUci =
+          uciTailscaleRaw is List &&
+          uciTailscaleRaw.isNotEmpty &&
+          uciTailscaleRaw[0] == 0;
+      final bool shouldProbeTailscaleCli =
+          hasTailscaleService ||
+          hasTailscaleUci ||
+          (serviceKeys.isEmpty &&
+              (_canAttemptFileExec('/usr/sbin/tailscale') ||
+                  _canAttemptFileExec('/usr/bin/tailscale') ||
+                  _canAttemptFileExec('tailscale')));
+      final dynamic tailscaleExecRaw = shouldProbeTailscaleCli
+          ? await fetchTailscaleExecData()
+          : null;
 
       dynamic parsedNextdns = getOptionalData(uciNextdnsRaw, 'uci.get nextdns');
       dynamic parsedCloudflared = getOptionalData(
@@ -1797,14 +1967,32 @@ class DashboardController {
         }
       }
 
-      // If any of NextDNS, Cloudflared, OpenVPN, or Tailscale queries were rejected/denied (e.g. OpenWrt
-      // RPCD ACL restrictions where these services are not in the LuCI session ACL),
-      // or if dnsmasq uses a loopback proxy but LuCI ubus blocked reading DoH/DoT configs,
-      // seamlessly fall back to a single fast SSH query if SSH credentials and service are available.
-      if ((!hasNextdnsMap ||
-              !hasCloudflaredMap ||
-              !hasOpenvpnMap ||
-              !hasTailscaleExec ||
+      // Only trigger SSH fallback when a config appears ACL-blocked/ambiguous or
+      // installed as a router service (or dnsmasq forwards to loopback DoH/DoT),
+      // avoiding spurious SSH connections on clean routers where those packages
+      // legitimately returned OpenWrt UBUS_STATUS_NOT_FOUND (4).
+      final needsNextdnsSsh =
+          !hasNextdnsMap &&
+          (!_isUciEntryNotFound(uciNextdnsRaw) ||
+              hasServiceMatching('nextdns'));
+      final needsCloudflaredSsh =
+          !hasCloudflaredMap &&
+          (!_isUciEntryNotFound(uciCloudflaredRaw) ||
+              hasServiceMatching('cloudflared'));
+      final needsOpenvpnSsh =
+          !hasOpenvpnMap &&
+          (!_isUciEntryNotFound(uciOpenvpnRaw) ||
+              hasServiceMatching('openvpn'));
+      final needsTailscaleSsh =
+          !hasTailscaleExec &&
+          (hasTailscaleService ||
+              hasTailscaleUci ||
+              (serviceKeys.isEmpty && !_isUciEntryNotFound(uciTailscaleRaw)));
+
+      if ((needsNextdnsSsh ||
+              needsCloudflaredSsh ||
+              needsOpenvpnSsh ||
+              needsTailscaleSsh ||
               (hasLoopbackDnsForwarder &&
                   !hasHttpsDnsProxyMap &&
                   !hasStubbyMap)) &&
@@ -3218,12 +3406,13 @@ class DashboardController {
           }
         }
 
-        if (result.isNotEmpty) {
-          _sshFallbackCache[ip] = (DateTime.now(), result);
-        }
+        _sshFallbackCache[ip] = (DateTime.now(), result);
+      } else {
+        _sshFallbackCache[ip] = (DateTime.now(), result);
       }
     } catch (e) {
       Logger.warning('SSH fallback for UCI configs failed: $e');
+      _sshFallbackCache[ip] = (DateTime.now(), result);
     }
     return result;
   }

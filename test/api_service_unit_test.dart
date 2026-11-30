@@ -1,8 +1,28 @@
 // Copyright (C) 2026 @nightcodex7
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:yet_another_luci_app/services/api_service.dart';
+
+class _ScriptedAdapter implements HttpClientAdapter {
+  final Future<ResponseBody> Function(RequestOptions options) handler;
+
+  _ScriptedAdapter(this.handler);
+
+  @override
+  Future<ResponseBody> fetch(
+    RequestOptions options,
+    Stream<Uint8List>? requestStream,
+    Future<void>? cancelFuture,
+  ) => handler(options);
+
+  @override
+  void close({bool force = false}) {}
+}
 
 void main() {
   late RealApiService apiService;
@@ -225,5 +245,78 @@ void main() {
       expect(RealApiService.fullAclJson, contains('"uci": [ "*" ]'));
       expect(RealApiService.fullAclJson, contains('file": [ "*" ]'));
     });
+  });
+
+  group('RealApiService Diagnostic Report Temperature Parsing', () {
+    test(
+      'Parses luci.temp-status Map payload into temperatureSummary',
+      () async {
+        final scriptedApi = RealApiService(
+          httpClientFactory: (useHttps, host) {
+            final dio = Dio();
+            dio.httpClientAdapter = _ScriptedAdapter((options) async {
+              final body = jsonDecode(options.data as String) as Map;
+              final params = body['params'] as List;
+              final obj = params[1] as String;
+              final method = params[2] as String;
+              dynamic rpcResult = [0, <String, dynamic>{}];
+              if (obj == 'luci.temp-status' && method == 'getSensors') {
+                rpcResult = [
+                  0,
+                  {
+                    'sensors': {
+                      '0': [
+                        {
+                          'title': 'ath10k_hwmon',
+                          'item': 'hwmon0',
+                          'sources': [
+                            {'item': 'temp1_input', 'label': '', 'temp': 56000},
+                          ],
+                        },
+                      ],
+                      '1': [
+                        {
+                          'title': 'cpu-thermal',
+                          'item': 'thermal_zone0',
+                          'sources': [
+                            {
+                              'item': 'temp',
+                              'label': 'cpu-thermal',
+                              'temp': 49500,
+                            },
+                          ],
+                        },
+                      ],
+                    },
+                  },
+                ];
+              } else if (obj == 'system' && method == 'board') {
+                rpcResult = [
+                  0,
+                  {'model': 'Linksys EA8300', 'hostname': 'ncxLinksysDallas'},
+                ];
+              }
+              return ResponseBody.fromString(
+                jsonEncode({'jsonrpc': '2.0', 'id': 1, 'result': rpcResult}),
+                200,
+                headers: {
+                  Headers.contentTypeHeader: [Headers.jsonContentType],
+                },
+              );
+            });
+            return dio;
+          },
+        );
+
+        final report = await scriptedApi.generateFullDiagnosticReport(
+          '10.0.0.100',
+          'sid',
+          false,
+        );
+        expect(report.temperatureSummary, isNotNull);
+        expect(report.temperatureSummary, contains('56.0°C'));
+        expect(report.temperatureSummary, contains('49.5°C'));
+      },
+    );
   });
 }

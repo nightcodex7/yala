@@ -213,5 +213,106 @@ void main() {
         expect(stagedHardware, isFalse);
       },
     );
+
+    test(
+      'FlowOffloadingContext classifies MediaTek wired-only PPE, skips false broken SQM, and surfaces yala-qos/nlbwmon/residual PPE flows',
+      () {
+        final dashboard = <String, dynamic>{
+          'initScripts': {'firewall': {}, 'nlbwmon': {}, 'yala-qos': {}},
+          'services': {'nlbwmon': {}, 'yala-qos': {}},
+          // Empty 1-byte /etc/config/sqm parses as empty map -> NOT installed
+          'sqm': <String, dynamic>{},
+          'networkDevices': {
+            'eth0': {'devtype': 'ethernet', 'hw-tc-offload': true},
+            'wan': {'devtype': 'dsa', 'hw-tc-offload': true},
+            'lan1': {'devtype': 'dsa', 'hw-tc-offload': true},
+            'tailscale0': {
+              'devtype': 'none',
+              'hw-tc-offload': false,
+              'present': true,
+              'up': true,
+            },
+          },
+          'wireless': {'radio0': {}},
+          'tailscale': {'configured': true, 'running': true},
+        };
+
+        const probe = FlowOffloadingRuntimeProbe(
+          luciOffloadingSupported: true,
+          hasPpeDebugfs: true,
+          hasHwOffloadModule: true,
+          wedEnabled: false,
+          flowtablePresent: false,
+          flowtableHwFlagActive: false,
+          residualHwBoundFlows: 2,
+          probeRestricted: false,
+        );
+
+        final ctx = FlowOffloadingContext.fromDashboardData(
+          dashboard,
+          runtimeProbe: probe,
+        );
+
+        expect(ctx.hwSupport, HardwareOffloadSupport.supportedWiredOnly);
+        expect(ctx.sqmInstalled, isFalse);
+        expect(ctx.sqmEnabled, isFalse);
+        expect(ctx.throttlingInstalled, isTrue);
+        expect(ctx.nlbwmonInstalled, isTrue);
+        expect(ctx.hasWireless, isTrue);
+        expect(ctx.wedEnabled, isFalse);
+        expect(ctx.hasTunnelInterfaces, isTrue);
+        expect(ctx.tunnelInterfaces, contains('tailscale0'));
+        expect(ctx.residualHwBoundFlows, equals(2));
+      },
+    );
+
+    test(
+      'FlowOffloadingContext classifies non-PPE conduit-false router as unsupported and keeps stock-ACL restricted probe unknown',
+      () {
+        final dashboard = <String, dynamic>{
+          'initScripts': {'firewall': {}},
+          'networkDevices': {
+            'eth0': {'devtype': 'ethernet', 'hw-tc-offload': false},
+            'wan': {'devtype': 'dsa', 'hw-tc-offload': true},
+            'lan1': {'devtype': 'dsa', 'hw-tc-offload': true},
+          },
+        };
+
+        final unsupportedCtx = FlowOffloadingContext.fromDashboardData(
+          dashboard,
+          runtimeProbe: const FlowOffloadingRuntimeProbe(
+            luciOffloadingSupported: true,
+            hasPpeDebugfs: false,
+            hasHwOffloadModule: true,
+          ),
+        );
+        expect(unsupportedCtx.hwSupport, HardwareOffloadSupport.unsupported);
+        expect(unsupportedCtx.hasAnyAffectedService, isFalse);
+
+        final restrictedCtx = FlowOffloadingContext.fromDashboardData(
+          dashboard,
+          runtimeProbe: const FlowOffloadingRuntimeProbe.failed(),
+        );
+        expect(restrictedCtx.hwSupport, HardwareOffloadSupport.unknown);
+        expect(restrictedCtx.probeRestricted, isTrue);
+      },
+    );
+
+    test('FlowOffloadingContext detects real SQM queues accurately', () {
+      final ctx = FlowOffloadingContext.fromDashboardData({
+        'initScripts': {'sqm': {}},
+        'sqm': {
+          'eth1': {
+            '.type': 'queue',
+            'interface': 'wan',
+            'enabled': '1',
+            'download': '100000',
+            'upload': '50000',
+          },
+        },
+      });
+      expect(ctx.sqmInstalled, isTrue);
+      expect(ctx.sqmEnabled, isTrue);
+    });
   });
 }

@@ -2,6 +2,16 @@
 
 All notable changes to **yala** will be documented in this file.
 
+## [2.8.14+238] - 2026-11-30
+
+### Added & Fixed
+- **Startup Stability & Router Compatibility**: Bounded per-host HTTP/RPC concurrency (`RealApiService` & `HttpClientManager`), deduplicated post-login initial fetches, deferred throughput polling until initial sync settles, cached restricted-ACL capability probes, and removed redundant fallback spikes to prevent crashes on GL.iNet (Puli AX / Spitz AX), OpenWrt 18.06/19.07 `uhttpd`, and low-RAM routers.
+- **LAN Router Discovery & Legacy Auth**: Added bounded-concurrency OpenWrt LAN router discovery on the login and router-management flows, along with OpenWrt 18.06/19.07 CGI/ubus auth and HTTP-to-HTTPS redirect fallbacks.
+- **Bandwidth Monitor**: Fixed wired client traffic monitoring via `conntrack`, added `nlbwmon` setup helpers, and added QoS/flow-offloading preflight checks.
+- **Package Manager**: Added bulk update actions to update all or non-core packages, plus live upgrade console improvements and `apk`/`opkg` enhancements.
+- **SSH Console & Firewall**: Upgraded the interactive SSH console and custom Firewall rule management UX.
+- **Hardware Temperature**: Fixed multi-sensor sysfs/hwmon thermal parsing and hardware sensor detection across 12 locales.
+
 ## [2.8.10+237] - 2026-11-09
 
 ### Hotfix
