@@ -1,32 +1,36 @@
-# YALA (Yet Another LuCI App): OpenWrt & LuCI Router Manager
+<!-- # YALA (Yet Another LuCI App): OpenWrt & LuCI Router Manager -->
 
 <div align="center">
-  <img src="assets/images/app_logo.png" width="112" alt="YALA OpenWrt & LuCI Router Manager Logo" />
-  <h2>Open-Source OpenWrt & LuCI Client for Android and iOS</h2>
+  <img src="assets/images/app_logo.png" width="120" alt="YALA OpenWrt & LuCI Router Manager Logo" />
+  <h2>YALA (Yet Another LuCI App)</h2>
 
   [![Version](https://img.shields.io/github/v/release/nightcodex7/yala?style=for-the-badge&logo=github&color=blue&label=Version)](https://github.com/nightcodex7/yala/releases/latest)
   [![Downloads](https://img.shields.io/github/downloads/nightcodex7/yala/total.svg?style=for-the-badge&logo=github&color=blue)](https://github.com/nightcodex7/yala/releases)
   [![Page Views](https://api.visitorbadge.io/api/visitors?path=nightcodex7%2Fyala&label=Page%20Views&style=for-the-badge&labelColor=555555&countColor=0175C2)](https://github.com/nightcodex7/yala)
-  [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg?style=for-the-badge)](LICENSE)<br>
   [![Platform Android](https://img.shields.io/badge/Platform-Android-3DDC84?style=for-the-badge&logo=android&logoColor=white)](https://play.google.com/store/apps/details?id=com.nightcode.luci)
   [![Platform iOS](https://img.shields.io/badge/Platform-iOS_(Beta)-000000?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/nightcodex7/yala/releases)
+  [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg?style=for-the-badge)](LICENSE)
   [![OpenWrt](https://img.shields.io/badge/OpenWrt-19.07--25.x-1589F0?style=for-the-badge&logo=openwrt&logoColor=white)](https://openwrt.org)
 
   <br>
 
-  <p>
-    <a href="https://play.google.com/store/apps/details?id=com.nightcode.luci&referrer=utm_source%3Dgithub%26utm_medium%3Dreadme%26utm_campaign%3Dplay_badge"><img src="store-badges/google.webp" alt="Get it on Google Play" height="60" /></a>
-    &nbsp;&nbsp;&nbsp;&nbsp;
-    <a href="https://f-droid.org/packages/com.nightcode.luci/"><img src="store-badges/fdroid.webp" alt="Get it on F-Droid" height="60" /></a>
-    &nbsp;&nbsp;&nbsp;&nbsp;
-    <a href="https://github.com/nightcodex7/yala/releases/latest"><img src="store-badges/github.webp" alt="Get it on GitHub" height="60" /></a>
-  </p>
+  <a href="https://play.google.com/store/apps/details?id=com.nightcode.luci&referrer=utm_source%3Dgithub%26utm_medium%3Dreadme%26utm_campaign%3Dplay_badge">
+    <img src="store-badges/google.webp" alt="Get it on Google Play" height="60" />
+  </a>
+  &nbsp;&nbsp;
+  <a href="https://github.com/nightcodex7/yala/releases/latest">
+    <img src="store-badges/github.webp" alt="Get it on GitHub" height="60" />
+  </a>
 
   <p>
-    <a href="https://github.com/nightcodex7/yala/releases/tag/v2.8.14-beta-ipa">
+    <a href="https://github.com/nightcodex7/yala/releases/tag/v2.8.10-beta-ipa">
       <b>iOS Beta IPA Available on GitHub Releases</b>
     </a>
   </p>
+  <!-- &nbsp;&nbsp;
+  <a href="https://f-droid.org/packages/com.nightcode.luci/">
+    <img src="store-badges/fdroid.webp" alt="Get it on F-Droid" height="60" />
+  </a> -->
 
   <p>
     <a href="#key-features">Features</a> •
@@ -41,9 +45,9 @@
 
   <h3>Dashboard Preview (Light & Dark Theme)</h3>
   <p>
-    <img src="assets/screenshots/01_openwrt-router-dashboard-light-mode.jpeg" width="340" alt="YALA OpenWrt Dashboard Light Mode" />
+    <img src="assets/screenshots/1_dashboard-light.jpeg" width="340" alt="YALA OpenWrt Dashboard Light Mode" />
     &nbsp;&nbsp;&nbsp;&nbsp;
-    <img src="assets/screenshots/02_openwrt-router-dashboard-dark-mode.jpeg" width="340" alt="YALA OpenWrt Dashboard Dark Mode" />
+    <img src="assets/screenshots/2_dashboard-dark.jpeg" width="340" alt="YALA OpenWrt Dashboard Dark Mode" />
   </p>
 </div>
 
@@ -59,7 +63,7 @@ Use YALA on your home LAN or over VPN to watch live wired and wireless client tr
 
 ### Mobile & Tablet Form Factors
 
-- **Phones:** Android (7.0 Nougat through Android 16) and iPhone (iOS 15.0+).
+- **Phones:** Android (8.0 Oreo through Android 16) and iPhone (iOS 15.0+).
 - **Tablets & iPads:** Multi-column adaptive layouts for Android tablets and iPadOS split views.
 - **Foldables & ChromeOS:** Hinge/fold-aware layouts for foldable phones and Chromebook Android runtimes, plus Android XR support.
 
@@ -68,7 +72,7 @@ Use YALA on your home LAN or over VPN to watch live wired and wireless client tr
 
 ### Compatible Router Firmwares
 
-Works with stock **OpenWrt (19.07 through 25.x and snapshots)** as well as LuCI/ubus-based forks including **ImmortalWrt**, **Turris OS**, **GL.iNet** (with LuCI/RPC enabled), **FriendlyWrt**, and **Gargoyle** across ARM, MIPS, and x86_64 hardware (Linksys, TP-Link, Netgear, ASUS, Xiaomi, NanoPi, x86 boxes, etc.), including **Dumb AP** setups.
+Works with stock **OpenWrt (19.07 through 25.x and snapshots)** as well as LuCI/ubus-based forks including **ImmortalWrt**, **Turris OS**, **GL.iNet** (with LuCI/RPC enabled), **FriendlyWrt**, and **Gargoyle** across ARM, MIPS, and x86_64 hardware (Linksys, Jio, TP-Link, Netgear, ASUS, Xiaomi, NanoPi, x86 boxes, etc.), including **Dumb AP** setups.
 
 ---
 
@@ -169,138 +173,112 @@ Works with stock **OpenWrt (19.07 through 25.x and snapshots)** as well as LuCI/
 <table>
   <tr>
     <td width="25%" align="center" valign="top">
+      <b>Login Screen</b><br/><br/>
+      <img src="assets/screenshots/3_login_page.jpeg" width="165" height="350" alt="Login Screen"/>
+    </td>
+    <td width="25%" align="center" valign="top">
       <b>Dashboard (Light)</b><br/><br/>
-      <img src="assets/screenshots/01_openwrt-router-dashboard-light-mode.jpeg" width="165" alt="OpenWrt Router Dashboard Light Mode"/>
+      <img src="assets/screenshots/1_dashboard-light.jpeg" width="165" height="350" alt="Dashboard Light Mode"/>
     </td>
     <td width="25%" align="center" valign="top">
       <b>Dashboard (Dark)</b><br/><br/>
-      <img src="assets/screenshots/02_openwrt-router-dashboard-dark-mode.jpeg" width="165" alt="OpenWrt Router Dashboard Dark Mode"/>
+      <img src="assets/screenshots/2_dashboard-dark.jpeg" width="165" height="350" alt="Dashboard Dark Mode"/>
+    </td>
+    <td width="25%" align="center" valign="top">
+      <b>System Vitals</b><br/><br/>
+      <img src="assets/screenshots/4_dashboard-2.jpeg" width="165" height="350" alt="System Vitals"/>
+    </td>
+  </tr>
+  <tr>
+    <td width="25%" align="center" valign="top">
+      <b>Network Cards</b><br/><br/>
+      <img src="assets/screenshots/5_dashboard-3.jpeg" width="165" height="350" alt="Network Cards"/>
     </td>
     <td width="25%" align="center" valign="top">
       <b>Connected Clients</b><br/><br/>
-      <img src="assets/screenshots/03_openwrt-connected-clients-device-control.jpeg" width="165" alt="OpenWrt Connected Clients and Device Control"/>
+      <img src="assets/screenshots/6_clients.jpeg" width="165" height="350" alt="Connected Clients"/>
     </td>
     <td width="25%" align="center" valign="top">
-      <b>Bandwidth Monitor (Live)</b><br/><br/>
-      <img src="assets/screenshots/04_openwrt-live-bandwidth-monitor-traffic.jpeg" width="165" alt="OpenWrt Live Bandwidth Monitor"/>
+      <b>Interfaces</b><br/><br/>
+      <img src="assets/screenshots/7_interfaces.jpeg" width="165" height="350" alt="Interfaces"/>
+    </td>
+    <td width="25%" align="center" valign="top">
+      <b>Interface Details</b><br/><br/>
+      <img src="assets/screenshots/8_interfaces-1.jpeg" width="165" height="350" alt="Interface Details"/>
     </td>
   </tr>
   <tr>
     <td width="25%" align="center" valign="top">
-      <b>Wireless &amp; Wi-Fi</b><br/><br/>
-      <img src="assets/screenshots/05_openwrt-wifi-wireless-ssid-management.jpeg" width="165" alt="OpenWrt Wi-Fi and SSID Management"/>
+      <b>Wireless Radios</b><br/><br/>
+      <img src="assets/screenshots/9_wireless.jpeg" width="165" height="350" alt="Wireless Radios"/>
     </td>
     <td width="25%" align="center" valign="top">
-      <b>Firewall &amp; Security</b><br/><br/>
-      <img src="assets/screenshots/06_openwrt-firewall-nftables-security-zones.jpeg" width="165" alt="OpenWrt Firewall and Security"/>
+      <b>System Info</b><br/><br/>
+      <img src="assets/screenshots/10_system.jpeg" width="165" height="350" alt="System Info"/>
     </td>
-    <td width="25%" align="center" valign="top">
-      <b>Parental Controls</b><br/><br/>
-      <img src="assets/screenshots/07_openwrt-parental-controls-dns-filtering.jpeg" width="165" alt="OpenWrt Parental Controls and DNS Filtering"/>
-    </td>
-    <td width="25%" align="center" valign="top">
-      <b>Package Manager (APK / OPKG)</b><br/><br/>
-      <img src="assets/screenshots/08_openwrt-apk-opkg-package-manager.jpeg" width="165" alt="OpenWrt APK and OPKG Package Manager"/>
-    </td>
-  </tr>
-  <tr>
-    <td width="25%" align="center" valign="top">
-      <b>Network Diagnostics</b><br/><br/>
-      <img src="assets/screenshots/09_openwrt-network-diagnostics-dns-benchmark.jpeg" width="165" alt="OpenWrt Network Diagnostics and DNS Benchmark"/>
-    </td>
-    <td width="25%" align="center" valign="top">
-      <b>Usage Stats (nlbwmon)</b><br/><br/>
-      <img src="assets/screenshots/10_openwrt-bandwidth-usage-statistics-nlbwmon.jpeg" width="165" alt="OpenWrt Bandwidth Usage Statistics"/>
-    </td>
-    <td width="25%" align="center" valign="top">
-      <b>Bandwidth Throttling</b><br/><br/>
-      <img src="assets/screenshots/11_openwrt-per-device-bandwidth-throttling-qos.jpeg" width="165" alt="OpenWrt Per-Device Bandwidth Throttling"/>
-    </td>
-    <td width="25%" align="center" valign="top">
-      <b>SSH Console</b><br/><br/>
-      <img src="assets/screenshots/12_openwrt-ssh-terminal-console-shell.jpeg" width="165" alt="OpenWrt Interactive SSH Terminal Console"/>
-    </td>
-  </tr>
-  <tr>
-    <td width="25%" align="center" valign="top">
-      <b>Network Interfaces</b><br/><br/>
-      <img src="assets/screenshots/13_openwrt-network-interfaces-wan-lan-status.jpeg" width="165" alt="OpenWrt WAN and LAN Network Interfaces"/>
-    </td>
-    <td width="25%" align="center" valign="top">
-      <b>DSA Switch &amp; VLANs</b><br/><br/>
-      <img src="assets/screenshots/14_openwrt-dsa-switch-topology-vlan-ports.jpeg" width="165" alt="OpenWrt DSA Switch Topology and VLAN Ports"/>
-    </td>
-    <td width="25%" align="center" valign="top">
-      <b>System &amp; Thermals</b><br/><br/>
-      <img src="assets/screenshots/15_openwrt-system-cpu-ram-temperature-monitor.jpeg" width="165" alt="OpenWrt System Memory Load and Temperature Monitor"/>
-    </td>
-    <td width="25%" align="center" valign="top">
-      <b>Real-Time Metrics</b><br/><br/>
-      <img src="assets/screenshots/16_openwrt-realtime-cpu-ram-throughput-charts.jpeg" width="165" alt="OpenWrt Real-Time CPU RAM and Throughput Charts"/>
-    </td>
-  </tr>
-  <tr>
     <td width="25%" align="center" valign="top">
       <b>Storage Monitor</b><br/><br/>
-      <img src="assets/screenshots/17_openwrt-storage-usb-ssd-overlay-monitor.jpeg" width="165" alt="OpenWrt Storage Overlay and USB SSD Monitor"/>
+      <img src="assets/screenshots/11_storage.jpeg" width="165" height="350" alt="Storage Monitor"/>
     </td>
     <td width="25%" align="center" valign="top">
-      <b>DHCP &amp; DNS (DoH)</b><br/><br/>
-      <img src="assets/screenshots/18_openwrt-dhcp-leases-dnsmasq-doh-settings.jpeg" width="165" alt="OpenWrt DHCP Leases and Dnsmasq DNS Settings"/>
-    </td>
-    <td width="25%" align="center" valign="top">
-      <b>Firewall Zones &amp; NAT</b><br/><br/>
-      <img src="assets/screenshots/19_openwrt-firewall-zones-port-forwarding-rules.jpeg" width="165" alt="OpenWrt Firewall Zones and Port Forwarding"/>
-    </td>
-    <td width="25%" align="center" valign="top">
-      <b>VPN &amp; Tunneling</b><br/><br/>
-      <img src="assets/screenshots/20_openwrt-tailscale-vpn-cloudflare-tunnel.jpeg" width="165" alt="OpenWrt Tailscale VPN and Cloudflare Tunnel"/>
+      <b>Real-Time Charts</b><br/><br/>
+      <img src="assets/screenshots/12_realtime_charts.jpeg" width="165" height="350" alt="Real-Time Charts"/>
     </td>
   </tr>
   <tr>
     <td width="25%" align="center" valign="top">
-      <b>Firmware &amp; Backup Center</b><br/><br/>
-      <img src="assets/screenshots/21_openwrt-firmware-sysupgrade-backup-restore.jpeg" width="165" alt="OpenWrt Firmware Upgrade and Backup Center"/>
+      <b>DHCP & DNS</b><br/><br/>
+      <img src="assets/screenshots/13_dhcp_dns.jpeg" width="165" height="350" alt="DHCP & DNS"/>
     </td>
     <td width="25%" align="center" valign="top">
-      <b>One-Tap SQM Install</b><br/><br/>
-      <img src="assets/screenshots/22_openwrt-one-tap-sqm-package-installer.jpeg" width="165" alt="OpenWrt One-Tap SQM Package Installation"/>
+      <b>Firewall Rules</b><br/><br/>
+      <img src="assets/screenshots/14_firewall.jpeg" width="165" height="350" alt="Firewall Rules"/>
     </td>
     <td width="25%" align="center" valign="top">
-      <b>Services &amp; Cron Jobs</b><br/><br/>
-      <img src="assets/screenshots/23_openwrt-procd-services-init-cron-jobs.jpeg" width="165" alt="OpenWrt Procd Services Init Scripts and Cron Jobs"/>
+      <b>Port Forwarding</b><br/><br/>
+      <img src="assets/screenshots/15_firewall-1.jpeg" width="165" height="350" alt="Port Forwarding"/>
     </td>
     <td width="25%" align="center" valign="top">
-      <b>System &amp; Kernel Logs</b><br/><br/>
-      <img src="assets/screenshots/24_openwrt-system-kernel-logs-viewer.jpeg" width="165" alt="OpenWrt System and Kernel Log Viewer"/>
+      <b>Services & System</b><br/><br/>
+      <img src="assets/screenshots/16_services_system.jpeg" width="165" height="350" alt="Services & System"/>
     </td>
   </tr>
   <tr>
     <td width="25%" align="center" valign="top">
-      <b>Login &amp; LAN Discovery</b><br/><br/>
-      <img src="assets/screenshots/25_openwrt-router-login-lan-auto-discovery.jpeg" width="165" alt="OpenWrt Router Login and LAN Auto Discovery"/>
+      <b>Parental Controls</b><br/><br/>
+      <img src="assets/screenshots/17_parental_controls.jpeg" width="165" height="350" alt="Parental Controls"/>
     </td>
     <td width="25%" align="center" valign="top">
-      <b>Dashboard Modules</b><br/><br/>
-      <img src="assets/screenshots/26_openwrt-dashboard-modules-services-overview.jpeg" width="165" alt="OpenWrt Dashboard Modules Overview"/>
+      <b>Parental Rules</b><br/><br/>
+      <img src="assets/screenshots/18_parental_controls-1.jpeg" width="165" height="350" alt="Parental Rules"/>
     </td>
     <td width="25%" align="center" valign="top">
-      <b>Settings &amp; Themes</b><br/><br/>
-      <img src="assets/screenshots/27_openwrt-material-you-theme-dashboard-settings.jpeg" width="165" alt="Material You Theme and Dashboard Settings"/>
+      <b>Settings (PlayStore)</b><br/><br/>
+      <img src="assets/screenshots/20-settings-playstore.jpeg" width="165" height="350" alt="Settings PlayStore"/>
     </td>
     <td width="25%" align="center" valign="top">
-      <b>Router Capabilities</b><br/><br/>
-      <img src="assets/screenshots/28_openwrt-router-capabilities-rpc-settings.jpeg" width="165" alt="OpenWrt Router Capabilities and RPC Settings"/>
+      <b>Settings (Community)</b><br/><br/>
+      <img src="assets/screenshots/20-settings-community.jpeg" width="165" height="350" alt="Settings Community"/>
     </td>
   </tr>
   <tr>
     <td colspan="2" width="50%" align="center" valign="top">
-      <b>More Tools Menu</b><br/><br/>
-      <img src="assets/screenshots/29_openwrt-more-tools-router-management-menu.jpeg" width="165" alt="OpenWrt More Tools and Management Menu"/>
+      <b>Tools & More Menu</b><br/><br/>
+      <img src="assets/screenshots/21-more.jpeg" width="165" height="350" alt="Tools & More Menu"/>
     </td>
     <td colspan="2" width="50%" align="center" valign="top">
-      <b>About &amp; License</b><br/><br/>
-      <img src="assets/screenshots/30_openwrt-about-gplv3-license-credits.jpeg" width="165" alt="Yet Another LuCI App About and GPLv3 License"/>
+      <b>Network Diagnostics</b><br/><br/>
+      <img src="assets/screenshots/19_diagnostic.jpeg" width="165" height="350" alt="Network Diagnostics"/>
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" width="50%" align="center" valign="top">
+      <b>Package Manager (Tablet)</b><br/><br/>
+      <img src="assets/screenshots/19_packagemanager.png" width="340" style="max-width: 100%; height: auto;" alt="Package Manager Tablet"/>
+    </td>
+    <td colspan="2" width="50%" align="center" valign="top">
+      <b>About & App Info (Tablet)</b><br/><br/>
+      <img src="assets/screenshots/22-about.png" width="340" style="max-width: 100%; height: auto;" alt="About & App Info Tablet"/>
     </td>
   </tr>
 </table>
@@ -308,48 +286,48 @@ Works with stock **OpenWrt (19.07 through 25.x and snapshots)** as well as LuCI/
 <br>
 
 <details>
-  <summary><b>Show More Tablet &amp; Large Screen Screenshots (8 Views)</b></summary>
+  <summary><b>Show More Tablet & Large Screen Screenshots (8 Views)</b></summary>
   <br>
   <p>YALA automatically adapts its layout on tablets, iPads, foldables, and Chromebooks to take full advantage of wider screens:</p>
   <table>
     <tr>
       <td width="50%" align="center" valign="top">
-        <b>Dashboard (Dark Mode Tablet Layout)</b><br/><br/>
-        <img src="assets/screenshots/Tab/01_openwrt-tablet-router-dashboard-dark-mode.png" width="480" style="max-width: 100%; height: auto;" alt="Tablet OpenWrt Router Dashboard Dark Mode"/>
+        <b>Multi-Router Profiles & Quick Switch</b><br/><br/>
+        <img src="assets/screenshots/Tab/tab_1.png" width="480" style="max-width: 100%; height: auto;" alt="Tablet Login & Profiles"/>
       </td>
       <td width="50%" align="center" valign="top">
-        <b>Connected Clients &amp; Device Control</b><br/><br/>
-        <img src="assets/screenshots/Tab/02_openwrt-tablet-connected-clients-device-control.png" width="480" style="max-width: 100%; height: auto;" alt="Tablet Connected Clients and Device Control"/>
-      </td>
-    </tr>
-    <tr>
-      <td width="50%" align="center" valign="top">
-        <b>Live Bandwidth Monitor</b><br/><br/>
-        <img src="assets/screenshots/Tab/03_openwrt-tablet-live-bandwidth-monitor-traffic.png" width="480" style="max-width: 100%; height: auto;" alt="Tablet Live Bandwidth Monitor"/>
-      </td>
-      <td width="50%" align="center" valign="top">
-        <b>Wireless Overview &amp; Multi-Radio Management</b><br/><br/>
-        <img src="assets/screenshots/Tab/04_openwrt-tablet-wifi-wireless-ssid-management.png" width="480" style="max-width: 100%; height: auto;" alt="Tablet Wi-Fi and Wireless Management"/>
+        <b>Connected Clients & Device Details</b><br/><br/>
+        <img src="assets/screenshots/Tab/tab_2.png" width="480" style="max-width: 100%; height: auto;" alt="Tablet Connected Clients"/>
       </td>
     </tr>
     <tr>
       <td width="50%" align="center" valign="top">
-        <b>Firewall &amp; Security (fw4 / nftables)</b><br/><br/>
-        <img src="assets/screenshots/Tab/05_openwrt-tablet-firewall-nftables-security-zones.png" width="480" style="max-width: 100%; height: auto;" alt="Tablet Firewall and Security Zones"/>
+        <b>Network Interfaces & DSA Switch Topology</b><br/><br/>
+        <img src="assets/screenshots/Tab/tab_3.png" width="480" style="max-width: 100%; height: auto;" alt="Tablet Network Interfaces"/>
       </td>
       <td width="50%" align="center" valign="top">
-        <b>Parental Controls &amp; DNS Filtering</b><br/><br/>
-        <img src="assets/screenshots/Tab/06_openwrt-tablet-parental-controls-dns-filtering.png" width="480" style="max-width: 100%; height: auto;" alt="Tablet Parental Controls"/>
+        <b>Wireless Overview & Multi-Radio Management</b><br/><br/>
+        <img src="assets/screenshots/Tab/tab_4.png" width="480" style="max-width: 100%; height: auto;" alt="Tablet Wireless Management"/>
       </td>
     </tr>
     <tr>
       <td width="50%" align="center" valign="top">
-        <b>Package Manager (OPKG &amp; APK Updates)</b><br/><br/>
-        <img src="assets/screenshots/Tab/07_openwrt-tablet-opkg-package-manager-updates.png" width="480" style="max-width: 100%; height: auto;" alt="Tablet OPKG Package Manager"/>
+        <b>Device Management & Modules Menu</b><br/><br/>
+        <img src="assets/screenshots/Tab/tab_5.png" width="480" style="max-width: 100%; height: auto;" alt="Tablet Device Management Menu"/>
       </td>
       <td width="50%" align="center" valign="top">
-        <b>Network Diagnostics &amp; Routing Table</b><br/><br/>
-        <img src="assets/screenshots/Tab/08_openwrt-tablet-network-diagnostics-routes-arp.png" width="480" style="max-width: 100%; height: auto;" alt="Tablet Network Diagnostics and Routing Table"/>
+        <b>DHCP & DNS Management</b><br/><br/>
+        <img src="assets/screenshots/Tab/tab_6.png" width="480" style="max-width: 100%; height: auto;" alt="Tablet DHCP and DNS"/>
+      </td>
+    </tr>
+    <tr>
+      <td width="50%" align="center" valign="top">
+        <b>Services, Init Scripts, Cron & Dynamic DNS</b><br/><br/>
+        <img src="assets/screenshots/Tab/tab_7.png" width="480" style="max-width: 100%; height: auto;" alt="Tablet Services and System"/>
+      </td>
+      <td width="50%" align="center" valign="top">
+        <b>App Settings & Customization</b><br/><br/>
+        <img src="assets/screenshots/Tab/tab_8.png" width="480" style="max-width: 100%; height: auto;" alt="Tablet Settings"/>
       </td>
     </tr>
   </table>
@@ -418,7 +396,6 @@ yala/
 │   ├── utils/                 # Security guardrails, HTTP client managers & platform utilities
 │   ├── widgets/               # Shared UI widgets, gauges, preflight dialogs & charts
 │   └── main.dart              # Application entry point & LicenseRegistry setup
-├── scripts/                   # F-Droid changelog sync & release scripts
 ├── store-badges/              # Store and release download badges
 ├── test/                      # Unit, widget, and integration tests
 ├── pubspec.yaml               # Flutter package specification & dependencies
@@ -476,7 +453,7 @@ apk add rpcd-mod-luci rpcd-mod-iwinfo luci-mod-status
 
 ### Prerequisites
 
-- **Flutter SDK:** 3.47.1+ (minimum 3.32.0+ for Dart `^3.8.1`)
+- **Flutter SDK:** 3.47.1+ (minimum 3.27.0+)
 - **Dart SDK:** 3.8.1+
 - **JDK:** OpenJDK 21 (17+ supported)
 - **Android SDK:** API level 36/37 (`compileSdk 37`, `targetSdk 36`)
@@ -515,7 +492,7 @@ flutter run
   ```bash
   flutter build ios --no-codesign --release
   ```
-  *(Or run the manual `.github/workflows/build-ipa.yml` workflow. Pre-built test IPAs are published on [GitHub Releases](https://github.com/nightcodex7/yala/releases/tag/v2.8.14-beta-ipa).)*
+  *(Or run the manual `.github/workflows/build-ipa.yml` workflow. Pre-built test IPAs are published on [GitHub Releases](https://github.com/nightcodex7/yala/releases/tag/v2.8.10-beta-ipa).)*
 
 </details>
 
