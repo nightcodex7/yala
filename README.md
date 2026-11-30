@@ -1,21 +1,25 @@
 # YALA (Yet Another LuCI App): OpenWrt & LuCI Router Manager
 
 <div align="center">
-  <img src="assets/images/app_logo.png" width="120" alt="YALA OpenWrt & LuCI Router Manager Logo" />
+  <img src="assets/images/app_logo_readme.png" width="112" alt="YALA OpenWrt & LuCI Router Manager Logo" />
   <h2>Open-Source OpenWrt & LuCI Client for Android and iOS</h2>
 
   [![Version](https://img.shields.io/github/v/release/nightcodex7/yala?style=for-the-badge&logo=github&color=blue&label=Version)](https://github.com/nightcodex7/yala/releases/latest)
   [![Downloads](https://img.shields.io/github/downloads/nightcodex7/yala/total.svg?style=for-the-badge&logo=github&color=blue)](https://github.com/nightcodex7/yala/releases)
   [![Page Views](https://api.visitorbadge.io/api/visitors?path=nightcodex7%2Fyala&label=Page%20Views&style=for-the-badge&labelColor=555555&countColor=0175C2)](https://github.com/nightcodex7/yala)
+  [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg?style=for-the-badge)](LICENSE)<br>
   [![Platform Android](https://img.shields.io/badge/Platform-Android-3DDC84?style=for-the-badge&logo=android&logoColor=white)](https://play.google.com/store/apps/details?id=com.nightcode.luci)
   [![Platform iOS](https://img.shields.io/badge/Platform-iOS_(Beta)-000000?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/nightcodex7/yala/releases)
-  [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg?style=for-the-badge)](LICENSE)
   [![OpenWrt](https://img.shields.io/badge/OpenWrt-19.07--25.x-1589F0?style=for-the-badge&logo=openwrt&logoColor=white)](https://openwrt.org)
 
   <br>
 
   <p>
-    <a href="https://play.google.com/store/apps/details?id=com.nightcode.luci&referrer=utm_source%3Dgithub%26utm_medium%3Dreadme%26utm_campaign%3Dplay_badge"><img src="store-badges/google.webp" alt="Get it on Google Play" height="60" /></a>&nbsp;&nbsp;<a href="https://f-droid.org/packages/com.nightcode.luci/"><img src="store-badges/fdroid.webp" alt="Get it on F-Droid" height="60" /></a>&nbsp;&nbsp;<a href="https://github.com/nightcodex7/yala/releases/latest"><img src="store-badges/github.webp" alt="Get it on GitHub" height="60" /></a>
+    <a href="https://play.google.com/store/apps/details?id=com.nightcode.luci&referrer=utm_source%3Dgithub%26utm_medium%3Dreadme%26utm_campaign%3Dplay_badge"><img src="store-badges/google.webp" alt="Get it on Google Play" height="60" /></a>
+    &nbsp;&nbsp;&nbsp;&nbsp;
+    <a href="https://f-droid.org/packages/com.nightcode.luci/"><img src="store-badges/fdroid.webp" alt="Get it on F-Droid" height="60" /></a>
+    &nbsp;&nbsp;&nbsp;&nbsp;
+    <a href="https://github.com/nightcodex7/yala/releases/latest"><img src="store-badges/github.webp" alt="Get it on GitHub" height="60" /></a>
   </p>
 
   <p>
