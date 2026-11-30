@@ -172,6 +172,14 @@ yala_router_profiles_*.json
 # Generated files
 **/android/app/src/main/java/io/flutter/plugins/GeneratedPluginRegistrant.java
 
+# Local drafts, worktrees & standalone release artifacts
+MR_DRAFT.md
+.worktrees/
+/output/
+*.apk
+*.aab
+*.ipa
+
 # Exceptions to above rules
 !**/ios/**/default.mode1v3
 !**/ios/**/default.mode2v3
