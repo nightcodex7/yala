@@ -18,6 +18,10 @@
     <img src="store-badges/google.webp" alt="Get it on Google Play" height="60" />
   </a>
   &nbsp;&nbsp;
+  <a href="https://f-droid.org/packages/com.nightcode.luci/">
+    <img src="store-badges/fdroid.webp" alt="Get it on F-Droid" height="60" />
+  </a>
+  &nbsp;&nbsp;
   <a href="https://github.com/nightcodex7/yala/releases/latest">
     <img src="store-badges/github.webp" alt="Get it on GitHub" height="60" />
   </a>
@@ -27,10 +31,6 @@
       <b>iOS Beta IPA Available on GitHub Releases</b>
     </a>
   </p>
-  <!-- &nbsp;&nbsp;
-  <a href="https://f-droid.org/packages/com.nightcode.luci/">
-    <img src="store-badges/fdroid.webp" alt="Get it on F-Droid" height="60" />
-  </a> -->
 
   <p>
     <a href="#key-features">Features</a> •

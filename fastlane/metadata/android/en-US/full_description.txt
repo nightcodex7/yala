@@ -3,7 +3,7 @@ Manage OpenWrt routers directly from Android with a modern, high-performance int
 Yet Another LuCI App (YALA) is a privacy-first mobile client connecting directly to your router via LuCI HTTP/HTTPS, ubus JSON-RPC, and SSH. Designed for phones, tablets, and foldables, it runs completely cloud-free without telemetry.
 
 COMPATIBLE FIRMWARES & ROUTERS
-Works with OpenWrt (19.07–25.x+), ImmortalWrt, Turris OS, GL.iNet, Gargoyle, and FriendlyWrt across TP-Link, Netgear, Linksys, Asus, and x86/ARM devices with LuCI or ubus RPC.
+Works with OpenWrt (19.07–25.x+), ImmortalWrt, Turris OS, GL.iNet, Gargoyle, and FriendlyWrt across TP-Link, Netgear, Jio, Linksys, Asus, and x86/ARM devices with LuCI or ubus RPC.
 
 KEY FEATURES
 

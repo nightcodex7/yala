@@ -31,7 +31,7 @@ void main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
   // Prevent runtime font fetching from Google servers (e.g. fonts.gstatic.com)
-  // Ensures 100% offline self-containment for F-Droid and reproducible builds.
+  // Ensures 100% offline self-containment for F-Droid builds.
   GoogleFonts.config.allowRuntimeFetching = false;
 
   // Modern Android Edge-to-Edge System Bar Integration

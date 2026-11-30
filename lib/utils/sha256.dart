@@ -6,8 +6,8 @@ import 'dart:typed_data';
 
 /// Minimal pure Dart implementation of SHA-256 (FIPS 180-4 / RFC 6234).
 ///
-/// Implemented locally to avoid external crypto dependencies and ensure
-/// 100% reproducible builds across all target platforms (including F-Droid).
+/// Implemented locally to avoid external crypto dependencies and keep builds
+/// self-contained across all target platforms (including F-Droid).
 class Sha256 {
   static const List<int> _k = [
     0x428a2f98,
