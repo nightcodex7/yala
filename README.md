@@ -33,8 +33,8 @@
     <a href="#supported-devices--compatibility">Compatibility</a> •
     <a href="#screenshots">Screenshots</a> •
     <a href="#router-requirements--setup">Router Setup</a> •
-    <a href="#building--running">Build from Source</a> •
-    <a href="PRIVACY_POLICY.md">Privacy Policy</a>
+    <!-- <a href="#building--running">Build from Source</a> •
+    <a href="PRIVACY_POLICY.md">Privacy Policy</a> -->
   </p>
 
   <br>
@@ -57,6 +57,10 @@ Use YALA on your home LAN or over VPN to watch live wired and wireless client tr
 
 ## Supported Devices & Compatibility
 
+<details>
+<summary><b>Show Supported Platforms, Form Factors &amp; Router Firmwares</b></summary>
+<br>
+
 ### Mobile & Tablet Form Factors
 
 - **Phones:** Android (7.0 Nougat through Android 16) and iPhone (iOS 15.0+).
@@ -69,6 +73,8 @@ Use YALA on your home LAN or over VPN to watch live wired and wireless client tr
 ### Compatible Router Firmwares
 
 Works with stock **OpenWrt (19.07 through 25.x and snapshots)** as well as LuCI/ubus-based forks including **ImmortalWrt**, **Turris OS**, **GL.iNet** (with LuCI/RPC enabled), **FriendlyWrt**, and **Gargoyle** across ARM, MIPS, and x86_64 hardware (Linksys, Jio, TP-Link, Netgear, ASUS, Xiaomi, NanoPi, x86 boxes, etc.), including **Dumb AP** setups.
+
+</details>
 
 ---
 
@@ -435,6 +441,10 @@ yala/
 
 ## Router Requirements & Setup
 
+<details>
+<summary><b>Show Required OpenWrt RPC Packages &amp; Setup Commands</b></summary>
+<br>
+
 YALA connects directly to your OpenWrt router over HTTP or HTTPS. Most stock OpenWrt builds with LuCI installed already work out of the box; for full dashboard, wireless, and bandwidth coverage, make sure the standard RPC packages below are present.
 
 ### OpenWrt 19.07 to 23.05 (OPKG)
@@ -455,6 +465,8 @@ apk add rpcd-mod-luci rpcd-mod-iwinfo luci-mod-status
 
 > [!TIP]
 > Optional packages such as `luci-app-nlbwmon` (persistent monthly usage & protocol stats), `luci-app-sqm` / `sqm-scripts` (Cake / FQ-CoDel QoS), and `tc-tiny` (per-device throttling) can be installed directly from inside YALA with built-in flash-space and RPC permission checks.
+
+</details>
 
 ---
 
@@ -523,6 +535,10 @@ flutter run
 
 ## Contributing
 
+<details>
+<summary><b>Show Contribution Guidelines &amp; Workflow</b></summary>
+<br>
+
 Contributions, bug reports, and suggestions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) before submitting pull requests.
 
 1. Fork this repository on GitHub (`nightcodex7/yala`).
@@ -530,6 +546,8 @@ Contributions, bug reports, and suggestions are welcome! Please read [CONTRIBUTI
 3. Commit your changes (`git commit -m 'feat: description of change'`).
 4. Push to the branch (`git push origin feature/your-feature-name`).
 5. Open a Pull Request.
+
+</details>
 
 ---
 
