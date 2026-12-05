@@ -1,0 +1,208 @@
+{
+  "name": "YALA (Yet Another LuCI App)",
+  "identifier": "com.nightcode.luci.source",
+  "sourceURL": "https://raw.githubusercontent.com/nightcodex7/yala/main/altstore.json",
+  "subtitle": "OpenWrt & LuCI Router Manager for iPhone & iPad",
+  "description": "Official AltStore & SideStore source for YALA (Yet Another LuCI App) — a GPLv3 open-source OpenWrt & LuCI router manager connecting directly to your router with zero cloud relays or telemetry.",
+  "iconURL": "https://raw.githubusercontent.com/nightcodex7/yala/main/ios/Runner/Assets.xcassets/AppIcon.appiconset/AppIcon~ios-marketing.png",
+  "headerURL": "https://raw.githubusercontent.com/nightcodex7/yala/main/assets/images/banner.png",
+  "website": "https://github.com/nightcodex7/yala",
+  "fediUsername": "nightcodex7",
+  "tintColor": "#C2410C",
+  "featuredApps": [
+    "com.nightcode.luci"
+  ],
+  "apps": [
+    {
+      "name": "Yet Another LuCI App",
+      "bundleIdentifier": "com.nightcode.luci",
+      "developerName": "@nightcodex7",
+      "subtitle": "OpenWrt & LuCI Router Manager for iPhone & iPad",
+      "localizedDescription": "YALA (Yet Another LuCI App) is a GPLv3 open-source iOS & iPadOS client for managing OpenWrt routers directly over LuCI JSON-RPC, ubus, and SSH — completely cloud-free and zero-telemetry.\n\nCompatible with OpenWrt (19.07–25.x+), ImmortalWrt, Turris OS, GL.iNet (with LuCI/RPC enabled), FriendlyWrt, and Gargoyle, including Dumb AP setups.\n\nKEY FEATURES:\n• Router Discovery & Vault: LAN subnet scanner, multi-router profiles, Apple iOS Keychain storage, and automatic /ubus & legacy CGI auth fallback.\n• Dashboard & Thermals: Live CPU, RAM, Swap, storage gauges, real-time throughput graphs, and SoC/Wi-Fi temperature sensors.\n• Clients & Bandwidth Control: Wired (conntrack), Wi-Fi, DHCP & Dumb AP clients, nlbwmon usage stats, and per-device speed caps.\n• Wireless & Guest Wi-Fi: 2.4/5/6 GHz radio inspection, station signal/bitrates, MAC ACLs with self-lockout guard, isolated Guest Wi-Fi, and QR sharing.\n• AdGuard Home & Parental Controls: Multi-instance AdGuard Home DNS sinkholes, filter lists, scheduled WAN blocks, and domain filtering.\n• SQM QoS, Firewall & VPN: Cake/FQ-CoDel bufferbloat tuning, fw3/fw4 zones & NAT, WireGuard, OpenVPN, Tailscale, NextDNS, and Cloudflare Tunnels.\n• Package Manager, SSH & Logs: Dual OPKG/APK package manager, persistent xterm SSH console, logread/dmesg viewer, firmware sysupgrade center, backups, and diagnostics.",
+      "iconURL": "https://raw.githubusercontent.com/nightcodex7/yala/main/ios/Runner/Assets.xcassets/AppIcon.appiconset/AppIcon~ios-marketing.png",
+      "tintColor": "#C2410C",
+      "category": "utilities",
+      "version": "2.8.14",
+      "buildVersion": "238",
+      "versionDate": "2026-11-30T08:11:44Z",
+      "versionDescription": "• Bounded per-host HTTP/RPC concurrency and throttled startup bursts to prevent router crashes on GL.iNet, OpenWrt 18.06/19.07+, and low-RAM devices\n• Added LAN router discovery and OpenWrt 18.06/19.07 CGI/ubus auth and HTTP-to-HTTPS redirect fallbacks\n• Fixed wired client traffic monitoring via conntrack, added nlbwmon setup helpers and QoS/flow-offloading preflight checks\n• Added bulk update actions (all or non-core packages) in Package Manager\n• Upgraded interactive SSH console, custom Firewall rules UX, and multi-sensor hwmon thermal parsing",
+      "downloadURL": "https://github.com/nightcodex7/yala/releases/download/v2.8.14-beta-ipa/Yet-Another-LuCI-App.ipa",
+      "size": 14961365,
+      "screenshots": {
+        "iphone": [
+          {
+            "imageURL": "https://raw.githubusercontent.com/nightcodex7/yala/main/assets/screenshots/02_openwrt-router-dashboard-dark-mode.jpeg",
+            "width": 716,
+            "height": 1540
+          },
+          {
+            "imageURL": "https://raw.githubusercontent.com/nightcodex7/yala/main/assets/screenshots/03_openwrt-connected-clients-device-control.jpeg",
+            "width": 716,
+            "height": 1540
+          },
+          {
+            "imageURL": "https://raw.githubusercontent.com/nightcodex7/yala/main/assets/screenshots/04_openwrt-live-bandwidth-monitor-traffic.jpeg",
+            "width": 716,
+            "height": 1540
+          },
+          {
+            "imageURL": "https://raw.githubusercontent.com/nightcodex7/yala/main/assets/screenshots/05_openwrt-wifi-wireless-ssid-management.jpeg",
+            "width": 716,
+            "height": 1540
+          },
+          {
+            "imageURL": "https://raw.githubusercontent.com/nightcodex7/yala/main/assets/screenshots/06_openwrt-firewall-nftables-security-zones.jpeg",
+            "width": 716,
+            "height": 1540
+          },
+          {
+            "imageURL": "https://raw.githubusercontent.com/nightcodex7/yala/main/assets/screenshots/07_openwrt-parental-controls-dns-filtering.jpeg",
+            "width": 716,
+            "height": 1540
+          },
+          {
+            "imageURL": "https://raw.githubusercontent.com/nightcodex7/yala/main/assets/screenshots/08_openwrt-apk-opkg-package-manager.jpeg",
+            "width": 716,
+            "height": 1540
+          },
+          {
+            "imageURL": "https://raw.githubusercontent.com/nightcodex7/yala/main/assets/screenshots/09_openwrt-network-diagnostics-dns-benchmark.jpeg",
+            "width": 716,
+            "height": 1540
+          }
+        ],
+        "ipad": [
+          {
+            "imageURL": "https://raw.githubusercontent.com/nightcodex7/yala/main/assets/screenshots/Tab/01_openwrt-tablet-router-dashboard-dark-mode.png",
+            "width": 2560,
+            "height": 1544
+          },
+          {
+            "imageURL": "https://raw.githubusercontent.com/nightcodex7/yala/main/assets/screenshots/Tab/02_openwrt-tablet-connected-clients-device-control.png",
+            "width": 2560,
+            "height": 1544
+          },
+          {
+            "imageURL": "https://raw.githubusercontent.com/nightcodex7/yala/main/assets/screenshots/Tab/03_openwrt-tablet-live-bandwidth-monitor-traffic.png",
+            "width": 2560,
+            "height": 1544
+          },
+          {
+            "imageURL": "https://raw.githubusercontent.com/nightcodex7/yala/main/assets/screenshots/Tab/04_openwrt-tablet-wifi-wireless-ssid-management.png",
+            "width": 2560,
+            "height": 1544
+          },
+          {
+            "imageURL": "https://raw.githubusercontent.com/nightcodex7/yala/main/assets/screenshots/Tab/05_openwrt-tablet-firewall-nftables-security-zones.png",
+            "width": 2560,
+            "height": 1544
+          },
+          {
+            "imageURL": "https://raw.githubusercontent.com/nightcodex7/yala/main/assets/screenshots/Tab/06_openwrt-tablet-parental-controls-dns-filtering.png",
+            "width": 2560,
+            "height": 1544
+          },
+          {
+            "imageURL": "https://raw.githubusercontent.com/nightcodex7/yala/main/assets/screenshots/Tab/07_openwrt-tablet-opkg-package-manager-updates.png",
+            "width": 2560,
+            "height": 1544
+          },
+          {
+            "imageURL": "https://raw.githubusercontent.com/nightcodex7/yala/main/assets/screenshots/Tab/08_openwrt-tablet-network-diagnostics-routes-arp.png",
+            "width": 2560,
+            "height": 1544
+          }
+        ]
+      },
+      "screenshotURLs": [
+        "https://raw.githubusercontent.com/nightcodex7/yala/main/assets/screenshots/02_openwrt-router-dashboard-dark-mode.jpeg",
+        "https://raw.githubusercontent.com/nightcodex7/yala/main/assets/screenshots/03_openwrt-connected-clients-device-control.jpeg",
+        "https://raw.githubusercontent.com/nightcodex7/yala/main/assets/screenshots/04_openwrt-live-bandwidth-monitor-traffic.jpeg",
+        "https://raw.githubusercontent.com/nightcodex7/yala/main/assets/screenshots/05_openwrt-wifi-wireless-ssid-management.jpeg",
+        "https://raw.githubusercontent.com/nightcodex7/yala/main/assets/screenshots/06_openwrt-firewall-nftables-security-zones.jpeg",
+        "https://raw.githubusercontent.com/nightcodex7/yala/main/assets/screenshots/07_openwrt-parental-controls-dns-filtering.jpeg",
+        "https://raw.githubusercontent.com/nightcodex7/yala/main/assets/screenshots/08_openwrt-apk-opkg-package-manager.jpeg",
+        "https://raw.githubusercontent.com/nightcodex7/yala/main/assets/screenshots/09_openwrt-network-diagnostics-dns-benchmark.jpeg"
+      ],
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {
+          "NSLocalNetworkUsageDescription": "Yet Another LuCI App requires local network access to discover, connect to, and manage your OpenWrt router."
+        }
+      },
+      "versions": [
+        {
+          "version": "2.8.14",
+          "buildVersion": "238",
+          "date": "2026-11-30T08:11:44Z",
+          "localizedDescription": "• Bounded per-host HTTP/RPC concurrency and throttled startup bursts to prevent router crashes on GL.iNet, OpenWrt 18.06/19.07+, and low-RAM devices\n• Added LAN router discovery and OpenWrt 18.06/19.07 CGI/ubus auth and HTTP-to-HTTPS redirect fallbacks\n• Fixed wired client traffic monitoring via conntrack, added nlbwmon setup helpers and QoS/flow-offloading preflight checks\n• Added bulk update actions (all or non-core packages) in Package Manager\n• Upgraded interactive SSH console, custom Firewall rules UX, and multi-sensor hwmon thermal parsing",
+          "downloadURL": "https://github.com/nightcodex7/yala/releases/download/v2.8.14-beta-ipa/Yet-Another-LuCI-App.ipa",
+          "size": 14961365,
+          "sha256": "bf99758c37c7cdc94ad4cc455fca353f37f1444a558612b37f94e4941500f633",
+          "minOSVersion": "15.0"
+        },
+        {
+          "version": "2.8.10",
+          "buildVersion": "237",
+          "date": "2026-11-09T13:18:59Z",
+          "localizedDescription": "• Hotfix: Fixed logread & dmesg RPC tuple parsing and added BusyBox fallbacks\n• Hotfix: Fixed Wi-Fi Access Control false self-device lockout triggers and Set<String> cast crash\n• Hotfix: Fixed Dashboard blank grey box on string-typed rc.list / service.list priority indexes",
+          "downloadURL": "https://github.com/nightcodex7/yala/releases/download/v2.8.10-beta-ipa/Yet-Another-LuCI-App.ipa",
+          "size": 14691192,
+          "sha256": "e71861692736131216c8d7d62af57280c95a2f7930ebef87dfb150119d41c40b",
+          "minOSVersion": "15.0"
+        },
+        {
+          "version": "2.8.9",
+          "buildVersion": "236",
+          "date": "2026-11-08T20:03:19Z",
+          "localizedDescription": "• Overhauled Parental Controls with avatars, scheduled WAN enforcement, domain filtering & bypass modes\n• Added interactive persistent xterm SSH console with quick keys & command snippets\n• Added per-device download/upload bandwidth throttling & throttling summary view\n• Added Advanced Reboot (dual-partition switching & ACPI power-off), logread/dmesg Log Viewer & Account Inspector\n• Expanded localizations to 12 languages (added Italian, Japanese & Ukrainian)",
+          "downloadURL": "https://github.com/nightcodex7/yala/releases/download/v2.8.9-beta-ipa/Yet-Another-LuCI-App.ipa",
+          "size": 14676383,
+          "sha256": "1be4e6ab6f3afcff28a9234a6347d931d2f22e2cf7718cc5770d7a33576e1a9e",
+          "minOSVersion": "15.0"
+        },
+        {
+          "version": "2.6.0",
+          "buildVersion": "232",
+          "date": "2026-10-24T18:55:22Z",
+          "localizedDescription": "• Added Firmware Upgrade Center with official OpenWrt release checks, SHA256 verification & sysupgrade\n• Added privacy-redacted JSON router config export\n• Added native router-side WAN speed test engine with multi-stage sampling\n• UI revamps, responsive dialog improvements & localization coverage updates",
+          "downloadURL": "https://github.com/nightcodex7/yala/releases/download/v2.6.0-beta-ipa/Yet-Another-LuCI-App.ipa",
+          "size": 13523734,
+          "sha256": "18ec720d96bcc34f7cc74a40ac173a453783824d0aae9283166bde4960cf60c8",
+          "minOSVersion": "15.0"
+        },
+        {
+          "version": "2.5.1",
+          "buildVersion": "229",
+          "date": "2026-10-16T14:11:52Z",
+          "localizedDescription": "• Added AdGuard Home DNS sinkhole management, filter lists, query stats & multi-instance profiles\n• Enhanced Firewall rule management across fw3 (iptables) and fw4 (nftables)\n• Added per-device IPv4 and IPv6 internet access toggles & self-lockout guardrails",
+          "downloadURL": "https://github.com/nightcodex7/yala/releases/download/v2.5.1-beta-ipa/Yet-Another-LuCI-App.ipa",
+          "size": 13083774,
+          "sha256": "114761f0731c3927cd9dbbf4d93c570919ab1c7c542d721dee458f9df88441c8",
+          "minOSVersion": "15.0"
+        },
+        {
+          "version": "2.2.5",
+          "buildVersion": "225",
+          "date": "2026-10-06T16:12:25Z",
+          "localizedDescription": "• Added real-time Bandwidth Monitor, SQM QoS (Cake / FQ-CoDel) & Storage monitoring\n• Multi-router credential isolation, live hostname editor & RPC permissions dialog\n• Locally bundled Geist & Geist Mono fonts with zero runtime network fetching",
+          "downloadURL": "https://github.com/nightcodex7/yala/releases/download/v2.2.5-beta-ipa/Yet-Another-LuCI-App.ipa",
+          "size": 12511993,
+          "sha256": "57a1eab67a3994a6c1a4b1764a1e9853a0f5d4b07a70414b8b3db0c17281f4c7",
+          "minOSVersion": "15.0"
+        },
+        {
+          "version": "2.1.0",
+          "buildVersion": "224",
+          "date": "2026-10-01T11:55:01Z",
+          "localizedDescription": "• Added OPKG & APK Package Manager, Network Diagnostics Suite & SoC Hardware Temperature\n• Added wireless per-client traffic rates & 9 initial locales\n• Integrated iOS Files app backup/restore and MTD partition dumping",
+          "downloadURL": "https://github.com/nightcodex7/yala/releases/download/v2.1.0-beta-ipa/Yet-Another-LuCI-App.ipa",
+          "size": 11627549,
+          "sha256": "9d14176c9bf7f609617bb2bfd2ab59681d787aeb8027b8bdc815f6168489bb73",
+          "minOSVersion": "15.0"
+        }
+      ]
+    }
+  ],
+  "news": []
+}

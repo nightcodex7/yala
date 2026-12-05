@@ -49,5 +49,10 @@ jobs:
       - name: Analyze Project Source
         run: flutter analyze --fatal-warnings --no-fatal-infos
 
+      - name: Validate AltStore & SideStore Source
+        run: |
+          python3 scripts/test_update_altstore_source.py
+          python3 scripts/update_altstore_source.py --check
+
       - name: Run Tests
         run: flutter test

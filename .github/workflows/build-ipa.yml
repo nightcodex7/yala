@@ -18,6 +18,21 @@ name: Build iOS IPA
           pubspec.yaml default if blank)
         required: false
         type: string
+      publish_release:
+        description: >-
+          Publish GitHub prerelease and update AltStore/SideStore source
+          (altstore.json)
+        required: false
+        type: boolean
+        default: false
+      release_tag:
+        description: >-
+          Optional release tag override (defaults to v<version>-beta-ipa)
+        required: false
+        type: string
+  push:
+    tags:
+      - 'v*-beta-ipa'
 
 concurrency:
   group: build-ipa-${{ github.ref }}
@@ -28,7 +43,7 @@ jobs:
     name: Build Sideloadable IPA
     runs-on: macos-15
     permissions:
-      contents: read
+      contents: write
 
     steps:
       - name: Checkout Repository
@@ -119,3 +134,103 @@ jobs:
             output/Yet-Another-LuCI-App.ipa.sha256
           if-no-files-found: error
           retention-days: 14
+
+      - name: Resolve IPA Release Metadata
+        run: |
+          python3 - <<'PY'
+          import os, plistlib, zipfile
+
+          with zipfile.ZipFile("output/Yet-Another-LuCI-App.ipa", "r") as zf:
+              pl = plistlib.loads(zf.read("Payload/Runner.app/Info.plist"))
+
+          version = str(pl["CFBundleShortVersionString"]).strip()
+          build_num = str(pl.get("CFBundleVersion", "")).strip()
+          event_name = os.environ["EVENT_NAME"]
+          ref_name = os.environ["REF_NAME"]
+          publish_input = os.environ.get("PUBLISH_RELEASE", "false").lower() == "true"
+          tag_override = os.environ.get("RELEASE_TAG_INPUT", "").strip()
+
+          should_publish = event_name == "push" or publish_input
+          if tag_override:
+              tag = tag_override
+          elif event_name == "push":
+              tag = ref_name
+          else:
+              tag = f"v{version}-beta-ipa"
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
+              env_file.write(f"APP_VERSION={version}\n")
+              env_file.write(f"APP_BUILD={build_num}\n")
+              env_file.write(f"RELEASE_TAG={tag}\n")
+              env_file.write(
+                  f"SHOULD_PUBLISH={'true' if should_publish else 'false'}\n"
+              )
+          PY
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          RELEASE_TAG_INPUT: ${{ inputs.release_tag }}
+
+      - name: Generate iOS Release Notes
+        if: env.SHOULD_PUBLISH == 'true'
+        run: |
+          python3 scripts/update_altstore_source.py \
+            --ipa output/Yet-Another-LuCI-App.ipa \
+            --write-release-notes "$RUNNER_TEMP/release_notes.md"
+
+      - name: Publish iOS Beta GitHub Release
+        if: env.SHOULD_PUBLISH == 'true'
+        uses: ncipollo/release-action@339a81892b84b4eeb0f6e744e4574d79d0d9b8dd # v1
+        with:
+          tag: ${{ env.RELEASE_TAG }}
+          name: YALA v${{ env.APP_VERSION }} (iOS Beta)
+          prerelease: true
+          allowUpdates: true
+          bodyFile: ${{ runner.temp }}/release_notes.md
+          artifacts: "output/Yet-Another-LuCI-App.ipa,output/Yet-Another-LuCI-App.ipa.sha256"
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Update AltStore & SideStore Source
+        if: env.SHOULD_PUBLISH == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cp scripts/update_altstore_source.py "$RUNNER_TEMP/update_altstore_source.py"
+          if [ -f CHANGELOG.md ]; then
+            cp CHANGELOG.md "$RUNNER_TEMP/CHANGELOG.md"
+          fi
+          rm -rf "$RUNNER_TEMP/changelogs"
+          if [ -d fastlane/metadata/android/en-US/changelogs ]; then
+            cp -R fastlane/metadata/android/en-US/changelogs "$RUNNER_TEMP/changelogs"
+          fi
+
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')"
+          git reset --hard HEAD
+          git -c "http.https://github.com/.extraheader=$AUTH_HEADER" fetch origin main
+          git checkout -B altstore-sync origin/main
+
+          EXTRA_ARGS=""
+          if [ -f "$RUNNER_TEMP/CHANGELOG.md" ]; then
+            EXTRA_ARGS="$EXTRA_ARGS --changelog $RUNNER_TEMP/CHANGELOG.md"
+          fi
+          if [ -d "$RUNNER_TEMP/changelogs" ]; then
+            EXTRA_ARGS="$EXTRA_ARGS --fastlane-changelogs-dir $RUNNER_TEMP/changelogs"
+          fi
+
+          python3 "$RUNNER_TEMP/update_altstore_source.py" \
+            --ipa output/Yet-Another-LuCI-App.ipa \
+            --tag "$RELEASE_TAG" \
+            $EXTRA_ARGS \
+            --check
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add altstore.json
+          if git diff --cached --quiet; then
+            echo "No changes to altstore.json"
+            exit 0
+          fi
+
+          git commit -m "chore(ios): update altstore.json for ${RELEASE_TAG} [skip ci]"
+          git -c "http.https://github.com/.extraheader=$AUTH_HEADER" push origin HEAD:main
