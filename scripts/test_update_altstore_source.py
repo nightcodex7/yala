@@ -66,8 +66,8 @@ class UpdateAltStoreSourceTests(unittest.TestCase):
             ipa_path = tmp_path / "Yet-Another-LuCI-App.ipa"
             size, sha256 = _make_fake_ipa(
                 ipa_path,
-                version="2.10.1",
-                build_version="239",
+                version="99.0.0",
+                build_version="9999",
                 privacy={
                     "NSLocalNetworkUsageDescription": "LAN access",
                     "NSFaceIDUsageDescription": "Face ID lock",
@@ -77,7 +77,7 @@ class UpdateAltStoreSourceTests(unittest.TestCase):
             updater.update_source(
                 source_path,
                 ipa_path,
-                "v2.10.1-beta-ipa",
+                "v99.0.0-beta-ipa",
                 release_date="2026-12-05T12:00:00+05:30",
                 notes="Added biometric security lock.",
                 add_news=True,
@@ -86,12 +86,12 @@ class UpdateAltStoreSourceTests(unittest.TestCase):
             self.assertEqual(updater.validate_source(source_path), [])
             updated = json.loads(source_path.read_text(encoding="utf-8"))
             app = updated["apps"][0]
-            self.assertEqual(app["version"], "2.10.1")
-            self.assertEqual(app["buildVersion"], "239")
+            self.assertEqual(app["version"], "99.0.0")
+            self.assertEqual(app["buildVersion"], "9999")
             self.assertEqual(app["size"], size)
             self.assertEqual(
                 app["downloadURL"],
-                "https://github.com/nightcodex7/yala/releases/download/v2.10.1-beta-ipa/Yet-Another-LuCI-App.ipa",
+                "https://github.com/nightcodex7/yala/releases/download/v99.0.0-beta-ipa/Yet-Another-LuCI-App.ipa",
             )
             self.assertEqual(app["versions"][0]["sha256"], sha256)
             self.assertEqual(app["versions"][0]["date"], "2026-12-05T06:30:00Z")
@@ -103,13 +103,13 @@ class UpdateAltStoreSourceTests(unittest.TestCase):
                 },
             )
             self.assertEqual(len(updated["news"]), 1)
-            self.assertEqual(updated["news"][0]["identifier"], "yala-v2.10.1-beta-ipa")
+            self.assertEqual(updated["news"][0]["identifier"], "yala-v99.0.0-beta-ipa")
             self.assertTrue(updated["news"][0]["notify"])
 
             updater.update_source(
                 source_path,
                 ipa_path,
-                "v2.10.1-beta-ipa",
+                "v99.0.0-beta-ipa",
                 release_date="2026-12-05T12:00:00+05:30",
                 notes="Added biometric security lock.",
                 add_news=False,
