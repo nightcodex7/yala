@@ -1,0 +1,293 @@
+# Copyright (C) 2026 @nightcodex7
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+name: Build APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_name:
+        description: 'Optional version name override (e.g. 2.11.7-test; leaves pubspec.yaml default if blank)'
+        required: false
+        type: string
+      build_number:
+        description: 'Optional versionCode override (numeric, e.g. 240; leaves pubspec.yaml default if blank)'
+        required: false
+        type: string
+      split_per_abi:
+        description: 'Also build split-per-ABI APKs (armeabi-v7a, arm64-v8a, x86_64) alongside the universal APK'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Analyze & Test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Set Up Java
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Set Up Flutter
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: '3.50.2'
+          channel: 'stable'
+          cache: true
+
+      - name: Install Dependencies
+        run: flutter pub get
+
+      - name: Analyze Project Source
+        run: flutter analyze --fatal-warnings --no-fatal-infos
+
+      - name: Run Tests
+        run: flutter test
+
+  build-apk:
+    name: Build Signed APK
+    runs-on: ubuntu-latest
+    needs: [test]
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Set Up Java
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Gradle and Caching
+        uses: gradle/actions/setup-gradle@6cfc8b8e8bb586cc164bef1c478c1eea3a4d6a19 # v3
+        with:
+          cache-read-only: false
+
+      - name: Set Up Flutter
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: '3.50.2'
+          channel: 'stable'
+          cache: true
+
+      - name: Configure Signing Keystore & Validate Inputs
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_PROPERTIES_BASE64: ${{ secrets.ANDROID_KEY_PROPERTIES_BASE64 }}
+          BUILD_NAME_INPUT: ${{ inputs.build_name }}
+          BUILD_NUMBER_INPUT: ${{ inputs.build_number }}
+        run: |
+          set -eu
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEY_PROPERTIES_BASE64" ]; then
+            echo "::error::Missing Android signing secrets. Configure ANDROID_KEYSTORE_BASE64 and ANDROID_KEY_PROPERTIES_BASE64 in GitHub Repository Settings -> Secrets and variables -> Actions." >&2
+            exit 1
+          fi
+
+          python3 - <<'PY'
+          import base64
+          import os
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          build_name = os.environ.get("BUILD_NAME_INPUT", "").strip()
+          build_number = os.environ.get("BUILD_NUMBER_INPUT", "").strip()
+          if build_name and not re.fullmatch(r"[0-9A-Za-z.+-]+", build_name):
+              sys.exit("Invalid build_name input; allowed characters: [0-9A-Za-z.+-]")
+          if build_number and not re.fullmatch(r"[1-9][0-9]*", build_number):
+              sys.exit("Invalid build_number input; must be a positive integer.")
+
+          if not build_number:
+              pubspec = Path("pubspec.yaml").read_text(encoding="utf-8")
+              m = re.search(r"^\s*version:\s*[^\s+]+\+(\d+)\s*(?:#.*)?$", pubspec, re.MULTILINE)
+              if not m:
+                  sys.exit("Could not parse build number (+N) from pubspec.yaml")
+              build_number = m.group(1)
+
+          keystore_bytes = base64.b64decode(os.environ["ANDROID_KEYSTORE_BASE64"].strip(), validate=True)
+          props_bytes = base64.b64decode(os.environ["ANDROID_KEY_PROPERTIES_BASE64"].strip(), validate=True)
+          if not keystore_bytes or not props_bytes:
+              sys.exit("Decoded signing keystore or key.properties is empty.")
+
+          ks_path = Path("android/app/luci_mobile_keystore.jks")
+          props_path = Path("android/key.properties")
+          ks_path.write_bytes(keystore_bytes)
+          props_path.write_bytes(props_bytes)
+          os.chmod(ks_path, 0o600)
+          os.chmod(props_path, 0o600)
+
+          props = {}
+          for raw in props_path.read_text(encoding="utf-8").splitlines():
+              line = raw.strip()
+              if not line or line.startswith("#") or "=" not in line:
+                  continue
+              k, v = line.split("=", 1)
+              props[k.strip()] = v.strip()
+
+          required = ("storeFile", "storePassword", "keyAlias", "keyPassword")
+          missing = [k for k in required if not props.get(k)]
+          if missing:
+              sys.exit(f"key.properties is missing required field(s): {', '.join(missing)}")
+
+          configured_store = Path(props["storeFile"])
+          resolved_store = configured_store if configured_store.is_absolute() else (Path("android/app") / configured_store)
+          if not resolved_store.is_file():
+              sys.exit(
+                  f"key.properties storeFile '{props['storeFile']}' did not resolve to an existing file "
+                  f"(checked '{resolved_store}'; expected 'luci_mobile_keystore.jks')."
+              )
+
+          proc = subprocess.run(
+              [
+                  "keytool",
+                  "-list",
+                  "-keystore",
+                  str(resolved_store),
+                  "-storepass:env",
+                  "KT_STOREPASS",
+                  "-alias",
+                  props["keyAlias"],
+              ],
+              env={**os.environ, "KT_STOREPASS": props["storePassword"]},
+              capture_output=True,
+              text=True,
+          )
+          if proc.returncode != 0:
+              sys.exit("Failed to open keystore with the keyAlias/storePassword from key.properties.")
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
+              env_file.write(f"EFFECTIVE_BUILD_NUMBER={build_number}\n")
+              env_file.write(f"EFFECTIVE_BUILD_NAME={build_name}\n")
+          PY
+
+      - name: Install Dependencies
+        run: flutter pub get
+
+      - name: Disable jni GNU build-id for reproducible Community APKs
+        run: |
+          for cmake in "${PUB_CACHE:-$HOME/.pub-cache}"/hosted/*/jni-*/src/CMakeLists.txt; do
+            if [ -f "$cmake" ] && ! grep -q -- '--build-id=none' "$cmake"; then
+              sed -i -e 's/-Wl,/-Wl,--build-id=none,/' "$cmake"
+            fi
+          done
+
+      - name: Build Signed APKs
+        env:
+          SPLIT_PER_ABI: ${{ inputs.split_per_abi }}
+        run: |
+          set -eu
+          EXTRA_ARGS=""
+          if [ -n "${EFFECTIVE_BUILD_NAME:-}" ]; then
+            EXTRA_ARGS="$EXTRA_ARGS --build-name=$EFFECTIVE_BUILD_NAME"
+          fi
+          if [ -n "${EFFECTIVE_BUILD_NUMBER:-}" ]; then
+            EXTRA_ARGS="$EXTRA_ARGS --build-number=$EFFECTIVE_BUILD_NUMBER"
+          fi
+
+          mkdir -p build/ci-apk-out
+
+          if [ "$SPLIT_PER_ABI" = "true" ]; then
+            flutter build apk --split-per-abi --release --flavor community \
+              --dart-define=FLAVOR=community --dart-define=OFFICIAL_BUILD=true \
+              $EXTRA_ARGS
+            for f in build/app/outputs/flutter-apk/app-*-community-release.apk; do
+              base=$(basename "$f")
+              cp "$f" "build/ci-apk-out/${base/-community-release.apk/-release.apk}"
+            done
+          fi
+
+          flutter build apk --release --flavor community \
+            --dart-define=FLAVOR=community --dart-define=OFFICIAL_BUILD=true \
+            $EXTRA_ARGS
+          cp build/app/outputs/flutter-apk/app-community-release.apk build/ci-apk-out/app-universal-release.apk
+
+      - name: Verify APK Manifests, Signature & Checksums
+        run: |
+          set -eu
+          sh scripts/verify_android_manifest.sh --manifest android/app/src/main/AndroidManifest.xml --expected-target 37
+          MERGED_MANIFEST=$(find build/app/intermediates/merged_manifest/communityRelease -maxdepth 3 -name AndroidManifest.xml | head -n 1)
+          test -n "$MERGED_MANIFEST"
+          sh scripts/verify_android_manifest.sh \
+            --manifest "$MERGED_MANIFEST" \
+            --expected-target 37 \
+            --expected-version-code "$EFFECTIVE_BUILD_NUMBER" \
+            --require-uses-sdk
+
+          APKSIGNER_BIN=""
+          if command -v apksigner >/dev/null 2>&1; then
+            APKSIGNER_BIN=$(command -v apksigner)
+          else
+            for sdk_dir in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}"; do
+              if [ -n "$sdk_dir" ] && [ -d "$sdk_dir/build-tools" ]; then
+                candidate=$(find "$sdk_dir/build-tools" -maxdepth 2 -type f -name apksigner 2>/dev/null | sort -V | tail -n 1)
+                if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+                  APKSIGNER_BIN="$candidate"
+                  break
+                fi
+              fi
+            done
+          fi
+          if [ -z "$APKSIGNER_BIN" ]; then
+            echo "::error::apksigner not found; cannot verify APK signature." >&2
+            exit 1
+          fi
+
+          sh scripts/verify_android_manifest.sh \
+            --apk build/ci-apk-out/app-universal-release.apk \
+            --expected-target 37 \
+            --expected-version-code "$EFFECTIVE_BUILD_NUMBER"
+
+          for apk in build/ci-apk-out/app-armeabi-v7a-release.apk build/ci-apk-out/app-arm64-v8a-release.apk build/ci-apk-out/app-x86_64-release.apk; do
+            if [ -f "$apk" ]; then
+              sh scripts/verify_android_manifest.sh \
+                --apk "$apk" \
+                --expected-target 37 \
+                --expected-version-code "$EFFECTIVE_BUILD_NUMBER" \
+                --allow-abi-split-version-code
+            fi
+          done
+
+          : > build/ci-apk-out/SHA256SUMS.txt
+          echo "## Signed Android APKs" >> "$GITHUB_STEP_SUMMARY"
+          for apk in build/ci-apk-out/*.apk; do
+            echo "Verifying signature: $apk"
+            "$APKSIGNER_BIN" verify --print-certs "$apk" | tee -a "$GITHUB_STEP_SUMMARY"
+            sha=$(sha256sum "$apk" | awk '{print $1}')
+            name=$(basename "$apk")
+            printf '%s  %s\n' "$sha" "$name" >> build/ci-apk-out/SHA256SUMS.txt
+            echo "- \`$name\`: \`$sha\`" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: Clean Up Decoded Signing Files
+        if: always()
+        run: rm -f android/app/luci_mobile_keystore.jks android/key.properties
+
+      - name: Upload Signed APK Artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: Android-Signed-APK
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            build/ci-apk-out/*.apk
+            build/ci-apk-out/SHA256SUMS.txt
