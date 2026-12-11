@@ -173,6 +173,11 @@ jobs:
               text=True,
           )
           if proc.returncode != 0:
+              msg = ((proc.stderr or "") + "\n" + (proc.stdout or "")).lower()
+              if "password was incorrect" in msg:
+                  sys.exit("Failed to open keystore: storePassword in ANDROID_KEY_PROPERTIES_BASE64 was incorrect.")
+              if "does not exist" in msg:
+                  sys.exit("Failed to open keystore: keyAlias in ANDROID_KEY_PROPERTIES_BASE64 was not found in the keystore.")
               sys.exit("Failed to open keystore with the keyAlias/storePassword from key.properties.")
 
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
@@ -221,7 +226,7 @@ jobs:
             $EXTRA_ARGS
           cp build/app/outputs/flutter-apk/app-community-release.apk build/ci-apk-out/app-universal-release.apk
 
-      - name: Verify APK Manifests, Signature & Checksums
+      - name: Verify APK Manifests & Checksums
         run: |
           set -eu
           sh scripts/verify_android_manifest.sh --manifest android/app/src/main/AndroidManifest.xml --expected-target 37
@@ -268,14 +273,14 @@ jobs:
           done
 
           : > build/ci-apk-out/SHA256SUMS.txt
-          echo "## Signed Android APKs" >> "$GITHUB_STEP_SUMMARY"
           for apk in build/ci-apk-out/*.apk; do
-            echo "Verifying signature: $apk"
-            "$APKSIGNER_BIN" verify --print-certs "$apk" | tee -a "$GITHUB_STEP_SUMMARY"
+            "$APKSIGNER_BIN" verify "$apk" >/dev/null 2>&1 || {
+              echo "::error::APK signature check failed for $(basename "$apk")." >&2
+              exit 1
+            }
             sha=$(sha256sum "$apk" | awk '{print $1}')
             name=$(basename "$apk")
             printf '%s  %s\n' "$sha" "$name" >> build/ci-apk-out/SHA256SUMS.txt
-            echo "- \`$name\`: \`$sha\`" >> "$GITHUB_STEP_SUMMARY"
           done
 
       - name: Clean Up Decoded Signing Files
