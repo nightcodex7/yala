@@ -19,6 +19,11 @@ on:
         required: false
         type: boolean
         default: true
+      skip_tests:
+        description: 'Skip analyze & test job and build APK directly'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -30,6 +35,7 @@ concurrency:
 jobs:
   test:
     name: Analyze & Test
+    if: ${{ !inputs.skip_tests }}
     runs-on: ubuntu-latest
 
     steps:
@@ -64,6 +70,7 @@ jobs:
     name: Build Signed APK
     runs-on: ubuntu-latest
     needs: [test]
+    if: ${{ !cancelled() && (needs.test.result == 'success' || needs.test.result == 'skipped') }}
 
     steps:
       - name: Checkout Repository
@@ -287,12 +294,45 @@ jobs:
         if: always()
         run: rm -f android/app/luci_mobile_keystore.jks android/key.properties
 
-      - name: Upload Signed APK Artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - name: Upload arm64-v8a APK Artifact
+        if: inputs.split_per_abi
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: Android-Signed-APK
+          path: build/ci-apk-out/app-arm64-v8a-release.apk
+          archive: false
           if-no-files-found: error
           retention-days: 14
-          path: |
-            build/ci-apk-out/*.apk
-            build/ci-apk-out/SHA256SUMS.txt
+
+      - name: Upload armeabi-v7a APK Artifact
+        if: inputs.split_per_abi
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: build/ci-apk-out/app-armeabi-v7a-release.apk
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload x86_64 APK Artifact
+        if: inputs.split_per_abi
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: build/ci-apk-out/app-x86_64-release.apk
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Universal APK Artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: build/ci-apk-out/app-universal-release.apk
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Checksums Artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: build/ci-apk-out/SHA256SUMS.txt
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
