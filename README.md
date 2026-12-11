@@ -23,7 +23,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/nightcodex7/yala/releases/tag/v2.8.14-beta-ipa">
+    <a href="https://github.com/nightcodex7/yala/releases/tag/v2.11.6-beta-ipa">
       <b>iOS Beta IPA Available on GitHub Releases</b>
     </a>
     &nbsp;•&nbsp;
