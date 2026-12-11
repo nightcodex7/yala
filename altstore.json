@@ -22,12 +22,12 @@
       "iconURL": "https://raw.githubusercontent.com/nightcodex7/yala/main/ios/Runner/Assets.xcassets/AppIcon.appiconset/AppIcon~ios-marketing.png",
       "tintColor": "#C2410C",
       "category": "utilities",
-      "version": "2.8.14",
-      "buildVersion": "238",
-      "versionDate": "2026-11-30T08:11:44Z",
-      "versionDescription": "• Bounded per-host HTTP/RPC concurrency and throttled startup bursts to prevent router crashes on GL.iNet, OpenWrt 18.06/19.07+, and low-RAM devices\n• Added LAN router discovery and OpenWrt 18.06/19.07 CGI/ubus auth and HTTP-to-HTTPS redirect fallbacks\n• Fixed wired client traffic monitoring via conntrack, added nlbwmon setup helpers and QoS/flow-offloading preflight checks\n• Added bulk update actions (all or non-core packages) in Package Manager\n• Upgraded interactive SSH console, custom Firewall rules UX, and multi-sensor hwmon thermal parsing",
-      "downloadURL": "https://github.com/nightcodex7/yala/releases/download/v2.8.14-beta-ipa/Yet-Another-LuCI-App.ipa",
-      "size": 14961365,
+      "version": "2.11.6",
+      "buildVersion": "239",
+      "versionDate": "2026-12-11T11:16:13Z",
+      "versionDescription": "• Biometrics & Screen Security for login, passwords, SSH, packages, firmware, etc\n• Themes: Added LuCI Bootstrap, AMOLED Pitch Black, custom accent picker\n• SSH Console: custom port, custom creds, PEM key import auth support\n• Login screen now has an HTTPS toggle\n• Reorderable Quick Actions, swipeable tabs & smoother UI\n• General bug fixes and UI improvements",
+      "downloadURL": "https://github.com/nightcodex7/yala/releases/download/v2.11.6-beta-ipa/Yet-Another-LuCI-App.ipa",
+      "size": 15732510,
       "screenshots": {
         "iphone": [
           {
@@ -127,10 +127,21 @@
       "appPermissions": {
         "entitlements": [],
         "privacy": {
+          "NSFaceIDUsageDescription": "Yet Another LuCI App uses Face ID as an app-level access gate for profile login, profile switching, and viewing saved passwords.",
           "NSLocalNetworkUsageDescription": "Yet Another LuCI App requires local network access to discover, connect to, and manage your OpenWrt router."
         }
       },
       "versions": [
+        {
+          "version": "2.11.6",
+          "buildVersion": "239",
+          "date": "2026-12-11T11:16:13Z",
+          "localizedDescription": "• Biometrics & Screen Security for login, passwords, SSH, packages, firmware, etc\n• Themes: Added LuCI Bootstrap, AMOLED Pitch Black, custom accent picker\n• SSH Console: custom port, custom creds, PEM key import auth support\n• Login screen now has an HTTPS toggle\n• Reorderable Quick Actions, swipeable tabs & smoother UI\n• General bug fixes and UI improvements",
+          "downloadURL": "https://github.com/nightcodex7/yala/releases/download/v2.11.6-beta-ipa/Yet-Another-LuCI-App.ipa",
+          "size": 15732510,
+          "sha256": "ad5e330eb9f9fe3e796dbba12a564b7e157f0ecaaf6a6e90727212209859b8e5",
+          "minOSVersion": "15.0"
+        },
         {
           "version": "2.8.14",
           "buildVersion": "238",
