@@ -34,8 +34,13 @@ class SqmController extends StateNotifier<SqmState> {
   final SqmTelemetryService? _telemetryServiceOverride;
   final Future<RpcResult<String>> Function(String packageName)?
   _packageInstallerOverride;
+  final Future<RpcResult<String>> Function()? _packageListUpdaterOverride;
 
   Timer? _telemetryTimer;
+  Future<void>? _inFlightRefresh;
+  bool _pendingForcedRefresh = false;
+  bool _pendingForceTelemetry = false;
+  bool _nextRefreshForced = false;
   int _fetchEpoch = 0;
   int _telemetryEpoch = 0;
   bool _isRefreshing = false;
@@ -64,9 +69,11 @@ class SqmController extends StateNotifier<SqmState> {
     SqmTelemetryService? telemetryServiceOverride,
     Future<RpcResult<String>> Function(String packageName)?
     packageInstallerOverride,
+    Future<RpcResult<String>> Function()? packageListUpdaterOverride,
   }) : _apiServiceOverride = apiServiceOverride,
        _telemetryServiceOverride = telemetryServiceOverride,
        _packageInstallerOverride = packageInstallerOverride,
+       _packageListUpdaterOverride = packageListUpdaterOverride,
        super(_sessionCache[routerId] ?? SqmState.initial());
 
   // ── Dependency Accessors ──────────────────────────────────────────────────
@@ -131,14 +138,71 @@ class SqmController extends StateNotifier<SqmState> {
   @visibleForTesting
   bool get isTelemetryTimerActive => _telemetryTimer != null;
 
+  @visibleForTesting
+  Future<void> pollTelemetryForTest() =>
+      _pollTelemetry(forceDuringRefresh: true);
+
   // ── Discovery & Lifecycle ─────────────────────────────────────────────────
+
+  /// Forces a coalesced discovery and telemetry refresh even if another refresh
+  /// is already in flight (used after configuration mutations and manual pulls).
+  ///
+  /// Delegates through [refresh] so subclasses and test doubles that override
+  /// [refresh] continue to observe every refresh invocation cleanly.
+  Future<void> forceRefresh({bool forceTelemetry = true}) {
+    _nextRefreshForced = true;
+    return refresh(forceTelemetry: forceTelemetry);
+  }
 
   /// Discovers SQM configuration, firewall flow-offloading state, and service status.
   ///
   /// Protected by single-flight mutex and fetch epoch guards.
   Future<void> refresh({bool forceTelemetry = false}) async {
-    if (_isRefreshing || _disposed) return;
+    final force = _nextRefreshForced;
+    _nextRefreshForced = false;
+    if (_disposed) return;
+
+    if (_isRefreshing) {
+      if (force) {
+        _pendingForcedRefresh = true;
+        _pendingForceTelemetry = _pendingForceTelemetry || forceTelemetry;
+      }
+      final active = _inFlightRefresh;
+      if (active != null) {
+        await active;
+      }
+      return;
+    }
+
     _isRefreshing = true;
+    Future<void> runCoalescedLoop() async {
+      var nextForceTelemetry = forceTelemetry;
+      while (!_disposed) {
+        _pendingForcedRefresh = false;
+        _pendingForceTelemetry = false;
+        await _runRefresh(forceTelemetry: nextForceTelemetry);
+        if (_pendingForcedRefresh && !_disposed) {
+          nextForceTelemetry = _pendingForceTelemetry;
+          continue;
+        }
+        break;
+      }
+    }
+
+    final loopFuture = runCoalescedLoop();
+    _inFlightRefresh = loopFuture;
+    try {
+      await loopFuture;
+    } finally {
+      if (identical(_inFlightRefresh, loopFuture)) {
+        _inFlightRefresh = null;
+      }
+      _isRefreshing = false;
+    }
+  }
+
+  Future<void> _runRefresh({bool forceTelemetry = false}) async {
+    if (_disposed) return;
     final currentEpoch = ++_fetchEpoch;
 
     state = state.copyWith(isLoading: true, errorMessage: null);
@@ -327,110 +391,158 @@ class SqmController extends StateNotifier<SqmState> {
         }
       }
 
-      // 4. Process network interfaces
-      final Set<String> discoveredInterfaces = {'eth0'};
+      // 4. Process network interfaces (preferring L3 PPPoE/tunnel devices cleanly)
+      final Set<String> discoveredInterfaces = {};
       String? primaryWan;
+      String? fallbackWan6;
 
       if (netRes is List && netRes.length > 1 && netRes[0] == 0) {
         final ifacesList = netRes[1]?['interface'];
         if (ifacesList is List) {
           for (final item in ifacesList) {
             if (item is Map) {
-              final ifname =
-                  item['device']?.toString() ??
-                  item['l3_device']?.toString() ??
-                  item['interface']?.toString();
-              if (ifname != null && ifname.isNotEmpty) {
-                discoveredInterfaces.add(ifname);
+              final l3Dev = item['l3_device']?.toString().trim();
+              final dev = item['device']?.toString().trim();
+              final ifaceName = item['interface']?.toString().trim();
+              final preferredDev = (l3Dev != null && l3Dev.isNotEmpty)
+                  ? l3Dev
+                  : (dev != null && dev.isNotEmpty ? dev : ifaceName);
+
+              if (dev != null && dev.isNotEmpty) {
+                discoveredInterfaces.add(dev);
               }
-              final protoName = item['interface']?.toString() ?? '';
-              if (protoName == 'wan' || protoName == 'wan6') {
-                primaryWan = ifname;
+              if (l3Dev != null && l3Dev.isNotEmpty) {
+                discoveredInterfaces.add(l3Dev);
+              }
+              if ((preferredDev == null || preferredDev.isEmpty) &&
+                  ifaceName != null &&
+                  ifaceName.isNotEmpty) {
+                discoveredInterfaces.add(ifaceName);
+              }
+
+              if (ifaceName == 'wan' &&
+                  preferredDev != null &&
+                  preferredDev.isNotEmpty) {
+                primaryWan = preferredDev;
+              } else if (ifaceName == 'wan6' &&
+                  preferredDev != null &&
+                  preferredDev.isNotEmpty) {
+                fallbackWan6 ??= preferredDev;
               }
             }
           }
         }
       }
+      primaryWan ??= fallbackWan6;
 
       // Add interfaces present in parsed queues
+      final activeQueueInterfaces = <String>{};
       for (final q in parsedQueues) {
         if (q.interface.isNotEmpty) {
           discoveredInterfaces.add(q.interface);
+          activeQueueInterfaces.add(q.interface);
         }
+      }
+      if (discoveredInterfaces.isEmpty) {
+        discoveredInterfaces.add('eth0');
       }
 
       final isInstalled =
           servicePresent || uciConfigFound || parsedQueues.isNotEmpty;
+      final enabledConfiguredQueues = parsedQueues
+          .where((q) => q.enabled && q.isConfigured)
+          .toList();
+      final hasAnyFlowOffloading = softwareOffload || hardwareOffload;
 
       // 5. Operating state classification
       SqmOperatingState opState;
       if (!isInstalled) {
         opState = SqmOperatingState.notInstalled;
-      } else if (softwareOffload || hardwareOffload) {
+      } else if (enabledConfiguredQueues.isEmpty) {
+        // 0/0 Mbps enabled queues cannot shape traffic in OpenWrt sqm-scripts.
+        opState = SqmOperatingState.inactive;
+        serviceRunning = false;
+      } else if (hasAnyFlowOffloading) {
         opState = SqmOperatingState.flowOffloadingConflict;
-      } else if (!serviceRunning || parsedQueues.every((q) => !q.enabled)) {
+      } else if (!serviceRunning) {
         opState = SqmOperatingState.inactive;
       } else {
         opState = SqmOperatingState.active;
       }
 
-      // 6. Kernel-level running detection override.
+      // Prune stale interface entries removed from queues
+      final previousTelemetry = Map<String, SqmQueueTelemetry>.from(
+        state.telemetryByInterface,
+      )..removeWhere((iface, _) => !activeQueueInterfaces.contains(iface));
+      final seededTelemetry = Map<String, SqmQueueTelemetry>.from(
+        previousTelemetry,
+      );
+
+      // 6. Kernel-level running detection override (Issue #2 non-procd daemon guard)
       //
-      // sqm-scripts is not a procd daemon — its init script configures tc
-      // qdiscs and exits without ever calling procd_open_instance.  As a
-      // result, `ubus call service list '{"name":"sqm"}'` always returns
-      // {"sqm": {}} with no "running" key, making serviceRunning perpetually
-      // false regardless of whether the shaper is actively delaying packets.
-      //
-      // Fix: when UCI shows at least one enabled queue but procd says
-      // not-running, probe the kernel directly via
-      // `tc -s qdisc show dev <iface>`.  A root qdisc other than the kernel
-      // defaults (noqueue / pfifo_fast) can only exist if sqm-scripts has
-      // already applied its tc configuration, proving the shaper is live.
-      //
-      // This probe reuses _telemetryService.fetchQueueTelemetry so we also
-      // populate telemetryByInterface for free — no extra RPC categories.
+      // sqm-scripts exits after configuring tc without calling procd_open_instance,
+      // so `rc.list` / `service.list` report running=false even while actively shaping.
+      // Probe `tc` across enabled+configured queues (including ingress-only IFB and
+      // flow-offloading conflict cases) while filtering out kernel defaults like `mq`.
+      bool probedAllConfiguredQueues = false;
       if (!serviceRunning &&
-          opState == SqmOperatingState.inactive &&
           isInstalled &&
-          parsedQueues.any((q) => q.enabled)) {
-        final enabledQueues = parsedQueues.where((q) => q.enabled).toList();
-        for (final q in enabledQueues) {
+          enabledConfiguredQueues.isNotEmpty) {
+        probedAllConfiguredQueues = true;
+        bool foundActiveShaping = false;
+        bool sawCommandUnavailable = false;
+        bool sawTransientError = false;
+
+        for (final q in enabledConfiguredQueues) {
           if (_disposed || currentEpoch != _fetchEpoch) break;
           try {
-            final telem = await _telemetryService.fetchQueueTelemetry(
+            final probe = await _telemetryService.fetchQueueTelemetryDetailed(
               apiService: _apiService,
               ipAddress: ip,
               sysauth: sysauth,
               useHttps: useHttps,
               interfaceName: q.interface,
               isReviewerMode: _isReviewerMode,
+              checkIngressIfb: q.hasIngressShaping,
+              downloadKbps: q.download,
+              uploadKbps: q.upload,
             );
-            // A root qdisc that is not the kernel placeholder proves sqm has
-            // applied its configuration.  pfifo_fast and noqueue are the
-            // kernel defaults; anything else (cake, fq_codel, htb …) means
-            // sqm-scripts is running.
-            final tcIndicatesRunning =
-                telem != null &&
-                telem.root &&
-                telem.qdisc != 'unknown' &&
-                telem.qdisc != 'none' &&
-                telem.qdisc != 'noqueue' &&
-                telem.qdisc != 'pfifo_fast';
-            if (tcIndicatesRunning) {
-              serviceRunning = true;
-              opState = SqmOperatingState.active;
-              break;
+            final telem = probe.telemetry;
+            if (telem != null) {
+              seededTelemetry[q.interface] = telem;
+              if (SqmTelemetryService.isActiveSqmQdisc(
+                telem,
+                hasStateFile: probe.verifiedActiveByStateFile,
+              )) {
+                foundActiveShaping = true;
+              }
+            } else if (probe.isCommandUnavailable) {
+              sawCommandUnavailable = true;
+            } else {
+              sawTransientError = true;
             }
           } catch (_) {
-            // Probe failure is non-fatal; keep opState as inactive.
+            sawTransientError = true;
           }
+        }
+
+        if (foundActiveShaping) {
+          serviceRunning = true;
+          if (!hasAnyFlowOffloading) {
+            opState = SqmOperatingState.active;
+          }
+        } else if (sawCommandUnavailable && !hasAnyFlowOffloading) {
+          opState = SqmOperatingState.tcCommandUnavailable;
+        } else if (sawTransientError &&
+            !hasAnyFlowOffloading &&
+            forceTelemetry) {
+          opState = SqmOperatingState.telemetryUnavailable;
         }
       }
 
       if (_disposed || currentEpoch != _fetchEpoch) return;
 
-      // Stage 1: Publish configuration immediately
+      // Stage 1: Publish configuration and any probed telemetry immediately
       state = SqmState(
         operatingState: opState,
         isInstalled: isInstalled,
@@ -445,8 +557,8 @@ class SqmController extends StateNotifier<SqmState> {
         ),
         hasSoftwareFlowOffload: softwareOffload,
         hasHardwareFlowOffload: hardwareOffload,
-        telemetryByInterface: state.telemetryByInterface,
-        previousTelemetryByInterface: state.previousTelemetryByInterface,
+        telemetryByInterface: Map.unmodifiable(seededTelemetry),
+        previousTelemetryByInterface: Map.unmodifiable(previousTelemetry),
         isLoading: false,
         isTelemetryPolling: _activeScreenSessions > 0,
         errorMessage: null,
@@ -455,12 +567,14 @@ class SqmController extends StateNotifier<SqmState> {
 
       _sessionCache[routerId] = state;
 
-      // Stage 2: Progressive Telemetry
-      if (isInstalled && parsedQueues.isNotEmpty) {
+      // Stage 2: Progressive Telemetry when not already fetched in Step 6
+      if (isInstalled &&
+          enabledConfiguredQueues.isNotEmpty &&
+          !probedAllConfiguredQueues) {
         if (forceTelemetry) {
-          await _pollTelemetry();
+          await _pollTelemetry(forceDuringRefresh: true);
         } else if (_activeScreenSessions > 0) {
-          unawaited(_pollTelemetry());
+          unawaited(_pollTelemetry(forceDuringRefresh: true));
         }
       }
     } catch (e) {
@@ -469,8 +583,6 @@ class SqmController extends StateNotifier<SqmState> {
         isLoading: false,
         errorMessage: 'Failed to refresh SQM status: $e',
       );
-    } finally {
-      _isRefreshing = false;
     }
   }
 
@@ -522,7 +634,6 @@ class SqmController extends StateNotifier<SqmState> {
       lastUpdated: DateTime.now(),
     );
     _sessionCache[routerId] = state;
-    _isRefreshing = false;
   }
 
   // ── Live Telemetry Polling ────────────────────────────────────────────────
@@ -544,7 +655,9 @@ class SqmController extends StateNotifier<SqmState> {
         const Duration(seconds: 3),
         (_) => _pollTelemetry(),
       );
-      _pollTelemetry();
+      if (!_isRefreshing) {
+        _pollTelemetry();
+      }
     }
   }
 
@@ -568,25 +681,30 @@ class SqmController extends StateNotifier<SqmState> {
 
   /// Internal telemetry poll executed on periodic timer or subscriber start.
   /// Protected by dedicated telemetry mutex and epoch guards.
-  Future<void> _pollTelemetry() async {
+  Future<void> _pollTelemetry({bool forceDuringRefresh = false}) async {
     if (_disposed || _isTelemetryFetching) return;
+    if (!forceDuringRefresh && _isRefreshing) return;
     if (state.operatingState == SqmOperatingState.notInstalled ||
         state.queues.isEmpty) {
       return;
     }
 
+    final targetQueues = state.queues
+        .where((q) => q.enabled && q.isConfigured && q.interface.isNotEmpty)
+        .toList();
+    if (targetQueues.isEmpty) {
+      return;
+    }
+
     _isTelemetryFetching = true;
     final pollEpoch = ++_telemetryEpoch;
+    final fetchEpochSnapshot = _fetchEpoch;
 
     try {
-      final activeInterfaces = state.queues
-          .where((q) => q.enabled)
-          .map((q) => q.interface)
-          .where((i) => i.isNotEmpty)
-          .toSet();
-
-      if (activeInterfaces.isEmpty && state.queues.isNotEmpty) {
-        activeInterfaces.add(state.queues.first.interface);
+      // Deduplicate interfaces while keeping bandwidth hints for IFB detection
+      final queuesByInterface = <String, SqmQueue>{};
+      for (final q in targetQueues) {
+        queuesByInterface.putIfAbsent(q.interface, () => q);
       }
 
       final router = _currentRouter;
@@ -594,38 +712,93 @@ class SqmController extends StateNotifier<SqmState> {
       final sysauth = _sysauth ?? '';
       final useHttps = router?.useHttps ?? false;
 
-      final updatedTelemetry = Map<String, SqmQueueTelemetry>.from(
+      final previousTelemetry = Map<String, SqmQueueTelemetry>.from(
         state.telemetryByInterface,
       );
+      final updatedTelemetry =
+          Map<String, SqmQueueTelemetry>.from(state.telemetryByInterface)
+            ..removeWhere(
+              (iface, _) => state.queues.every((q) => q.interface != iface),
+            );
 
-      SqmOperatingState currentOpState = state.operatingState;
-      for (final iface in activeInterfaces) {
-        if (_disposed || pollEpoch != _telemetryEpoch) return;
+      bool anyActiveKernelQdisc = false;
+      bool anyCommandUnavailable = false;
+      bool anyTransientFailure = false;
 
-        final telem = await _telemetryService.fetchQueueTelemetry(
+      for (final entry in queuesByInterface.entries) {
+        if (_disposed ||
+            pollEpoch != _telemetryEpoch ||
+            fetchEpochSnapshot != _fetchEpoch) {
+          return;
+        }
+
+        final q = entry.value;
+        final probe = await _telemetryService.fetchQueueTelemetryDetailed(
           apiService: _apiService,
           ipAddress: ip,
           sysauth: sysauth,
           useHttps: useHttps,
-          interfaceName: iface,
+          interfaceName: q.interface,
           isReviewerMode: _isReviewerMode,
+          checkIngressIfb: q.hasIngressShaping,
+          downloadKbps: q.download,
+          uploadKbps: q.upload,
         );
 
+        final telem = probe.telemetry;
         if (telem != null) {
-          updatedTelemetry[iface] = telem;
-        } else if (currentOpState == SqmOperatingState.active) {
-          currentOpState = SqmOperatingState.telemetryUnavailable;
+          updatedTelemetry[q.interface] = telem;
+          if (SqmTelemetryService.isActiveSqmQdisc(
+            telem,
+            hasStateFile: probe.verifiedActiveByStateFile,
+          )) {
+            anyActiveKernelQdisc = true;
+          }
+        } else if (probe.isCommandUnavailable) {
+          anyCommandUnavailable = true;
+        } else {
+          anyTransientFailure = true;
         }
       }
 
-      if (_disposed || pollEpoch != _telemetryEpoch) return;
+      if (_disposed ||
+          pollEpoch != _telemetryEpoch ||
+          fetchEpochSnapshot != _fetchEpoch) {
+        return;
+      }
 
-      state = state.copyWith(
-        operatingState: currentOpState,
+      // Compute updated state cleanly from the latest snapshot, enabling recovery
+      // (telemetryUnavailable -> active) without overwriting concurrent mutations.
+      final latestState = state;
+      SqmOperatingState nextOpState = latestState.operatingState;
+      bool nextServiceRunning = latestState.isServiceRunning;
+
+      if (latestState.hasAnyFlowOffloading) {
+        nextOpState = SqmOperatingState.flowOffloadingConflict;
+        if (anyActiveKernelQdisc) {
+          nextServiceRunning = true;
+        }
+      } else if (anyActiveKernelQdisc) {
+        nextServiceRunning = true;
+        nextOpState = SqmOperatingState.active;
+      } else if (anyCommandUnavailable) {
+        nextOpState = SqmOperatingState.tcCommandUnavailable;
+      } else if (anyTransientFailure) {
+        if (latestState.operatingState == SqmOperatingState.active ||
+            latestState.isServiceRunning) {
+          nextOpState = SqmOperatingState.telemetryUnavailable;
+        }
+      } else if (updatedTelemetry.isNotEmpty) {
+        // Explicit kernel read showed non-shaping qdiscs (noqueue/pfifo_fast/mq).
+        nextServiceRunning = false;
+        nextOpState = SqmOperatingState.inactive;
+      }
+
+      state = latestState.copyWith(
+        operatingState: nextOpState,
+        isServiceRunning: nextServiceRunning,
         telemetryByInterface: Map.unmodifiable(updatedTelemetry),
-        previousTelemetryByInterface: Map.unmodifiable(
-          state.telemetryByInterface,
-        ),
+        previousTelemetryByInterface: Map.unmodifiable(previousTelemetry),
         lastUpdated: DateTime.now(),
       );
       _sessionCache[routerId] = state;
@@ -637,6 +810,39 @@ class SqmController extends StateNotifier<SqmState> {
   }
 
   // ── Configuration Mutations ───────────────────────────────────────────────
+
+  void _applyReviewerQueueMutation(List<SqmQueue> updatedQueues) {
+    final activeConfigured = updatedQueues.where(
+      (q) => q.enabled && q.isConfigured,
+    );
+    final hasActive = activeConfigured.isNotEmpty;
+    final nextTelemetry =
+        Map<String, SqmQueueTelemetry>.from(state.telemetryByInterface)
+          ..removeWhere(
+            (iface, _) => updatedQueues.every((q) => q.interface != iface),
+          );
+
+    for (final q in activeConfigured) {
+      nextTelemetry.putIfAbsent(
+        q.interface,
+        () => SqmTelemetryService.generateMockTelemetry(q.interface),
+      );
+    }
+
+    state = state.copyWith(
+      queues: List.unmodifiable(updatedQueues),
+      isServiceRunning: hasActive,
+      operatingState: hasActive
+          ? (state.hasAnyFlowOffloading
+                ? SqmOperatingState.flowOffloadingConflict
+                : SqmOperatingState.active)
+          : SqmOperatingState.inactive,
+      telemetryByInterface: Map.unmodifiable(nextTelemetry),
+      previousTelemetryByInterface: state.telemetryByInterface,
+      lastUpdated: DateTime.now(),
+    );
+    _sessionCache[routerId] = state;
+  }
 
   /// Saves and applies configuration for an SQM queue section.
   Future<bool> saveQueue(SqmQueue queue, {BuildContext? context}) async {
@@ -653,7 +859,7 @@ class SqmController extends StateNotifier<SqmState> {
       } else {
         updatedQueues.add(queue);
       }
-      state = state.copyWith(queues: List.unmodifiable(updatedQueues));
+      _applyReviewerQueueMutation(updatedQueues);
       return true;
     }
 
@@ -662,10 +868,9 @@ class SqmController extends StateNotifier<SqmState> {
       sysauth,
       useHttps,
       queue: queue,
-      context: context,
     );
     if (success) {
-      await refresh();
+      await forceRefresh(forceTelemetry: true);
     }
     return success;
   }
@@ -681,7 +886,7 @@ class SqmController extends StateNotifier<SqmState> {
       final updatedQueues = state.queues
           .where((q) => q.name != queueName)
           .toList();
-      state = state.copyWith(queues: List.unmodifiable(updatedQueues));
+      _applyReviewerQueueMutation(updatedQueues);
       return true;
     }
 
@@ -690,10 +895,9 @@ class SqmController extends StateNotifier<SqmState> {
       sysauth,
       useHttps,
       sectionName: queueName,
-      context: context,
     );
     if (success) {
-      await refresh();
+      await forceRefresh(forceTelemetry: true);
     }
     return success;
   }
@@ -706,13 +910,18 @@ class SqmController extends StateNotifier<SqmState> {
     final useHttps = router?.useHttps ?? false;
 
     if (_isReviewerMode) {
+      final hasConfiguredEnabled = state.queues.any(
+        (q) => q.enabled && q.isConfigured,
+      );
+      final effectiveRunning = enable && hasConfiguredEnabled;
       state = state.copyWith(
-        isServiceRunning: enable,
+        isServiceRunning: effectiveRunning,
         isServiceEnabled: enable,
-        operatingState: enable
+        operatingState: effectiveRunning
             ? SqmOperatingState.active
             : SqmOperatingState.inactive,
       );
+      _sessionCache[routerId] = state;
       return true;
     }
 
@@ -721,10 +930,9 @@ class SqmController extends StateNotifier<SqmState> {
       sysauth,
       useHttps,
       enable: enable,
-      context: context,
     );
     if (success) {
-      await refresh();
+      await forceRefresh(forceTelemetry: true);
     }
     return success;
   }
@@ -746,10 +954,9 @@ class SqmController extends StateNotifier<SqmState> {
       useHttps,
       serviceName: 'sqm',
       action: 'restart',
-      context: context,
     );
     if (success) {
-      await refresh();
+      await forceRefresh(forceTelemetry: true);
     }
     return success;
   }
@@ -777,31 +984,58 @@ class SqmController extends StateNotifier<SqmState> {
             domain: '*',
             timeout: const Duration(seconds: 15),
             action: () async {
-              RpcResult<String> res;
-              if (_packageInstallerOverride != null) {
-                res = await _packageInstallerOverride(packageName);
-              } else if (_isReviewerMode) {
-                res = RpcResult.success(
+              if (_packageInstallerOverride == null && _isReviewerMode) {
+                final res = RpcResult.success(
                   'Installed $packageName successfully (Reviewer Mode)',
                 );
                 _populateReviewerModeState(_fetchEpoch);
                 return res;
-              } else {
-                final appState = ref?.read(appStateProvider);
-                if (appState == null) {
-                  return RpcResult.failed('AppState is unavailable');
+              }
+              final appState = _packageInstallerOverride == null
+                  ? ref?.read(appStateProvider)
+                  : null;
+              if (_packageInstallerOverride == null && appState == null) {
+                return RpcResult.failed('AppState is unavailable');
+              }
+
+              Future<RpcResult<String>> runInstall() {
+                if (_packageInstallerOverride != null) {
+                  return _packageInstallerOverride(packageName);
                 }
-                res = await appState.installPackage(packageName);
+                return appState!.installPackage(packageName);
+              }
+
+              Future<RpcResult<String>> runUpdate() {
+                if (_packageListUpdaterOverride != null) {
+                  return _packageListUpdaterOverride();
+                }
+                if (appState == null) {
+                  return Future.value(
+                    RpcResult.failed('AppState is unavailable'),
+                  );
+                }
+                return appState.updatePackageLists();
+              }
+
+              var res = await runInstall();
+              if (res.shouldRetryAfterFeedUpdate &&
+                  (_packageInstallerOverride == null ||
+                      _packageListUpdaterOverride != null)) {
+                final updateRes = await runUpdate();
+                if (!updateRes.isSuccess) {
+                  return updateRes;
+                }
+                res = await runInstall();
               }
 
               if (res.isSuccess) {
-                final appState = ref?.read(appStateProvider);
-                if (appState != null) {
+                final postInstallAppState = ref?.read(appStateProvider);
+                if (postInstallAppState != null) {
                   try {
-                    await appState.redetectCapabilities();
+                    await postInstallAppState.redetectCapabilities();
                   } catch (_) {}
                 }
-                await refresh(forceTelemetry: false);
+                await forceRefresh(forceTelemetry: false);
               }
               return res;
             },

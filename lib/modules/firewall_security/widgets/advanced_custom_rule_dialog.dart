@@ -88,10 +88,11 @@ class _AdvancedCustomRuleDialogState
     }
 
     if (init != null &&
-        (init.destZone == '*' ||
+        (init.destZone.trim().isEmpty ||
+            init.destZone == '*' ||
             init.destZone == 'any' ||
             availableZones.contains(init.destZone))) {
-      _destZone = init.destZone;
+      _destZone = init.destZone.trim();
     } else if (availableZones.contains('lan')) {
       _destZone = 'lan';
     } else {
@@ -195,10 +196,14 @@ class _AdvancedCustomRuleDialogState
       destZone: _destZone,
       srcMac: macList,
       srcIp: srcIp,
+      destIp: destIp,
       destPort: destPort,
       proto: _proto,
+      family: _family,
+      enabled: _enabled,
       routerId:
           appState.selectedRouter?.id ?? appState.selectedRouter?.ipAddress,
+      targetRouterIp: appState.selectedRouter?.ipAddress,
     );
     if (isLockoutRisk) {
       setState(() {
@@ -279,12 +284,13 @@ class _AdvancedCustomRuleDialogState
     final supportsIpv6 = capabilities?.supportsIpv6InternetFirewall ?? false;
 
     final availableZones = widget.overview.zones.map((z) => z.name).toList();
-    final zoneOptions = ['*', ...availableZones];
-    if (!zoneOptions.contains(_srcZone) && zoneOptions.isNotEmpty) {
-      _srcZone = zoneOptions.first;
+    final srcZoneOptions = ['*', ...availableZones];
+    final destZoneOptions = ['', '*', ...availableZones];
+    if (!srcZoneOptions.contains(_srcZone) && srcZoneOptions.isNotEmpty) {
+      _srcZone = srcZoneOptions.first;
     }
-    if (!zoneOptions.contains(_destZone) && zoneOptions.isNotEmpty) {
-      _destZone = zoneOptions.first;
+    if (!destZoneOptions.contains(_destZone) && destZoneOptions.isNotEmpty) {
+      _destZone = destZoneOptions.first;
     }
 
     return AlertDialog(
@@ -460,7 +466,7 @@ class _AdvancedCustomRuleDialogState
                             vertical: 12,
                           ),
                         ),
-                        items: zoneOptions.map((z) {
+                        items: srcZoneOptions.map((z) {
                           return DropdownMenuItem(
                             value: z,
                             child: Text(
@@ -497,13 +503,15 @@ class _AdvancedCustomRuleDialogState
                             vertical: 12,
                           ),
                         ),
-                        items: zoneOptions.map((z) {
+                        items: destZoneOptions.map((z) {
                           return DropdownMenuItem(
                             value: z,
                             child: Text(
-                              z == '*'
-                                  ? (l10n?.firewallZoneAny ?? 'Any (*)')
-                                  : z.toUpperCase(),
+                              z.isEmpty
+                                  ? 'Device (input)'
+                                  : (z == '*'
+                                        ? (l10n?.firewallZoneAny ?? 'Any (*)')
+                                        : z.toUpperCase()),
                             ),
                           );
                         }).toList(),

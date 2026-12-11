@@ -11,6 +11,8 @@ import 'package:yet_another_luci_app/screens/router_dashboard_settings_screen.da
 
 import 'package:yet_another_luci_app/widgets/theme_router_logo.dart';
 import 'package:yet_another_luci_app/l10n/app_localizations.dart';
+import 'package:yet_another_luci_app/services/router_service.dart';
+import 'package:yet_another_luci_app/widgets/biometric_gate_helper.dart';
 
 class DashboardSettingsListScreen extends ConsumerWidget {
   const DashboardSettingsListScreen({super.key});
@@ -85,7 +87,24 @@ class DashboardSettingsListScreen extends ConsumerWidget {
                       size: 16,
                       color: Theme.of(context).colorScheme.onSurfaceVariant,
                     ),
-                    onTap: () {
+                    onTap: () async {
+                      final isDifferentRouter =
+                          appState.selectedRouter?.id != r.id;
+                      if (isDifferentRouter &&
+                          appState
+                              .biometricPreferences
+                              .requireForProfileSwitch &&
+                          !RouterService.isMockRouter(r)) {
+                        final gate = await BiometricGateHelper.verify(
+                          context,
+                          appState: appState,
+                          localizedReason:
+                              l10n?.biometricPromptReasonSwitch ??
+                              'Authenticate to switch router profile',
+                        );
+                        if (!context.mounted || !gate.isVerified) return;
+                      }
+                      if (!context.mounted) return;
                       Navigator.of(context).push(
                         MaterialPageRoute(
                           builder: (_) =>

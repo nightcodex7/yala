@@ -156,6 +156,10 @@
   "@appearanceSection": {
     "description": "Header for appearance and themes section"
   },
+  "themesMenuTitle": "Themes",
+  "@themesMenuTitle": {
+    "description": "Menu item title under the Appearance section in Settings"
+  },
   "themeModeSystem": "System",
   "@themeModeSystem": {
     "description": "System theme mode"
@@ -2834,7 +2838,7 @@
   "@addRpcHandlerSuccess": {
     "description": "Success message after installing RPC handler"
   },
-  "addRpcHandlerPermDenied": "The router's RPC execution policy restricts remote script installation. You can easily enable it by running this 1-line command once via SSH:",
+  "addRpcHandlerPermDenied": "The router's RPC execution policy restricts remote script installation. You can easily enable it by running this command once via SSH:",
   "@addRpcHandlerPermDenied": {
     "description": "Message when remote script installation requires manual SSH execution"
   },
@@ -3096,7 +3100,7 @@
   "@pkgMgrListUnavailable": {
     "description": "Title when package list is unavailable"
   },
-  "pkgMgrPermDeniedDesc": "OpenWrt's RPC daemon (rpcd) blocked package queries with ubus code 6 (Permission Denied).\n\nStock LuCI images only allow package listing via the whitelisted helper:\n/usr/libexec/package-manager-call list-installed\n\nTo fix on the router:\n1. Install luci-app-package-manager (grants the whitelisted exec ACL).\n2. Or install luci-mod-rpc for broader RPC file access.\n3. Ensure you log in as root.",
+  "pkgMgrPermDeniedDesc": "OpenWrt's RPC daemon (rpcd) blocked package queries with ubus code 6 (Permission Denied).\n\nStock LuCI images only allow package listing via the whitelisted helper:\n/usr/libexec/package-manager-call list-installed\n\nTo fix on the router:\n1. Install luci-app-package-manager (grants the whitelisted exec ACL).\n2. Or tap \"Fix Automatically\" to apply YALA's rpcd ACL.\n3. Ensure you log in as root.",
   "@pkgMgrPermDeniedDesc": {
     "description": "Detailed explanation of ubus code 6 permission denied error for package queries"
   },
@@ -3593,7 +3597,7 @@
   "@parentalNoUciDesc": {
     "description": "Banner message when no UCI write access is detected"
   },
-  "parentalNoFileExecDesc": "File execution unavailable. Time schedules require the file.exec ubus method (available when luci-mod-rpc is installed).",
+  "parentalNoFileExecDesc": "File execution unavailable. Time schedules require rpcd file.exec permissions (/bin/sh ACL).",
   "@parentalNoFileExecDesc": {
     "description": "Banner message when file.exec is unavailable"
   },
@@ -11705,5 +11709,882 @@
   "pkgUpgradeFailedToast": "Upgrade Failed",
   "@pkgUpgradeFailedToast": {
     "description": "Toast error title when a package upgrade fails"
+  },
+  "checkForUpdatesSubtitleNeutral": "Check for new release updates",
+  "@checkForUpdatesSubtitleNeutral": {
+    "description": "Neutral subtitle for updates tile while update channel resolves"
+  },
+  "checkForUpdatesSubtitleFdroid": "Check for new releases on F-Droid",
+  "@checkForUpdatesSubtitleFdroid": {
+    "description": "Subtitle for updates tile on F-Droid builds"
+  },
+  "updateNoReleasesFoundFdroid": "No releases found on F-Droid.",
+  "@updateNoReleasesFoundFdroid": {
+    "description": "Message shown when no releases are published or resource is not found on F-Droid"
+  },
+  "updateConnectionErrorFdroid": "Could not connect to F-Droid to check for updates.",
+  "@updateConnectionErrorFdroid": {
+    "description": "Error message when F-Droid update check fails or returns invalid data"
+  },
+  "updateNoUpdateRequiredFdroid": "The latest public release on F-Droid is v{latestVersion}. No update is required.",
+  "@updateNoUpdateRequiredFdroid": {
+    "description": "Notice indicating current build is ahead of F-Droid release",
+    "placeholders": {
+      "latestVersion": {
+        "type": "String"
+      }
+    }
+  },
+  "updateOpenFdroid": "Open F-Droid",
+  "@updateOpenFdroid": {
+    "description": "Button label to open the F-Droid listing page"
+  },
+  "updateFdroidAvailableDesc": "Version v{latestVersion} is available on F-Droid. Open F-Droid to view the changelog and install the update.",
+  "@updateFdroidAvailableDesc": {
+    "description": "Description in update dialog for F-Droid releases",
+    "placeholders": {
+      "latestVersion": {
+        "type": "String"
+      }
+    }
+  },
+  "biometricSecurityTitle": "Biometric & App Security",
+  "@biometricSecurityTitle": {
+    "description": "Title for biometric security settings screen and tile"
+  },
+  "biometricSecuritySubtitle": "Fingerprint & Face ID gates for profile login and viewing passwords",
+  "@biometricSecuritySubtitle": {
+    "description": "Subtitle for biometric security tile in settings"
+  },
+  "biometricSecuritySection": "SECURITY & BIOMETRICS",
+  "@biometricSecuritySection": {
+    "description": "Section header for biometric and app security in settings"
+  },
+  "biometricGateNotice": "App-level UI access gate: Biometrics protect in-app profile login, profile switching, and password reveals. Saved credentials remain encrypted in your device's secure storage (Android Keystore / iOS Keychain) and are not cryptographically bound to biometric keys.",
+  "@biometricGateNotice": {
+    "description": "Security boundary notice explaining app-level biometric UI gate vs secure storage encryption"
+  },
+  "biometricStatusReady": "Biometrics Ready",
+  "@biometricStatusReady": {
+    "description": "Status title when biometrics are enrolled and available"
+  },
+  "biometricStatusReadyDesc": "Biometric authentication is enrolled and available on this device.",
+  "@biometricStatusReadyDesc": {
+    "description": "Status description when biometrics are enrolled and available"
+  },
+  "biometricStatusPasscodeOnly": "Device Passcode Only",
+  "@biometricStatusPasscodeOnly": {
+    "description": "Status title when no biometrics are enrolled but device PIN/passcode is available"
+  },
+  "biometricStatusPasscodeOnlyDesc": "No biometrics are enrolled, though your device lock screen is active for fallback.",
+  "@biometricStatusPasscodeOnlyDesc": {
+    "description": "Status description when only device PIN/passcode is set"
+  },
+  "biometricStatusNotEnrolled": "Biometrics Not Enrolled",
+  "@biometricStatusNotEnrolled": {
+    "description": "Status title when hardware exists but no biometrics are enrolled"
+  },
+  "biometricStatusNotEnrolledDesc": "Enroll a fingerprint or Face ID in your device settings to use biometric locks.",
+  "@biometricStatusNotEnrolledDesc": {
+    "description": "Status description when hardware exists without enrollment"
+  },
+  "biometricStatusUnavailable": "Biometrics Unavailable",
+  "@biometricStatusUnavailable": {
+    "description": "Status title when biometric hardware and device credentials are unavailable"
+  },
+  "biometricStatusUnavailableDesc": "Biometric hardware or device lock screen credentials are unavailable on this device.",
+  "@biometricStatusUnavailableDesc": {
+    "description": "Status description when device lacks biometrics and lock screen credentials"
+  },
+  "biometricOpenSystemSettings": "Device Settings",
+  "@biometricOpenSystemSettings": {
+    "description": "Button label to open OS settings for biometric enrollment or unlocking"
+  },
+  "biometricQuickToggleAll": "Enable All Protections",
+  "@biometricQuickToggleAll": {
+    "description": "Button label to enable all granular biometric protections"
+  },
+  "biometricQuickDisableAll": "Disable All Protections",
+  "@biometricQuickDisableAll": {
+    "description": "Button label to disable all granular biometric protections"
+  },
+  "biometricProfileLoginTitle": "Profile Login",
+  "@biometricProfileLoginTitle": {
+    "description": "Toggle title for requiring biometrics when signing into a saved router profile"
+  },
+  "biometricProfileLoginSubtitle": "Require biometrics when signing into a saved router profile",
+  "@biometricProfileLoginSubtitle": {
+    "description": "Toggle subtitle for profile login biometric gate"
+  },
+  "biometricAutoPromptTitle": "Auto-Prompt on App Launch",
+  "@biometricAutoPromptTitle": {
+    "description": "Toggle title for automatically prompting biometrics on cold app launch"
+  },
+  "biometricAutoPromptSubtitle": "Automatically trigger biometric login on launch (skipped right after logout)",
+  "@biometricAutoPromptSubtitle": {
+    "description": "Toggle subtitle for cold launch biometric auto-prompt"
+  },
+  "biometricProfileSwitchTitle": "Switching Router Profiles",
+  "@biometricProfileSwitchTitle": {
+    "description": "Toggle title for requiring biometrics when switching router profiles"
+  },
+  "biometricProfileSwitchSubtitle": "Require biometrics before switching to another saved router profile",
+  "@biometricProfileSwitchSubtitle": {
+    "description": "Toggle subtitle for profile switching biometric gate"
+  },
+  "biometricRouterPasswordsTitle": "Saved Router Passwords & JSON Export",
+  "@biometricRouterPasswordsTitle": {
+    "description": "Toggle title for gating saved router password reveals and JSON profile export"
+  },
+  "biometricRouterPasswordsSubtitle": "Require biometrics to reveal saved router passwords or export router profiles as JSON",
+  "@biometricRouterPasswordsSubtitle": {
+    "description": "Toggle subtitle for saved router passwords and JSON export biometric gate"
+  },
+  "biometricWifiPasswordsTitle": "Wi-Fi Passwords & QR Codes",
+  "@biometricWifiPasswordsTitle": {
+    "description": "Toggle title for gating Wi-Fi passphrase and QR code viewing"
+  },
+  "biometricWifiPasswordsSubtitle": "Require biometrics to view/copy Wi-Fi passphrases and QR codes",
+  "@biometricWifiPasswordsSubtitle": {
+    "description": "Toggle subtitle for Wi-Fi passwords and QR code biometric gate"
+  },
+  "biometricServicePasswordsTitle": "DDNS & Service Passwords",
+  "@biometricServicePasswordsTitle": {
+    "description": "Toggle title for gating saved DDNS passwords and API tokens"
+  },
+  "biometricServicePasswordsSubtitle": "Require biometrics to reveal saved DDNS passwords and API tokens",
+  "@biometricServicePasswordsSubtitle": {
+    "description": "Toggle subtitle for DDNS/service password biometric gate"
+  },
+  "biometricAllowPinFallbackTitle": "Allow Device PIN / Passcode Fallback",
+  "@biometricAllowPinFallbackTitle": {
+    "description": "Toggle title for allowing OS PIN/pattern/passcode fallback"
+  },
+  "biometricAllowPinFallbackSubtitle": "Allow your OS lock screen PIN, pattern, or passcode if biometrics fail",
+  "@biometricAllowPinFallbackSubtitle": {
+    "description": "Toggle subtitle for device credential fallback"
+  },
+  "biometricPromptTitle": "Biometric Verification",
+  "@biometricPromptTitle": {
+    "description": "Title displayed on Android native biometric dialog"
+  },
+  "biometricPromptHint": "Confirm your identity to continue",
+  "@biometricPromptHint": {
+    "description": "Subtitle hint displayed on Android native biometric dialog"
+  },
+  "biometricPromptReasonLogin": "Authenticate to sign into your saved router profile",
+  "@biometricPromptReasonLogin": {
+    "description": "Prompt reason for profile login"
+  },
+  "biometricPromptReasonSwitch": "Authenticate to switch router profile",
+  "@biometricPromptReasonSwitch": {
+    "description": "Prompt reason for switching router profile"
+  },
+  "biometricPromptReasonRouterPassword": "Authenticate to view saved router password",
+  "@biometricPromptReasonRouterPassword": {
+    "description": "Prompt reason for viewing saved router password"
+  },
+  "biometricPromptReasonExportProfiles": "Authenticate to export saved router profiles",
+  "@biometricPromptReasonExportProfiles": {
+    "description": "Prompt reason for exporting saved router profiles JSON"
+  },
+  "biometricPromptReasonWifiPassword": "Authenticate to view Wi-Fi passphrase and QR code",
+  "@biometricPromptReasonWifiPassword": {
+    "description": "Prompt reason for viewing Wi-Fi passphrase or QR code"
+  },
+  "biometricPromptReasonServicePassword": "Authenticate to view saved service password",
+  "@biometricPromptReasonServicePassword": {
+    "description": "Prompt reason for viewing saved DDNS/service password"
+  },
+  "biometricPromptReasonSecuritySettings": "Authenticate to modify biometric security settings",
+  "@biometricPromptReasonSecuritySettings": {
+    "description": "Prompt reason for changing biometric security settings"
+  },
+  "biometricStrictModeWarningTitle": "Enable Strict Biometrics-Only?",
+  "@biometricStrictModeWarningTitle": {
+    "description": "Warning dialog title before disabling device PIN/passcode fallback"
+  },
+  "biometricStrictModeWarningBody": "Disabling device PIN/passcode fallback enforces strict biometrics-only verification. If you later remove all fingerprints/Face ID in device settings or trigger a biometric lockout, recovering access will require re-enrolling biometrics or unlocking in device settings, or wiping locally stored credentials and resetting biometric preferences.",
+  "@biometricStrictModeWarningBody": {
+    "description": "Warning dialog body explaining lockout/recovery consequences of strict biometric-only mode"
+  },
+  "biometricStrictModeEnableBtn": "Continue & Verify",
+  "@biometricStrictModeEnableBtn": {
+    "description": "Confirmation button in strict biometric-only warning dialog"
+  },
+  "biometricRecoveryTitle": "Biometric Recovery Required",
+  "@biometricRecoveryTitle": {
+    "description": "Title for biometric recovery dialog when biometrics are unavailable or locked out"
+  },
+  "biometricRecoveryNoEnrolledDesc": "No biometrics are currently enrolled (or permission was denied) on this device. Protected passwords and settings remain locked.",
+  "@biometricRecoveryNoEnrolledDesc": {
+    "description": "Recovery dialog description when biometrics are unenrolled or permission denied"
+  },
+  "biometricRecoveryNoCredentialsDesc": "No biometrics or device lock screen credentials are configured on this device. Protected passwords and settings remain locked.",
+  "@biometricRecoveryNoCredentialsDesc": {
+    "description": "Recovery dialog description when no device credentials exist"
+  },
+  "biometricRecoveryNoHardwareDesc": "Biometric hardware is unavailable on this device. Protected passwords and settings remain locked.",
+  "@biometricRecoveryNoHardwareDesc": {
+    "description": "Recovery dialog description when hardware is unavailable"
+  },
+  "biometricRecoveryLockoutDesc": "Biometrics are locked out after too many failed attempts. Unlock your device with your OS PIN/passcode in Device Settings, or reset local biometric protection below.",
+  "@biometricRecoveryLockoutDesc": {
+    "description": "Recovery dialog description on permanent biometric lockout"
+  },
+  "biometricRecoveryRetryBtn": "Retry",
+  "@biometricRecoveryRetryBtn": {
+    "description": "Retry button in biometric recovery dialog"
+  },
+  "biometricRecoveryResetBtn": "Reset Lock & Wipe Credentials",
+  "@biometricRecoveryResetBtn": {
+    "description": "Button in recovery dialog to trigger destructive credential wipe and security reset"
+  },
+  "biometricRecoveryResetConfirmTitle": "Erase Stored Credentials & Reset Lock?",
+  "@biometricRecoveryResetConfirmTitle": {
+    "description": "Confirmation title before wiping stored credentials during biometric recovery"
+  },
+  "biometricRecoveryResetConfirmBody": "To prevent unauthorized access without verification, resetting biometric security will permanently delete all locally saved router profiles, passwords, and AdGuard credentials on this device, end your active session, and reset all biometric options to off.",
+  "@biometricRecoveryResetConfirmBody": {
+    "description": "Confirmation body explaining permanent credential erasure for biometric recovery"
+  },
+  "biometricRecoveryResetConfirmBtn": "Erase & Reset",
+  "@biometricRecoveryResetConfirmBtn": {
+    "description": "Destructive confirm button to wipe credentials and reset biometric settings"
+  },
+  "biometricRecoveryResetSuccess": "Biometric lock reset and stored credentials erased",
+  "@biometricRecoveryResetSuccess": {
+    "description": "Toast shown after completing biometric recovery reset"
+  },
+  "biometricUnlockAndConnectBtn": "Unlock & Connect with Biometrics",
+  "@biometricUnlockAndConnectBtn": {
+    "description": "Button label on login screen to unlock saved profile and connect with biometrics"
+  },
+  "biometricUseManualPasswordBtn": "Enter Password Manually",
+  "@biometricUseManualPasswordBtn": {
+    "description": "Button label to switch from locked saved password to manual password typing"
+  },
+  "biometricSavedPasswordProtectedHint": "Saved password protected • Tap eye icon to reveal or type to override",
+  "@biometricSavedPasswordProtectedHint": {
+    "description": "Helper text for password field when saved password is masked behind biometrics"
+  },
+  "biometricLoginLockedHelper": "Saved profile password is locked behind biometrics",
+  "@biometricLoginLockedHelper": {
+    "description": "Helper text on login screen when saved profile is biometric-gated"
+  },
+  "biometricQrLockedTitle": "Wi-Fi Password & QR Locked",
+  "@biometricQrLockedTitle": {
+    "description": "Title inside locked Wi-Fi QR dialog"
+  },
+  "biometricQrLockedDesc": "Authenticate with biometrics to display the Wi-Fi QR code and reveal or copy the passphrase.",
+  "@biometricQrLockedDesc": {
+    "description": "Description inside locked Wi-Fi QR dialog"
+  },
+  "biometricQrUnlockBtn": "Verify to View QR & Password",
+  "@biometricQrUnlockBtn": {
+    "description": "Unlock button inside locked Wi-Fi QR dialog"
+  },
+  "biometricClipboardExposureNote": "Copied to clipboard (OS clipboard contents are not protected by biometrics)",
+  "@biometricClipboardExposureNote": {
+    "description": "Notice explaining that copied secrets reside on OS clipboard outside biometric protection"
+  },
+  "biometricTemporaryLockoutMsg": "Too many failed attempts. Please wait a moment and try again.",
+  "@biometricTemporaryLockoutMsg": {
+    "description": "Message displayed when OS triggers temporary biometric lockout"
+  },
+  "biometricRetryPromptMsg": "Biometric verification was not completed. Tap to try again.",
+  "@biometricRetryPromptMsg": {
+    "description": "Message displayed when biometric prompt could not complete cleanly"
+  },
+  "biometricUseBiometricsLoginBtn": "Login using Biometrics",
+  "@biometricUseBiometricsLoginBtn": {
+    "description": "Button label on login screen to switch back from manual password entry to biometric login"
+  },
+  "biometricLoginAttemptsRemaining": "{count, plural, =1{Biometric verification failed (1 attempt remaining)} other{Biometric verification failed ({count} attempts remaining)}}",
+  "@biometricLoginAttemptsRemaining": {
+    "description": "Message shown after a failed biometric login attempt with remaining tries before fallback",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "biometricLoginAttemptsExceeded": "Too many failed biometric attempts. Enter your password manually or reopen the app to use biometrics again.",
+  "@biometricLoginAttemptsExceeded": {
+    "description": "Message shown after exhausting the 5 biometric login attempts in the current app session"
+  },
+  "biometricPromptReasonExportConfig": "Authenticate to export router configuration JSON",
+  "@biometricPromptReasonExportConfig": {
+    "description": "Prompt reason for exporting router configuration JSON"
+  },
+  "rdSettingsQuickActionsOrderHint": "Drag handle to reorder quick action buttons",
+  "@rdSettingsQuickActionsOrderHint": {
+    "description": "Hint text above reorderable quick action list in dashboard settings"
+  },
+  "rdSettingsResetQuickActions": "Reset Order",
+  "@rdSettingsResetQuickActions": {
+    "description": "Button label to reset quick action order and defaults"
+  },
+  "biometricAppSecuritySection": "App Security",
+  "@biometricAppSecuritySection": {
+    "description": "Section header for non-biometric app security options in Biometric & App Security"
+  },
+  "biometricPreventScreenshotsTitle": "Block Screenshots & Screen Recording",
+  "@biometricPreventScreenshotsTitle": {
+    "description": "Toggle title for Android FLAG_SECURE screenshot and screen recording restriction"
+  },
+  "biometricPreventScreenshotsSubtitle": "Enable Android FLAG_SECURE to prevent screenshots, screen recording, and hide app previews in Recents",
+  "@biometricPreventScreenshotsSubtitle": {
+    "description": "Toggle subtitle explaining Android FLAG_SECURE behavior"
+  },
+  "biometricAutoResetDialogTitle": "Biometric Security Reset",
+  "@biometricAutoResetDialogTitle": {
+    "description": "Title of one-time popup shown after login when OS security was disabled and biometric guardrails were reset"
+  },
+  "biometricAutoResetDialogBody": "Your device screen lock or biometrics were disabled, so all biometric protections in YALA have been automatically turned off. You can set up biometrics again now or continue as usual.",
+  "@biometricAutoResetDialogBody": {
+    "description": "Body of one-time popup shown after login when OS security was disabled"
+  },
+  "biometricAutoResetSetupBtn": "Set Up Biometrics",
+  "@biometricAutoResetSetupBtn": {
+    "description": "Button label to open Biometric & App Security after automatic reset"
+  },
+  "biometricAutoResetContinueBtn": "Continue as Usual",
+  "@biometricAutoResetContinueBtn": {
+    "description": "Button label to dismiss one-time biometric reset popup and continue normally"
+  },
+  "biometricOsSecurityDisabledHelper": "Device lock disabled • Enter your router password to sign in",
+  "@biometricOsSecurityDisabledHelper": {
+    "description": "Helper notice on login screen when OS lock/biometrics were disabled and manual password login is required"
+  },
+  "biometricPackageChangesTitle": "Package Install & Uninstall",
+  "@biometricPackageChangesTitle": {
+    "description": "Toggle title for gating package installation and uninstallation (upgrades excluded)"
+  },
+  "biometricPackageChangesSubtitle": "Require authentication to install or uninstall packages (package upgrades excluded)",
+  "@biometricPackageChangesSubtitle": {
+    "description": "Toggle subtitle explaining package installation and removal gating excluding upgrades"
+  },
+  "biometricPromptReasonPackageChanges": "Authenticate to install or uninstall router packages",
+  "@biometricPromptReasonPackageChanges": {
+    "description": "Prompt reason when installing or uninstalling router packages"
+  },
+  "biometricFirmwareUpgradeTitle": "Firmware Upgrade",
+  "@biometricFirmwareUpgradeTitle": {
+    "description": "Toggle title for gating router firmware upgrades and flashing"
+  },
+  "biometricFirmwareUpgradeSubtitle": "Require authentication before flashing or upgrading router firmware",
+  "@biometricFirmwareUpgradeSubtitle": {
+    "description": "Toggle subtitle for firmware upgrade biometric gate"
+  },
+  "biometricPromptReasonFirmwareUpgrade": "Authenticate to flash or upgrade router firmware",
+  "@biometricPromptReasonFirmwareUpgrade": {
+    "description": "Prompt reason when upgrading or flashing router firmware"
+  },
+  "biometricFactoryResetTitle": "Factory Reset",
+  "@biometricFactoryResetTitle": {
+    "description": "Toggle title for gating router factory reset"
+  },
+  "biometricFactoryResetSubtitle": "Require authentication before resetting the router to factory defaults",
+  "@biometricFactoryResetSubtitle": {
+    "description": "Toggle subtitle for router factory reset biometric gate"
+  },
+  "biometricPromptReasonFactoryReset": "Authenticate to perform a router factory reset",
+  "@biometricPromptReasonFactoryReset": {
+    "description": "Prompt reason when performing a router factory reset"
+  },
+  "biometricStatusPermissionDeniedOrLockedDesc": "Biometrics are disabled for this app or temporarily locked; your device passcode can still verify your identity.",
+  "@biometricStatusPermissionDeniedOrLockedDesc": {
+    "description": "Availability card description when biometrics are permission-denied or locked out while device passcode fallback works"
+  },
+  "biometricStatusPasscodeMissingDesc": "Set a device passcode or biometrics in your device settings to enable security gates.",
+  "@biometricStatusPasscodeMissingDesc": {
+    "description": "Availability card description when device lock screen passcode/PIN is disabled"
+  },
+  "biometricPreventScreenshotsSubtitleIos": "Prevent screenshots and screen recording captures, and hide app previews in the App Switcher",
+  "@biometricPreventScreenshotsSubtitleIos": {
+    "description": "Toggle subtitle explaining iOS screen capture and App Switcher privacy shield"
+  },
+  "biometricSshTitle": "SSH Terminal",
+  "@biometricSshTitle": {
+    "description": "Toggle title for gating interactive SSH shell sessions"
+  },
+  "biometricSshSubtitle": "Require authentication before opening interactive SSH shell sessions",
+  "@biometricSshSubtitle": {
+    "description": "Toggle subtitle for SSH terminal biometric gate"
+  },
+  "biometricPromptReasonSsh": "Authenticate to open SSH Terminal",
+  "@biometricPromptReasonSsh": {
+    "description": "Prompt reason when opening the SSH terminal"
+  },
+  "biometricSshLockedMessage": "Authenticate to unlock and connect the interactive SSH terminal.",
+  "@biometricSshLockedMessage": {
+    "description": "Message shown on locked SSH terminal view before authentication"
+  },
+  "biometricSshUnlockBtn": "Unlock SSH Terminal",
+  "@biometricSshUnlockBtn": {
+    "description": "Button label to retry biometric unlock on SSH terminal"
+  },
+  "loginErrorTlsHandshake": "Secure HTTPS connection failed during the TLS handshake. Check router TLS settings or try HTTP on your local network.",
+  "@loginErrorTlsHandshake": {
+    "description": "Error message when router HTTPS login fails due to TLS handshake error"
+  },
+  "loginErrorTlsCertificateRejected": "The router HTTPS certificate was rejected or changed and requires approval before connecting.",
+  "@loginErrorTlsCertificateRejected": {
+    "description": "Error message when a router HTTPS certificate is rejected or mismatched"
+  },
+  "loginErrorTlsCurveUnsupported": "HTTPS TLS handshake failed because the router certificate curve or cipher is not supported by this device (for example ECDSA P-521).",
+  "@loginErrorTlsCurveUnsupported": {
+    "description": "Error message when router TLS handshake fails on unsupported curve or cipher"
+  },
+  "loginErrorTlsKeyUsage": "HTTPS TLS handshake failed because the router certificate key usage flags are incompatible with TLS client verification.",
+  "@loginErrorTlsKeyUsage": {
+    "description": "Error message when router certificate key usage bits are rejected"
+  },
+  "loginErrorProxy": "An HTTP proxy or intermediary blocked the connection to your router.",
+  "@loginErrorProxy": {
+    "description": "Error message when a proxy error prevents reaching the router"
+  },
+  "loginErrorTimeout": "Connection timed out while contacting the router. Verify power, Wi-Fi/LAN link, and router address.",
+  "@loginErrorTimeout": {
+    "description": "Error message when connecting to the router times out"
+  },
+  "loginErrorServer": "The router returned an internal HTTP server error. Check uhttpd/rpcd status and try again.",
+  "@loginErrorServer": {
+    "description": "Error message when router responds with HTTP 5xx server error"
+  },
+  "loginErrorConnectionRefused": "Router refused the connection. Check HTTP/HTTPS protocol and router port.",
+  "@loginErrorConnectionRefused": {
+    "description": "Error message when socket connection to router is refused"
+  },
+  "loginErrorBlockedHint": "Connection to the router was blocked by the OS firewall, VPN routing, or local network policy.",
+  "@loginErrorBlockedHint": {
+    "description": "Hint when socket operation is blocked even though app permission appears granted"
+  },
+  "loginErrorHostUnreachable": "Router unreachable. Check your Wi-Fi or Ethernet connection and router address.",
+  "@loginErrorHostUnreachable": {
+    "description": "Default unreachable error when host cannot be reached"
+  },
+  "loginErrorRedirectCrossHost": "Login stopped safely because the router redirected to a different host.",
+  "@loginErrorRedirectCrossHost": {
+    "description": "Error message when a redirect points to another host"
+  },
+  "loginErrorRedirectDowngrade": "Login stopped safely because an insecure HTTPS-to-HTTP redirect was rejected.",
+  "@loginErrorRedirectDowngrade": {
+    "description": "Error message when an HTTPS endpoint redirects to insecure HTTP"
+  },
+  "loginErrorRedirectTooManyHops": "Login stopped because the router exceeded the maximum of 3 redirects.",
+  "@loginErrorRedirectTooManyHops": {
+    "description": "Error message when redirect chain exceeds 3 hops"
+  },
+  "loginErrorUnsafeRedirect": "Login stopped safely due to an unsafe router redirect.",
+  "@loginErrorUnsafeRedirect": {
+    "description": "Fallback error message for rejected unsafe redirect"
+  },
+  "loginHttpsToggleLabel": "Use HTTPS",
+  "@loginHttpsToggleLabel": {
+    "description": "Toggle label below the Router IP field to enable or disable HTTPS"
+  },
+  "loginHttpsToggleOnHint": "Encrypted connection (HTTPS)",
+  "@loginHttpsToggleOnHint": {
+    "description": "Subtitle/status text when HTTPS toggle is enabled"
+  },
+  "loginHttpsToggleOffHint": "Standard local connection (HTTP)",
+  "@loginHttpsToggleOffHint": {
+    "description": "Subtitle/status text when HTTPS toggle is disabled"
+  },
+  "loginErrorHttpsRequired": "Router requires HTTPS (HTTP redirected to HTTPS). Enable the HTTPS toggle under the Router IP field and try again.",
+  "@loginErrorHttpsRequired": {
+    "description": "Error message shown when router responds with an HTTP-to-HTTPS redirect while HTTPS toggle is disabled"
+  },
+  "loginTlsFailed": "HTTPS TLS Failed",
+  "@loginTlsFailed": {
+    "description": "Error toast title when HTTPS TLS negotiation or certificate validation fails"
+  },
+  "loginInvalidAddressTitle": "Invalid Router Address",
+  "@loginInvalidAddressTitle": {
+    "description": "Error toast title when the router address field has an invalid IP or hostname"
+  },
+  "loginInvalidAddressSubtitle": "Enter a valid router IP or hostname.",
+  "@loginInvalidAddressSubtitle": {
+    "description": "Error toast subtitle prompting the user to enter a valid router IP or hostname"
+  },
+  "loginSwitchToHttpBtn": "Switch to HTTP",
+  "@loginSwitchToHttpBtn": {
+    "description": "Button label to switch an HTTPS private router connection to HTTP after failure"
+  },
+  "loginSwitchToHttpDialogTitle": "Switch to HTTP?",
+  "@loginSwitchToHttpDialogTitle": {
+    "description": "Confirmation dialog title before switching a private router login to unencrypted HTTP"
+  },
+  "loginSwitchToHttpDialogMessage": "Switching to HTTP sends your router username and password unencrypted over the network. Only continue on a trusted local network.",
+  "@loginSwitchToHttpDialogMessage": {
+    "description": "Security warning shown before switching the router login toggle from HTTPS to HTTP"
+  },
+  "sshConfigureBtn": "Configure",
+  "@sshConfigureBtn": {
+    "description": "Button label to open SSH configuration settings for a router profile"
+  },
+  "sshConfigTitle": "SSH Configuration",
+  "@sshConfigTitle": {
+    "description": "Title of the per-profile SSH configuration screen"
+  },
+  "sshConfigBiometricPrompt": "Authenticate to configure SSH settings",
+  "@sshConfigBiometricPrompt": {
+    "description": "Biometric verification reason when opening SSH configuration settings"
+  },
+  "sshPassphrasePromptTitle": "Enter Key Passphrase",
+  "@sshPassphrasePromptTitle": {
+    "description": "Dialog title asking the user for an encrypted SSH private key passphrase"
+  },
+  "sshPassphrasePromptBody": "Unlock private key ({keySummary}) for this connection attempt. It will not be saved.",
+  "@sshPassphrasePromptBody": {
+    "description": "Dialog body explaining that the private key passphrase is used only once for the current attempt",
+    "placeholders": {
+      "keySummary": {
+        "type": "String"
+      }
+    }
+  },
+  "sshKeyPassphraseLabel": "Passphrase",
+  "@sshKeyPassphraseLabel": {
+    "description": "Text field label for an SSH private key passphrase"
+  },
+  "sshUnlockKeyAction": "Unlock",
+  "@sshUnlockKeyAction": {
+    "description": "Button label to unlock an encrypted SSH private key with the entered passphrase"
+  },
+  "sshKbdInteractiveTitle": "SSH Verification",
+  "@sshKbdInteractiveTitle": {
+    "description": "Fallback title for an SSH keyboard-interactive challenge dialog"
+  },
+  "sshKbdInteractiveContinuePrompt": "Server requested interactive confirmation to continue.",
+  "@sshKbdInteractiveContinuePrompt": {
+    "description": "Informational text shown when an SSH keyboard-interactive round has no text prompts"
+  },
+  "sshKbdInteractivePromptLabel": "Response {index}",
+  "@sshKbdInteractivePromptLabel": {
+    "description": "Fallback field label for a keyboard-interactive challenge prompt",
+    "placeholders": {
+      "index": {
+        "type": "int"
+      }
+    }
+  },
+  "sshSubmitChallengeAction": "Submit",
+  "@sshSubmitChallengeAction": {
+    "description": "Primary action button to submit SSH keyboard-interactive challenge responses"
+  },
+  "sshActionContinue": "Continue",
+  "@sshActionContinue": {
+    "description": "Action button to confirm an informational SSH keyboard-interactive round"
+  },
+  "sshPortSectionTitle": "SSH Port",
+  "@sshPortSectionTitle": {
+    "description": "Section header for SSH port mode and custom port configuration"
+  },
+  "sshAutoDetectPortLabel": "Auto-detect Port",
+  "@sshAutoDetectPortLabel": {
+    "description": "Switch label enabling automatic Dropbear SSH port detection"
+  },
+  "sshAutoDetectPortSubtitle": "Automatically inspect router Dropbear config (falls back to port 22 if unavailable).",
+  "@sshAutoDetectPortSubtitle": {
+    "description": "Subtitle explaining how SSH port auto-detection works"
+  },
+  "sshPortFieldLabel": "Port Number",
+  "@sshPortFieldLabel": {
+    "description": "Text field label for custom SSH port number (1-65535)"
+  },
+  "sshRedetectPortBtn": "Re-detect",
+  "@sshRedetectPortBtn": {
+    "description": "Button label to force a fresh Dropbear SSH port discovery check"
+  },
+  "sshAuthSectionTitle": "Authentication Method",
+  "@sshAuthSectionTitle": {
+    "description": "Section header for choosing SSH authentication method and credentials"
+  },
+  "sshAuthMethodPassword": "Password",
+  "@sshAuthMethodPassword": {
+    "description": "Segmented option label for SSH password authentication"
+  },
+  "sshAuthMethodPublicKey": "Private Key (.pem)",
+  "@sshAuthMethodPublicKey": {
+    "description": "Segmented option label for SSH public/private key authentication"
+  },
+  "sshAuthMethodKeyThenPassword": "Key + Password",
+  "@sshAuthMethodKeyThenPassword": {
+    "description": "Segmented option label for SSH private key authentication with password fallback"
+  },
+  "sshAuthMethodKeyboardInteractive": "Interactive",
+  "@sshAuthMethodKeyboardInteractive": {
+    "description": "Segmented option label for SSH keyboard-interactive authentication"
+  },
+  "sshTestConnectionBtn": "Test Connection",
+  "@sshTestConnectionBtn": {
+    "description": "Button label to test SSH port and credentials before saving"
+  },
+  "sshResetSettingsBtn": "Reset to Defaults",
+  "@sshResetSettingsBtn": {
+    "description": "Button label to clear per-profile SSH overrides and stored SSH credentials"
+  },
+  "sshResetDialogTitle": "Reset SSH Settings?",
+  "@sshResetDialogTitle": {
+    "description": "Confirmation dialog title before deleting stored SSH settings for a router profile"
+  },
+  "sshResetDialogBody": "This removes saved SSH port overrides, keys, and passwords for this router profile and reverts to auto-detection.",
+  "@sshResetDialogBody": {
+    "description": "Confirmation dialog message warning that stored per-profile SSH settings and credentials will be deleted"
+  },
+  "appearanceDisplayGroup": "Display",
+  "@appearanceDisplayGroup": {
+    "description": "Section label for theme brightness display mode options"
+  },
+  "appearancePaletteGroup": "Palette",
+  "@appearancePaletteGroup": {
+    "description": "Section label for color palette preset selection"
+  },
+  "appearanceCustomizationGroup": "Customization",
+  "@appearanceCustomizationGroup": {
+    "description": "Section label for accent and AMOLED surface customization options"
+  },
+  "appearanceSummaryTwo": "{first} · {second}",
+  "@appearanceSummaryTwo": {
+    "description": "Two-part appearance summary format separated by middle dot",
+    "placeholders": {
+      "first": {
+        "type": "String"
+      },
+      "second": {
+        "type": "String"
+      }
+    }
+  },
+  "paletteAmberLabel": "YALA Amber",
+  "@paletteAmberLabel": {
+    "description": "Display name for YALA Amber palette"
+  },
+  "paletteMaterialYouLabel": "Material You",
+  "@paletteMaterialYouLabel": {
+    "description": "Display name for Material You dynamic palette"
+  },
+  "paletteLuciBootstrapLabel": "LuCI Bootstrap",
+  "@paletteLuciBootstrapLabel": {
+    "description": "Display name for OpenWrt LuCI Bootstrap palette"
+  },
+  "paletteLuciBootstrapDesc": "Blue accents and neutral surfaces.",
+  "@paletteLuciBootstrapDesc": {
+    "description": "Subtitle describing the LuCI Bootstrap palette"
+  },
+  "paletteMaterialYouUnavailable": "Dynamic wallpaper colors are unavailable on this device. Using built-in fallback.",
+  "@paletteMaterialYouUnavailable": {
+    "description": "Helper note shown when OS dynamic wallpaper colors are unavailable"
+  },
+  "paletteMaterialYouCustomActive": "Wallpaper colors still provide base surfaces while your custom accent overrides the primary color.",
+  "@paletteMaterialYouCustomActive": {
+    "description": "Helper note explaining wallpaper surfaces stay active when a custom accent overrides primary"
+  },
+  "paletteCustomOverrideActive": "Custom accent is overriding this palette's primary color.",
+  "@paletteCustomOverrideActive": {
+    "description": "Helper note shown when custom accent overrides the active palette primary color"
+  },
+  "accentColorTitle": "Accent color",
+  "@accentColorTitle": {
+    "description": "Row title for custom accent color customization"
+  },
+  "accentPaletteDefault": "Palette default",
+  "@accentPaletteDefault": {
+    "description": "Summary label when using palette default accent color"
+  },
+  "accentCustomSummary": "Custom · {hex}",
+  "@accentCustomSummary": {
+    "description": "Summary label when custom hex accent is active",
+    "placeholders": {
+      "hex": {
+        "type": "String"
+      }
+    }
+  },
+  "amoledPitchBlackTitle": "AMOLED pitch black",
+  "@amoledPitchBlackTitle": {
+    "description": "Switch title for AMOLED pitch-black dark surfaces"
+  },
+  "amoledPitchBlackDesc": "Use true black surfaces in dark mode.",
+  "@amoledPitchBlackDesc": {
+    "description": "Subtitle describing AMOLED pitch-black dark mode surfaces"
+  },
+  "amoledPitchBlackLightHint": "Applies automatically whenever app brightness is dark.",
+  "@amoledPitchBlackLightHint": {
+    "description": "Additional hint explaining AMOLED pitch black applies in dark mode"
+  },
+  "appearanceSaveError": "Couldn't save appearance preference.",
+  "@appearanceSaveError": {
+    "description": "Error message shown when saving display, palette, or AMOLED fails"
+  },
+  "appearanceAccentSaveInProgress": "Saving accent color…",
+  "@appearanceAccentSaveInProgress": {
+    "description": "Banner text indicating custom accent save is still in flight"
+  },
+  "appearanceAccentSaveFailed": "Couldn't save accent preference.",
+  "@appearanceAccentSaveFailed": {
+    "description": "Error banner text when resetting accent fails"
+  },
+  "appearanceAccentSaveFailedHex": "Couldn't save custom accent color ({hex}).",
+  "@appearanceAccentSaveFailedHex": {
+    "description": "Error banner text when saving a specific custom accent hex fails",
+    "placeholders": {
+      "hex": {
+        "type": "String"
+      }
+    }
+  },
+  "accentPickerTitle": "Accent color",
+  "@accentPickerTitle": {
+    "description": "Screen title for custom accent color picker"
+  },
+  "accentPickerSourceLabel": "Color selection",
+  "@accentPickerSourceLabel": {
+    "description": "Section label for accent color picker input controls"
+  },
+  "accentPickerPreviewTitle": "Preview",
+  "@accentPickerPreviewTitle": {
+    "description": "Section label for live accent theme preview card"
+  },
+  "accentPickerInputSwatchLabel": "Input",
+  "@accentPickerInputSwatchLabel": {
+    "description": "Label for raw input accent swatch"
+  },
+  "accentPickerResolvedSwatchLabel": "Resolved",
+  "@accentPickerResolvedSwatchLabel": {
+    "description": "Label for contrast-resolved primary swatch"
+  },
+  "accentPickerSvPadLabel": "Saturation and value selector",
+  "@accentPickerSvPadLabel": {
+    "description": "Accessibility label for saturation and brightness 2D pad"
+  },
+  "accentPickerHueLabel": "Hue",
+  "@accentPickerHueLabel": {
+    "description": "Label for hue slider"
+  },
+  "accentPickerSaturationLabel": "Saturation",
+  "@accentPickerSaturationLabel": {
+    "description": "Label for saturation slider"
+  },
+  "accentPickerValueLabel": "Brightness",
+  "@accentPickerValueLabel": {
+    "description": "Label for brightness value slider"
+  },
+  "accentPickerQuickSwatchesLabel": "Suggested swatches",
+  "@accentPickerQuickSwatchesLabel": {
+    "description": "Label for quick suggested color swatches"
+  },
+  "accentPickerHexLabel": "Hex color",
+  "@accentPickerHexLabel": {
+    "description": "Text field label for 6-digit hex accent input"
+  },
+  "accentPickerHexHelper": "Enter 6-digit sRGB hex (#RRGGBB).",
+  "@accentPickerHexHelper": {
+    "description": "Helper text showing expected #RRGGBB hex format"
+  },
+  "accentPickerHexErrorEmpty": "Enter a 6-digit hex color such as #185FA7.",
+  "@accentPickerHexErrorEmpty": {
+    "description": "Validation error when hex input is empty"
+  },
+  "accentPickerHexErrorAlpha": "Alpha transparency is not supported. Use 6 hex digits (#RRGGBB).",
+  "@accentPickerHexErrorAlpha": {
+    "description": "Validation error when 8-digit ARGB/RGBA hex is entered"
+  },
+  "accentPickerHexErrorShorthand": "Shorthand hex is not supported. Enter all 6 digits (#RRGGBB).",
+  "@accentPickerHexErrorShorthand": {
+    "description": "Validation error when 3- or 4-digit shorthand hex is entered"
+  },
+  "accentPickerHexErrorLength": "Enter all 6 hexadecimal digits (0-9, A-F).",
+  "@accentPickerHexErrorLength": {
+    "description": "Validation error when hex input has incomplete length or is too long"
+  },
+  "accentPickerHexErrorInvalid": "Use only hexadecimal characters (0-9, A-F) with an optional #.",
+  "@accentPickerHexErrorInvalid": {
+    "description": "Validation error when hex input contains non-hex characters"
+  },
+  "accentPickerUseDefaultAction": "Use palette default",
+  "@accentPickerUseDefaultAction": {
+    "description": "Button label to reset custom accent back to palette default"
+  },
+  "accentPickerResetPendingNotice": "Reset to palette default queued. Tap Apply to save.",
+  "@accentPickerResetPendingNotice": {
+    "description": "Notice indicating palette default reset will take effect on Apply"
+  },
+  "accentPickerPreviewSampleAction": "Primary action",
+  "@accentPickerPreviewSampleAction": {
+    "description": "Sample filled button label inside accent preview"
+  },
+  "accentPickerPreviewSampleLink": "Accent label",
+  "@accentPickerPreviewSampleLink": {
+    "description": "Sample accent text label inside accent preview"
+  },
+  "accentPickerPreviewSampleBody": "Body text remains legible across neutral surfaces.",
+  "@accentPickerPreviewSampleBody": {
+    "description": "Sample body copy inside accent preview"
+  },
+  "accentPickerPreviewSampleControl": "Selected option",
+  "@accentPickerPreviewSampleControl": {
+    "description": "Sample selected toggle control label inside accent preview"
+  },
+  "accentSwatchTerracotta": "Terracotta",
+  "@accentSwatchTerracotta": {
+    "description": "Accessible color swatch name for terracotta"
+  },
+  "accentSwatchCobalt": "Cobalt",
+  "@accentSwatchCobalt": {
+    "description": "Accessible color swatch name for cobalt blue"
+  },
+  "accentSwatchEmerald": "Emerald",
+  "@accentSwatchEmerald": {
+    "description": "Accessible color swatch name for emerald green"
+  },
+  "accentSwatchIndigo": "Indigo",
+  "@accentSwatchIndigo": {
+    "description": "Accessible color swatch name for indigo"
+  },
+  "accentSwatchPlum": "Plum",
+  "@accentSwatchPlum": {
+    "description": "Accessible color swatch name for plum purple"
+  },
+  "accentSwatchCrimson": "Crimson",
+  "@accentSwatchCrimson": {
+    "description": "Accessible color swatch name for crimson red"
+  },
+  "accentSwatchTeal": "Teal",
+  "@accentSwatchTeal": {
+    "description": "Accessible color swatch name for teal"
+  },
+  "accentSwatchSlate": "Slate",
+  "@accentSwatchSlate": {
+    "description": "Accessible color swatch name for slate blue-gray"
+  },
+  "accentLockedForPalette": "Locked to {palette}. Switch to Material You to customize.",
+  "@accentLockedForPalette": {
+    "description": "Subtitle shown when Accent color is locked by a fixed palette",
+    "placeholders": {
+      "palette": {
+        "type": "String"
+      }
+    }
+  },
+  "accentPickerRequiresMaterialYou": "Custom accent colors unlock only when Material You is selected.",
+  "@accentPickerRequiresMaterialYou": {
+    "description": "Notice shown if accent customization controls are locked because a fixed palette is active"
+  },
+  "appearancePalettePreviewSemantics": "{palette} theme preview",
+  "@appearancePalettePreviewSemantics": {
+    "description": "Accessibility label for a miniature dashboard theme preview thumbnail",
+    "placeholders": {
+      "palette": {
+        "type": "String"
+      }
+    }
+  },
+  "editRouterProfileSubtitle": "Update locally saved credentials and settings for this profile.",
+  "@editRouterProfileSubtitle": {
+    "description": "Subtitle helper text at the top of the Edit Router Profile dialog"
   }
 }

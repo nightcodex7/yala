@@ -10,7 +10,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:yet_another_luci_app/main.dart';
 import 'package:yet_another_luci_app/design/luci_design_system.dart';
 import 'package:yet_another_luci_app/models/router_capabilities.dart';
+import 'package:yet_another_luci_app/models/rpc_result.dart';
 import 'package:yet_another_luci_app/state/app_state.dart';
+import 'package:yet_another_luci_app/widgets/biometric_gate_helper.dart';
 import 'package:yet_another_luci_app/widgets/luci_toast.dart';
 import 'package:yet_another_luci_app/widgets/rpc_permissions_dialog.dart';
 import 'package:yet_another_luci_app/l10n/app_localizations.dart';
@@ -301,7 +303,7 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
     final appState = ref.read(appStateProvider);
     final l10n = AppLocalizations.of(context);
 
-    if (appState.isMissingRpcPackages) {
+    if (appState.isMissingPackageManagerPermissions) {
       await RpcPermissionsDialog.show(
         context,
         actionName: l10n?.pkgBtnUpdateLists ?? 'Update lists',
@@ -310,54 +312,110 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
     }
 
     setState(() => _isUpdatingLists = true);
+    final loadingTitle = l10n?.pkgBtnUpdateLists ?? 'Updating package lists...';
+    final loadingSubtitle =
+        l10n?.pkgUpdatingListsToast ?? 'Fetching repository feeds...';
+    final successTitle = l10n?.pkgBtnUpdateLists ?? 'Lists Updated';
+    final successSubtitle =
+        l10n?.pkgListsUpdatedSuccess ?? 'Package lists updated successfully.';
+    final failTitle = l10n?.pkgListsUpdateFailed ?? 'Update Failed';
+    final overviewErrFallback =
+        l10n?.pkgOverviewLoadError ??
+        'Could not read package overview from router.';
+    final outputDialogTitle =
+        l10n?.pkgExecutionOutputTitle ?? 'Package Manager Output';
+    final commandFailedFallback =
+        l10n?.pkgListsUpdateFailed ?? 'Command failed';
+
     context.showToastLoading(
-      l10n?.pkgBtnUpdateLists ?? 'Updating package lists...',
-      subtitle: l10n?.pkgUpdatingListsToast ?? 'Fetching repository feeds...',
+      loadingTitle,
+      subtitle: loadingSubtitle,
       actionKey: 'pkg_update_lists',
+      timeout: const Duration(seconds: 120),
     );
 
     try {
       final res = await appState.updatePackageLists();
-      if (!mounted) return;
-
-      if (res.isSuccess) {
-        final reloaded = await _loadPackages(silent: true);
-        if (!mounted) return;
-        setState(() => _isUpdatingLists = false);
-        if (reloaded) {
-          context.showToastSuccess(
-            l10n?.pkgBtnUpdateLists ?? 'Lists Updated',
-            subtitle:
-                l10n?.pkgListsUpdatedSuccess ??
-                'Package lists updated successfully.',
+      if (!mounted) {
+        LuciToastManager.dismissAllLoading();
+        if (res.isSuccess) {
+          LuciToastManager.safeShowSuccess(
+            null,
+            successTitle,
+            subtitle: successSubtitle,
             actionKey: 'pkg_update_lists',
           );
         } else {
-          context.showToastError(
-            l10n?.pkgListsUpdateFailed ?? 'Update Failed',
-            subtitle:
-                _errorMessage ??
-                (l10n?.pkgOverviewLoadError ??
-                    'Could not read package overview from router.'),
+          LuciToastManager.safeShowError(
+            null,
+            failTitle,
+            subtitle: res.userFriendlyPackageError,
+            actionKey: 'pkg_update_lists',
+          );
+        }
+        return;
+      }
+
+      if (res.isSuccess) {
+        final reloaded = await _loadPackages(silent: true);
+        if (!mounted) {
+          LuciToastManager.dismissAllLoading();
+          if (reloaded) {
+            LuciToastManager.safeShowSuccess(
+              null,
+              successTitle,
+              subtitle: successSubtitle,
+              actionKey: 'pkg_update_lists',
+            );
+          } else {
+            LuciToastManager.safeShowError(
+              null,
+              failTitle,
+              subtitle: _errorMessage ?? overviewErrFallback,
+              actionKey: 'pkg_update_lists',
+            );
+          }
+          return;
+        }
+        setState(() => _isUpdatingLists = false);
+        if (reloaded) {
+          LuciToastManager.safeShowSuccess(
+            context,
+            successTitle,
+            subtitle: successSubtitle,
+            actionKey: 'pkg_update_lists',
+          );
+        } else {
+          LuciToastManager.safeShowError(
+            context,
+            failTitle,
+            subtitle: _errorMessage ?? overviewErrFallback,
             actionKey: 'pkg_update_lists',
           );
         }
       } else {
         setState(() => _isUpdatingLists = false);
-        context.showToastError(
-          l10n?.pkgListsUpdateFailed ?? 'Update Failed',
+        LuciToastManager.safeShowError(
+          context,
+          failTitle,
           subtitle: res.userFriendlyPackageError,
           actionKey: 'pkg_update_lists',
         );
         _showCommandOutputDialog(
-          title: l10n?.pkgExecutionOutputTitle ?? 'Package Manager Output',
-          output:
-              res.errorMessage ??
-              (l10n?.pkgListsUpdateFailed ?? 'Command failed'),
+          title: outputDialogTitle,
+          output: res.errorMessage ?? commandFailedFallback,
           exitCode: res.errorCode,
           isError: true,
         );
       }
+    } catch (e) {
+      LuciToastManager.dismissAllLoading();
+      LuciToastManager.safeShowError(
+        mounted ? context : null,
+        failTitle,
+        subtitle: LuciToastManager.parseErrorReason(e),
+        actionKey: 'pkg_update_lists',
+      );
     } finally {
       if (mounted && _isUpdatingLists) {
         setState(() => _isUpdatingLists = false);
@@ -365,11 +423,99 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
     }
   }
 
+  /// Executes a single package mutation (`install`, `remove`, `upgrade`) with
+  /// a 120s loading toast, reload on success, and unmounted-safe resolution.
+  Future<void> _runPackageMutation({
+    required String actionKey,
+    required String loadingTitle,
+    String? loadingSubtitle,
+    required String successTitle,
+    String? successSubtitle,
+    required String failTitle,
+    required String outputDialogTitle,
+    required Future<RpcResult<String>> Function() action,
+  }) async {
+    LuciToastManager.safeShowLoading(
+      mounted ? context : null,
+      loadingTitle,
+      subtitle: loadingSubtitle,
+      actionKey: actionKey,
+      timeout: const Duration(seconds: 120),
+    );
+
+    late final RpcResult<String> res;
+    try {
+      res = await action();
+    } catch (e) {
+      LuciToastManager.dismissAllLoading();
+      LuciToastManager.safeShowError(
+        mounted ? context : null,
+        failTitle,
+        subtitle: LuciToastManager.parseErrorReason(e),
+        actionKey: actionKey,
+      );
+      return;
+    }
+
+    if (!mounted) {
+      LuciToastManager.dismissAllLoading();
+      if (res.isSuccess) {
+        LuciToastManager.safeShowSuccess(
+          null,
+          successTitle,
+          subtitle: successSubtitle,
+          actionKey: actionKey,
+        );
+      } else {
+        LuciToastManager.safeShowError(
+          null,
+          failTitle,
+          subtitle: res.userFriendlyPackageError,
+          actionKey: actionKey,
+        );
+      }
+      return;
+    }
+
+    if (res.isSuccess) {
+      await _loadPackages(silent: true);
+      if (!mounted) {
+        LuciToastManager.dismissAllLoading();
+        LuciToastManager.safeShowSuccess(
+          null,
+          successTitle,
+          subtitle: successSubtitle,
+          actionKey: actionKey,
+        );
+        return;
+      }
+      LuciToastManager.safeShowSuccess(
+        context,
+        successTitle,
+        subtitle: successSubtitle,
+        actionKey: actionKey,
+      );
+    } else {
+      LuciToastManager.safeShowError(
+        context,
+        failTitle,
+        subtitle: res.userFriendlyPackageError,
+        actionKey: actionKey,
+      );
+      _showCommandOutputDialog(
+        title: outputDialogTitle,
+        output: res.errorMessage ?? failTitle,
+        exitCode: res.errorCode,
+        isError: true,
+      );
+    }
+  }
+
   Future<void> _showInstallCustomDialog() async {
     final l10n = AppLocalizations.of(context);
     final appState = ref.read(appStateProvider);
 
-    if (appState.isMissingRpcPackages) {
+    if (appState.isMissingPackageManagerPermissions) {
       await RpcPermissionsDialog.show(
         context,
         actionName: l10n?.pkgBtnInstallCustom ?? 'Install Custom Package',
@@ -444,47 +590,35 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
 
     if (target == null || target.isEmpty) return;
 
-    if (mounted) {
-      context.showToastLoading(
-        l10n?.pkgInstallingToast(target) ?? 'Installing $target...',
-        actionKey: 'pkg_install_$target',
+    if (appState.biometricPreferences.requireForPackageChanges) {
+      if (!mounted) return;
+      final gate = await BiometricGateHelper.verify(
+        context,
+        appState: appState,
+        localizedReason:
+            l10n?.biometricPromptReasonPackageChanges ??
+            'Authenticate to install or uninstall router packages',
       );
+      if (!mounted || !gate.isVerified) return;
     }
 
-    final res = await appState.installCustomPackage(target);
-
-    if (mounted) {
-      if (res.isSuccess) {
-        await _loadPackages(silent: true);
-        if (!mounted) return;
-        context.showToastSuccess(
+    await _runPackageMutation(
+      actionKey: 'pkg_install_$target',
+      loadingTitle: l10n?.pkgInstallingToast(target) ?? 'Installing $target...',
+      successTitle:
           l10n?.pkgInstalledSuccess(target) ??
-              '$target installed successfully.',
-          actionKey: 'pkg_install_$target',
-        );
-      } else {
-        context.showToastError(
-          l10n?.pkgInstallFailedToast ?? 'Installation Failed',
-          subtitle: res.userFriendlyPackageError,
-          actionKey: 'pkg_install_$target',
-        );
-        _showCommandOutputDialog(
-          title: l10n?.pkgExecutionOutputTitle ?? 'Installation Output',
-          output:
-              res.errorMessage ??
-              (l10n?.pkgInstallFailedToast ?? 'Installation Failed'),
-          exitCode: res.errorCode,
-          isError: true,
-        );
-      }
-    }
+          '$target installed successfully.',
+      failTitle: l10n?.pkgInstallFailedToast ?? 'Installation Failed',
+      outputDialogTitle: l10n?.pkgExecutionOutputTitle ?? 'Installation Output',
+      action: () => appState.installCustomPackage(target),
+    );
   }
 
   Future<void> _confirmAndUninstall(OpenWrtPackage pkg) async {
     final appState = ref.read(appStateProvider);
     final l10n = AppLocalizations.of(context);
 
-    if (appState.isMissingRpcPackages) {
+    if (appState.isMissingPackageManagerPermissions) {
       await RpcPermissionsDialog.show(
         context,
         actionName: '${l10n?.pkgActionUninstall ?? "Uninstall"} ${pkg.name}',
@@ -582,53 +716,40 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
 
     if (confirmed != true) return;
 
-    final actionKey = 'pkg_remove_${pkg.name}';
-    if (mounted) {
-      context.showToastLoading(
-        l10n?.pkgMgrToastRemoving ?? 'Removing Package',
-        subtitle:
-            l10n?.pkgMgrToastRemovingSubtitle(pkg.name) ??
-            'Removing ${pkg.name}...',
-        actionKey: actionKey,
+    if (appState.biometricPreferences.requireForPackageChanges) {
+      if (!mounted) return;
+      final gate = await BiometricGateHelper.verify(
+        context,
+        appState: appState,
+        localizedReason:
+            l10n?.biometricPromptReasonPackageChanges ??
+            'Authenticate to install or uninstall router packages',
       );
+      if (!mounted || !gate.isVerified) return;
     }
 
-    final res = await appState.removePackage(pkg.name);
-
-    if (mounted) {
-      if (res.isSuccess) {
-        await _loadPackages(silent: true);
-        if (!mounted) return;
-        context.showToastSuccess(
-          l10n?.pkgMgrToastRemoved ?? 'Package Removed',
-          subtitle:
-              l10n?.pkgMgrToastRemovedSubtitle(pkg.name) ??
-              '${pkg.name} uninstalled successfully.',
-          actionKey: actionKey,
-        );
-      } else {
-        context.showToastError(
-          l10n?.pkgUninstallFailedToast ?? 'Uninstall Failed',
-          subtitle: res.userFriendlyPackageError,
-          actionKey: actionKey,
-        );
-        _showCommandOutputDialog(
-          title: l10n?.pkgExecutionOutputTitle ?? 'Package Removal Output',
-          output:
-              res.errorMessage ??
-              (l10n?.pkgUninstallFailedToast ?? 'Uninstall Failed'),
-          exitCode: res.errorCode,
-          isError: true,
-        );
-      }
-    }
+    await _runPackageMutation(
+      actionKey: 'pkg_remove_${pkg.name}',
+      loadingTitle: l10n?.pkgMgrToastRemoving ?? 'Removing Package',
+      loadingSubtitle:
+          l10n?.pkgMgrToastRemovingSubtitle(pkg.name) ??
+          'Removing ${pkg.name}...',
+      successTitle: l10n?.pkgMgrToastRemoved ?? 'Package Removed',
+      successSubtitle:
+          l10n?.pkgMgrToastRemovedSubtitle(pkg.name) ??
+          '${pkg.name} uninstalled successfully.',
+      failTitle: l10n?.pkgUninstallFailedToast ?? 'Uninstall Failed',
+      outputDialogTitle:
+          l10n?.pkgExecutionOutputTitle ?? 'Package Removal Output',
+      action: () => appState.removePackage(pkg.name),
+    );
   }
 
   Future<void> _confirmAndInstall(OpenWrtPackage pkg) async {
     final appState = ref.read(appStateProvider);
     final l10n = AppLocalizations.of(context);
 
-    if (appState.isMissingRpcPackages) {
+    if (appState.isMissingPackageManagerPermissions) {
       await RpcPermissionsDialog.show(
         context,
         actionName: '${l10n?.pkgActionInstall ?? "Install"} ${pkg.name}',
@@ -665,48 +786,36 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
 
     if (confirmed != true) return;
 
-    final actionKey = 'pkg_install_${pkg.name}';
-    if (mounted) {
-      context.showToastLoading(
-        l10n?.pkgInstallingToast(pkg.name) ?? 'Installing ${pkg.name}...',
-        actionKey: actionKey,
+    if (appState.biometricPreferences.requireForPackageChanges) {
+      if (!mounted) return;
+      final gate = await BiometricGateHelper.verify(
+        context,
+        appState: appState,
+        localizedReason:
+            l10n?.biometricPromptReasonPackageChanges ??
+            'Authenticate to install or uninstall router packages',
       );
+      if (!mounted || !gate.isVerified) return;
     }
 
-    final res = await appState.installPackage(pkg.name);
-
-    if (mounted) {
-      if (res.isSuccess) {
-        await _loadPackages(silent: true);
-        if (!mounted) return;
-        context.showToastSuccess(
+    await _runPackageMutation(
+      actionKey: 'pkg_install_${pkg.name}',
+      loadingTitle:
+          l10n?.pkgInstallingToast(pkg.name) ?? 'Installing ${pkg.name}...',
+      successTitle:
           l10n?.pkgInstalledSuccess(pkg.name) ??
-              '${pkg.name} installed successfully.',
-          actionKey: actionKey,
-        );
-      } else {
-        context.showToastError(
-          l10n?.pkgInstallFailedToast ?? 'Installation Failed',
-          subtitle: res.userFriendlyPackageError,
-          actionKey: actionKey,
-        );
-        _showCommandOutputDialog(
-          title: l10n?.pkgExecutionOutputTitle ?? 'Installation Output',
-          output:
-              res.errorMessage ??
-              (l10n?.pkgInstallFailedToast ?? 'Installation Failed'),
-          exitCode: res.errorCode,
-          isError: true,
-        );
-      }
-    }
+          '${pkg.name} installed successfully.',
+      failTitle: l10n?.pkgInstallFailedToast ?? 'Installation Failed',
+      outputDialogTitle: l10n?.pkgExecutionOutputTitle ?? 'Installation Output',
+      action: () => appState.installPackage(pkg.name),
+    );
   }
 
   Future<void> _confirmAndUpgrade(OpenWrtPackage pkg) async {
     final appState = ref.read(appStateProvider);
     final l10n = AppLocalizations.of(context);
 
-    if (appState.isMissingRpcPackages) {
+    if (appState.isMissingPackageManagerPermissions) {
       await RpcPermissionsDialog.show(
         context,
         actionName: '${l10n?.pkgActionUpgrade ?? "Upgrade"} ${pkg.name}',
@@ -744,41 +853,17 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
 
     if (confirmed != true) return;
 
-    final actionKey = 'pkg_upgrade_${pkg.name}';
-    if (mounted) {
-      context.showToastLoading(
-        l10n?.pkgUpgradingToast(pkg.name) ?? 'Upgrading ${pkg.name}...',
-        actionKey: actionKey,
-      );
-    }
-
-    final res = await appState.upgradePackage(pkg.name);
-
-    if (mounted) {
-      if (res.isSuccess) {
-        await _loadPackages(silent: true);
-        if (!mounted) return;
-        context.showToastSuccess(
+    await _runPackageMutation(
+      actionKey: 'pkg_upgrade_${pkg.name}',
+      loadingTitle:
+          l10n?.pkgUpgradingToast(pkg.name) ?? 'Upgrading ${pkg.name}...',
+      successTitle:
           l10n?.pkgUpgradedSuccess(pkg.name) ??
-              '${pkg.name} upgraded successfully.',
-          actionKey: actionKey,
-        );
-      } else {
-        context.showToastError(
-          l10n?.pkgUpgradeFailedToast ?? 'Upgrade Failed',
-          subtitle: res.userFriendlyPackageError,
-          actionKey: actionKey,
-        );
-        _showCommandOutputDialog(
-          title: l10n?.pkgExecutionOutputTitle ?? 'Upgrade Output',
-          output:
-              res.errorMessage ??
-              (l10n?.pkgUpgradeFailedToast ?? 'Upgrade Failed'),
-          exitCode: res.errorCode,
-          isError: true,
-        );
-      }
-    }
+          '${pkg.name} upgraded successfully.',
+      failTitle: l10n?.pkgUpgradeFailedToast ?? 'Upgrade Failed',
+      outputDialogTitle: l10n?.pkgExecutionOutputTitle ?? 'Upgrade Output',
+      action: () => appState.upgradePackage(pkg.name),
+    );
   }
 
   Future<void> _handleUpgradeExceptCorePressed(
@@ -788,7 +873,7 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
     final appState = ref.read(appStateProvider);
     final l10n = AppLocalizations.of(context);
 
-    if (appState.isMissingRpcPackages) {
+    if (appState.isMissingPackageManagerPermissions) {
       await RpcPermissionsDialog.show(
         context,
         actionName: l10n?.pkgBtnUpgradeExceptCore ?? 'Upgrade Except Core',
@@ -847,7 +932,7 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
     final appState = ref.read(appStateProvider);
     final l10n = AppLocalizations.of(context);
 
-    if (appState.isMissingRpcPackages) {
+    if (appState.isMissingPackageManagerPermissions) {
       await RpcPermissionsDialog.show(
         context,
         actionName: l10n?.pkgBtnUpgradeAll ?? 'Upgrade All',
@@ -1121,19 +1206,22 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
   void _showPackageDetails(BuildContext context, OpenWrtPackage pkg) {
     final l10n = AppLocalizations.of(context);
     final theme = Theme.of(context);
-    final isRpcMissing = ref.read(appStateProvider).isMissingRpcPackages;
+    final isRpcMissing = ref
+        .read(appStateProvider)
+        .isMissingPackageManagerPermissions;
 
+    final hostContext = this.context;
     showModalBottomSheet(
-      context: context,
+      context: hostContext,
       isScrollControlled: true,
       useSafeArea: true,
-      builder: (context) {
+      builder: (sheetCtx) {
         return DraggableScrollableSheet(
           initialChildSize: 0.6,
           minChildSize: 0.4,
           maxChildSize: 0.9,
           expand: false,
-          builder: (context, scrollController) {
+          builder: (sheetInnerCtx, scrollController) {
             return Padding(
               padding: const EdgeInsets.fromLTRB(20, 8, 20, 20),
               child: ListView(
@@ -1144,7 +1232,7 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
                       CircleAvatar(
                         backgroundColor: pkg.isInstalled
                             ? LuciStatusColors.connectedColor(
-                                context,
+                                sheetInnerCtx,
                               ).withValues(alpha: 0.15)
                             : theme.colorScheme.primary.withValues(alpha: 0.15),
                         child: Icon(
@@ -1152,7 +1240,7 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
                               ? Icons.inventory_2_outlined
                               : Icons.cloud_download_outlined,
                           color: pkg.isInstalled
-                              ? LuciStatusColors.connectedColor(context)
+                              ? LuciStatusColors.connectedColor(sheetInnerCtx)
                               : theme.colorScheme.primary,
                         ),
                       ),
@@ -1258,7 +1346,9 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
                     style: TextStyle(
                       fontSize: 12,
                       fontWeight: FontWeight.bold,
-                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                      color: Theme.of(
+                        sheetInnerCtx,
+                      ).colorScheme.onSurfaceVariant,
                     ),
                   ),
                   const SizedBox(height: 6),
@@ -1282,10 +1372,11 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
                                     : theme.colorScheme.onPrimary,
                               ),
                               onPressed: () {
-                                Navigator.pop(context);
+                                Navigator.pop(sheetCtx);
                                 if (isRpcMissing) {
+                                  if (!mounted) return;
                                   RpcPermissionsDialog.show(
-                                    context,
+                                    hostContext,
                                     actionName:
                                         '${l10n?.pkgActionUpgrade ?? "Upgrade"} ${pkg.name}',
                                   );
@@ -1299,7 +1390,9 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
                                     : Icons.upgrade_rounded,
                                 size: 18,
                                 color: isRpcMissing
-                                    ? LuciStatusColors.warningColor(context)
+                                    ? LuciStatusColors.warningColor(
+                                        sheetInnerCtx,
+                                      )
                                     : null,
                               ),
                               label: Text(l10n?.pkgActionUpgrade ?? 'Upgrade'),
@@ -1322,10 +1415,11 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
                               ),
                             ),
                             onPressed: () {
-                              Navigator.pop(context);
+                              Navigator.pop(sheetCtx);
                               if (isRpcMissing) {
+                                if (!mounted) return;
                                 RpcPermissionsDialog.show(
-                                  context,
+                                  hostContext,
                                   actionName:
                                       '${l10n?.pkgActionUninstall ?? "Uninstall"} ${pkg.name}',
                                 );
@@ -1339,7 +1433,7 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
                                   : Icons.delete_outline,
                               size: 18,
                               color: isRpcMissing
-                                  ? LuciStatusColors.warningColor(context)
+                                  ? LuciStatusColors.warningColor(sheetInnerCtx)
                                   : null,
                             ),
                             label: Text(
@@ -1361,10 +1455,11 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
                         padding: const EdgeInsets.symmetric(vertical: 12),
                       ),
                       onPressed: () {
-                        Navigator.pop(context);
+                        Navigator.pop(sheetCtx);
                         if (isRpcMissing) {
+                          if (!mounted) return;
                           RpcPermissionsDialog.show(
-                            context,
+                            hostContext,
                             actionName:
                                 '${l10n?.pkgActionInstall ?? "Install"} ${pkg.name}',
                           );
@@ -1378,7 +1473,7 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
                             : Icons.download_rounded,
                         size: 18,
                         color: isRpcMissing
-                            ? LuciStatusColors.warningColor(context)
+                            ? LuciStatusColors.warningColor(sheetInnerCtx)
                             : null,
                       ),
                       label: Text(l10n?.pkgActionInstall ?? 'Install Package'),
@@ -1495,7 +1590,7 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
     final l10n = AppLocalizations.of(context);
     final caps = ref.watch(appStateProvider.select((s) => s.capabilities));
     final isRpcMissing = ref.watch(
-      appStateProvider.select((s) => s.isMissingRpcPackages),
+      appStateProvider.select((s) => s.isMissingPackageManagerPermissions),
     );
     final isApk =
         (_overview?.activeManager ?? caps?.packageEngine) ==
@@ -1589,47 +1684,37 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
         ],
         bottom: TabBar(
           controller: _tabController,
-          isScrollable: true,
-          tabAlignment: TabAlignment.start,
-          padding: const EdgeInsets.symmetric(horizontal: 8),
-          labelPadding: const EdgeInsets.symmetric(horizontal: 12),
+          padding: EdgeInsets.zero,
+          labelPadding: const EdgeInsets.symmetric(horizontal: 6),
           tabs: [
-            Tab(
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(l10n?.pkgTabInstalled ?? 'Installed'),
-                  if (installedList.isNotEmpty) ...[
-                    const SizedBox(width: 6),
-                    _buildBadgeCount(installedList.length),
-                  ],
-                ],
+            for (final (label, count, isAmber) in [
+              (
+                l10n?.pkgTabInstalled ?? 'Installed',
+                installedList.length,
+                false,
               ),
-            ),
-            Tab(
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(l10n?.pkgTabAvailable ?? 'Available'),
-                  if (availableList.isNotEmpty) ...[
-                    const SizedBox(width: 6),
-                    _buildBadgeCount(availableList.length),
-                  ],
-                ],
+              (
+                l10n?.pkgTabAvailable ?? 'Available',
+                availableList.length,
+                false,
               ),
-            ),
-            Tab(
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(l10n?.pkgTabUpdates ?? 'Updates'),
-                  if (upgradableList.isNotEmpty) ...[
-                    const SizedBox(width: 6),
-                    _buildBadgeCount(upgradableList.length, isAmber: true),
-                  ],
-                ],
+              (l10n?.pkgTabUpdates ?? 'Updates', upgradableList.length, true),
+            ])
+              Tab(
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(label),
+                      if (count > 0) ...[
+                        const SizedBox(width: 4),
+                        _buildBadgeCount(count, isAmber: isAmber),
+                      ],
+                    ],
+                  ),
+                ),
               ),
-            ),
           ],
         ),
       ),
@@ -1703,69 +1788,67 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
                       ),
                       const SizedBox(height: 10),
                       // Top Buttons & Free space indicator
-                      Row(
-                        children: [
-                          Expanded(
-                            child: OutlinedButton.icon(
-                              style: OutlinedButton.styleFrom(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 12,
-                                  vertical: 8,
-                                ),
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(10),
-                                ),
-                                side: isRpcMissing
-                                    ? BorderSide(
-                                        color: theme.colorScheme.outline
-                                            .withValues(alpha: 0.3),
+                      LayoutBuilder(
+                        builder: (context, constraints) {
+                          final updateListsButton = OutlinedButton.icon(
+                            style: OutlinedButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 8,
+                              ),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              side: isRpcMissing
+                                  ? BorderSide(
+                                      color: theme.colorScheme.outline
+                                          .withValues(alpha: 0.3),
+                                    )
+                                  : null,
+                            ),
+                            onPressed: _isUpdatingLists
+                                ? null
+                                : (isRpcMissing
+                                      ? () => RpcPermissionsDialog.show(
+                                          context,
+                                          actionName:
+                                              l10n?.pkgBtnUpdateLists ??
+                                              'Update lists',
+                                        )
+                                      : _handleUpdateLists),
+                            icon: _isUpdatingLists
+                                ? const SizedBox(
+                                    width: 14,
+                                    height: 14,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                    ),
+                                  )
+                                : Icon(
+                                    isRpcMissing
+                                        ? Icons.lock_outline_rounded
+                                        : Icons.sync_rounded,
+                                    size: 16,
+                                    color: isRpcMissing
+                                        ? LuciStatusColors.warningColor(context)
+                                        : null,
+                                  ),
+                            label: Text(
+                              l10n?.pkgBtnUpdateLists ?? 'Update lists...',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: isRpcMissing
+                                    ? theme.colorScheme.onSurface.withValues(
+                                        alpha: 0.6,
                                       )
                                     : null,
                               ),
-                              onPressed: _isUpdatingLists
-                                  ? null
-                                  : (isRpcMissing
-                                        ? () => RpcPermissionsDialog.show(
-                                            context,
-                                            actionName:
-                                                l10n?.pkgBtnUpdateLists ??
-                                                'Update lists',
-                                          )
-                                        : _handleUpdateLists),
-                              icon: _isUpdatingLists
-                                  ? const SizedBox(
-                                      width: 14,
-                                      height: 14,
-                                      child: CircularProgressIndicator(
-                                        strokeWidth: 2,
-                                      ),
-                                    )
-                                  : Icon(
-                                      isRpcMissing
-                                          ? Icons.lock_outline_rounded
-                                          : Icons.sync_rounded,
-                                      size: 16,
-                                      color: isRpcMissing
-                                          ? LuciStatusColors.warningColor(
-                                              context,
-                                            )
-                                          : null,
-                                    ),
-                              label: Text(
-                                l10n?.pkgBtnUpdateLists ?? 'Update lists...',
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  color: isRpcMissing
-                                      ? theme.colorScheme.onSurface.withValues(
-                                          alpha: 0.6,
-                                        )
-                                      : null,
-                                ),
-                              ),
                             ),
-                          ),
-                          const SizedBox(width: 8),
-                          IconButton.outlined(
+                          );
+
+                          final installCustomButton = IconButton.outlined(
                             tooltip: isRpcMissing
                                 ? (l10n?.rpcdPermissionDenied ??
                                       'Permissions Required')
@@ -1799,43 +1882,80 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
                                         'Install custom package',
                                   )
                                 : _showInstallCustomDialog,
-                          ),
-                          if (_overview?.formattedFreeSpace != null) ...[
-                            const SizedBox(width: 8),
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 10,
-                                vertical: 6,
-                              ),
-                              decoration: BoxDecoration(
-                                color: Colors.blue.withValues(alpha: 0.1),
-                                borderRadius: BorderRadius.circular(8),
-                              ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
+                          );
+
+                          final freeSpace = _overview?.formattedFreeSpace;
+                          final freeSpaceChip = freeSpace == null
+                              ? null
+                              : Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 6,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: Colors.blue.withValues(alpha: 0.1),
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      const Icon(
+                                        Icons.storage_outlined,
+                                        size: 14,
+                                        color: Colors.blue,
+                                      ),
+                                      const SizedBox(width: 4),
+                                      Flexible(
+                                        child: Text(
+                                          l10n?.pkgFreeSpace(freeSpace) ??
+                                              'Free: $freeSpace',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                            fontSize: 11,
+                                            fontWeight: FontWeight.bold,
+                                            color: Colors.blue,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                );
+
+                          final stackFreeSpaceBelow =
+                              freeSpaceChip != null &&
+                              constraints.maxWidth < 400;
+
+                          return Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Row(
                                 children: [
-                                  const Icon(
-                                    Icons.storage_outlined,
-                                    size: 14,
-                                    color: Colors.blue,
-                                  ),
-                                  const SizedBox(width: 4),
-                                  Text(
-                                    l10n?.pkgFreeSpace(
-                                          _overview!.formattedFreeSpace!,
-                                        ) ??
-                                        'Free: ${_overview!.formattedFreeSpace}',
-                                    style: const TextStyle(
-                                      fontSize: 11,
-                                      fontWeight: FontWeight.bold,
-                                      color: Colors.blue,
+                                  Expanded(child: updateListsButton),
+                                  const SizedBox(width: 8),
+                                  installCustomButton,
+                                  if (freeSpaceChip != null &&
+                                      !stackFreeSpaceBelow) ...[
+                                    const SizedBox(width: 8),
+                                    ConstrainedBox(
+                                      constraints: BoxConstraints(
+                                        maxWidth: constraints.maxWidth * 0.4,
+                                      ),
+                                      child: freeSpaceChip,
                                     ),
-                                  ),
+                                  ],
                                 ],
                               ),
-                            ),
-                          ],
-                        ],
+                              if (stackFreeSpaceBelow) ...[
+                                const SizedBox(height: 8),
+                                Align(
+                                  alignment: Alignment.centerLeft,
+                                  child: freeSpaceChip,
+                                ),
+                              ],
+                            ],
+                          );
+                        },
                       ),
                     ],
                   ),
@@ -2232,7 +2352,9 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
     final theme = Theme.of(context);
     final l10n = AppLocalizations.of(context);
     final isCore = PackageController.isCriticalPackage(pkg.name);
-    final isRpcMissing = ref.watch(appStateProvider).isMissingRpcPackages;
+    final isRpcMissing = ref
+        .watch(appStateProvider)
+        .isMissingPackageManagerPermissions;
 
     final Widget actionButton;
     switch (actionType) {
@@ -2404,19 +2526,20 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Row(
+                    Wrap(
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      spacing: 6,
+                      runSpacing: 4,
                       children: [
-                        Flexible(
-                          child: Text(
-                            pkg.name,
-                            style: const TextStyle(
-                              fontWeight: FontWeight.bold,
-                              fontSize: 14,
-                            ),
-                            overflow: TextOverflow.ellipsis,
+                        Text(
+                          pkg.name,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontWeight: FontWeight.bold,
+                            fontSize: 14,
                           ),
                         ),
-                        const SizedBox(width: 6),
                         Container(
                           padding: const EdgeInsets.symmetric(
                             horizontal: 5,
@@ -2437,8 +2560,7 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
                             ),
                           ),
                         ),
-                        if (isCore) ...[
-                          const SizedBox(width: 4),
+                        if (isCore)
                           Container(
                             padding: const EdgeInsets.symmetric(
                               horizontal: 4,
@@ -2457,7 +2579,6 @@ class _PackageManagerScreenState extends ConsumerState<PackageManagerScreen>
                               ),
                             ),
                           ),
-                        ],
                       ],
                     ),
                     const SizedBox(height: 3),
@@ -3039,8 +3160,6 @@ class _BulkUpgradeProgressDialogState
                                             controller:
                                                 _consoleScrollController,
                                             primary: false,
-                                            physics:
-                                                const ClampingScrollPhysics(),
                                             padding: const EdgeInsets.all(10),
                                             child: SizedBox(
                                               width: double.infinity,

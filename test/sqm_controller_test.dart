@@ -1,6 +1,7 @@
 // Copyright (C) 2026 @nightcodex7
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:yet_another_luci_app/models/rpc_result.dart';
@@ -24,7 +25,6 @@ class _MockLuciApiService implements IApiService {
     required String object,
     required String method,
     Map<String, dynamic>? params,
-    dynamic context,
   }) async {
     callCount++;
     final key = '$object.$method';
@@ -48,7 +48,6 @@ class _FailingLuciApiService implements IApiService {
     required String object,
     required String method,
     Map<String, dynamic>? params,
-    dynamic context,
   }) async {
     throw Exception('Simulated network/RPC connection refused');
   }
@@ -75,6 +74,34 @@ class _MockTelemetryService extends SqmTelemetryService {
     fetchCount++;
     return cannedTelemetry;
   }
+}
+
+class _DynamicLuciApiService implements IApiService {
+  final Future<dynamic> Function(
+    String object,
+    String method,
+    Map<String, dynamic>? params,
+  )
+  handler;
+  int callCount = 0;
+
+  _DynamicLuciApiService(this.handler);
+
+  @override
+  Future<dynamic> call(
+    String ipAddress,
+    String sysauth,
+    bool useHttps, {
+    required String object,
+    required String method,
+    Map<String, dynamic>? params,
+  }) async {
+    callCount++;
+    return handler(object, method, params);
+  }
+
+  @override
+  noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
 void main() {
@@ -747,6 +774,633 @@ void main() {
         addTearDown(controllerDifferentRouter.dispose);
         expect(controllerDifferentRouter.state.lastUpdated, isNull);
         expect(controllerDifferentRouter.state.queues, isEmpty);
+      },
+    );
+  });
+
+  group('Issue #2 Non-Regression & Truthful SQM Status Tests', () {
+    test(
+      '21. Enabled 0/0 Mbps queue does NOT classify as active or running',
+      () async {
+        final api = _DynamicLuciApiService((object, method, params) async {
+          if (object == 'rc' && method == 'list') {
+            return [
+              0,
+              {
+                'sqm': {'start': 50, 'enabled': true, 'running': false},
+              },
+            ];
+          }
+          if (object == 'uci' &&
+              method == 'get' &&
+              params?['config'] == 'sqm') {
+            return [
+              0,
+              {
+                'values': {
+                  'sqm1': {
+                    '.type': 'queue',
+                    'interface': 'wan',
+                    'download': '0',
+                    'upload': '0',
+                    'qdisc': 'cake',
+                    'enabled': '1',
+                  },
+                },
+              },
+            ];
+          }
+          if (object == 'file' && method == 'exec') {
+            return [
+              0,
+              {'code': 0, 'stdout': 'qdisc noqueue 0: root refcnt 2\n'},
+            ];
+          }
+          return [0, {}];
+        });
+
+        final controller = SqmController(
+          'zero-bw-router',
+          apiServiceOverride: api,
+        );
+        addTearDown(controller.dispose);
+
+        await controller.refresh(forceTelemetry: true);
+
+        final state = controller.state;
+        expect(state.isInstalled, isTrue);
+        expect(state.isServiceRunning, isFalse);
+        expect(state.isServiceEnabled, isTrue);
+        expect(state.operatingState, equals(SqmOperatingState.inactive));
+        expect(state.queues.single.isZeroBandwidthEnabled, isTrue);
+        expect(
+          state.queueOperationalStatus(state.queues.single),
+          equals(SqmQueueOperationalStatus.needsBandwidth),
+        );
+      },
+    );
+
+    test(
+      '22. Linux kernel mq root qdisc with child fq_codel does NOT trigger false active state',
+      () async {
+        final api = _DynamicLuciApiService((object, method, params) async {
+          if (object == 'rc' && method == 'list') {
+            return [
+              0,
+              {
+                'sqm': {'start': 50, 'enabled': true, 'running': false},
+              },
+            ];
+          }
+          if (object == 'uci' &&
+              method == 'get' &&
+              params?['config'] == 'sqm') {
+            return [
+              0,
+              {
+                'values': {
+                  'eth0_q': {
+                    '.type': 'queue',
+                    'interface': 'eth0',
+                    'download': '100000',
+                    'upload': '20000',
+                    'qdisc': 'cake',
+                    'enabled': '1',
+                  },
+                },
+              },
+            ];
+          }
+          if (object == 'file' && method == 'exec') {
+            return [
+              0,
+              {
+                'code': 0,
+                'stdout': '''
+qdisc mq 0: root
+ Sent 1000 bytes 10 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 0b 0p requeues 0
+qdisc fq_codel 0: parent :1 limit 10240p flows 1024 quantum 1514
+''',
+              },
+            ];
+          }
+          return [0, {}];
+        });
+
+        final controller = SqmController(
+          'mq-default-router',
+          apiServiceOverride: api,
+        );
+        addTearDown(controller.dispose);
+
+        await controller.refresh(forceTelemetry: true);
+
+        expect(controller.state.isServiceRunning, isFalse);
+        expect(
+          controller.state.operatingState,
+          equals(SqmOperatingState.inactive),
+        );
+        expect(
+          controller.state.queueOperationalStatus(
+            controller.state.queues.single,
+          ),
+          equals(SqmQueueOperationalStatus.serviceStopped),
+        );
+      },
+    );
+
+    test(
+      '23. Ingress-only queue (DL > 0, UL == 0) detects CAKE on ifb4wan for Issue #2 non-procd sqm',
+      () async {
+        final api = _DynamicLuciApiService((object, method, params) async {
+          if (object == 'rc' && method == 'list') {
+            return [
+              0,
+              {
+                'sqm': {'start': 50, 'enabled': true, 'running': false},
+              },
+            ];
+          }
+          if (object == 'uci' &&
+              method == 'get' &&
+              params?['config'] == 'sqm') {
+            return [
+              0,
+              {
+                'values': {
+                  'sqm1': {
+                    '.type': 'queue',
+                    'interface': 'wan',
+                    'download': '50000',
+                    'upload': '0',
+                    'qdisc': 'cake',
+                    'enabled': '1',
+                  },
+                },
+              },
+            ];
+          }
+          if (object == 'file' && method == 'exec') {
+            final dev = (params?['params'] as List?)?.last?.toString() ?? '';
+            if (dev == 'wan') {
+              return [
+                0,
+                {
+                  'code': 0,
+                  'stdout': '''
+qdisc noqueue 0: root refcnt 2
+ Sent 0 bytes 0 pkt (dropped 0, overlimits 0)
+qdisc ingress ffff: parent ffff:fff1 ----------------
+''',
+                },
+              ];
+            }
+            if (dev == 'ifb4wan') {
+              return [
+                0,
+                {
+                  'code': 0,
+                  'stdout': '''
+qdisc cake 800d: root refcnt 2 bandwidth 50Mbit besteffort
+ Sent 95000 bytes 120 pkt (dropped 2, overlimits 4 requeues 0)
+ backlog 0b 0p requeues 0
+''',
+                },
+              ];
+            }
+          }
+          return [0, {}];
+        });
+
+        final controller = SqmController(
+          'ingress-only-router',
+          apiServiceOverride: api,
+        );
+        addTearDown(controller.dispose);
+
+        await controller.refresh(forceTelemetry: true);
+
+        final state = controller.state;
+        expect(state.isServiceRunning, isTrue);
+        expect(state.operatingState, equals(SqmOperatingState.active));
+        expect(state.primaryTelemetry, isNotNull);
+        expect(state.primaryTelemetry!.shapingDevice, equals('ifb4wan'));
+        expect(state.primaryTelemetry!.isIngressOnlyRedirect, isTrue);
+        expect(
+          state.queueOperationalStatus(state.queues.single),
+          equals(SqmQueueOperationalStatus.activeShaping),
+        );
+      },
+    );
+
+    test(
+      '24. Kernel cake override runs under flow offloading conflict without hiding serviceRunning',
+      () async {
+        final api = _DynamicLuciApiService((object, method, params) async {
+          if (object == 'rc' && method == 'list') {
+            return [
+              0,
+              {
+                'sqm': {'start': 50, 'enabled': true, 'running': false},
+              },
+            ];
+          }
+          if (object == 'uci' &&
+              method == 'get' &&
+              params?['config'] == 'sqm') {
+            return [
+              0,
+              {
+                'values': {
+                  'wan_q': {
+                    '.type': 'queue',
+                    'interface': 'wan',
+                    'download': '100000',
+                    'upload': '50000',
+                    'qdisc': 'cake',
+                    'enabled': '1',
+                  },
+                },
+              },
+            ];
+          }
+          if (object == 'uci' &&
+              method == 'get' &&
+              params?['config'] == 'firewall') {
+            return [
+              0,
+              {
+                'values': {
+                  'defaults': {'.type': 'defaults', 'flow_offloading': '1'},
+                },
+              },
+            ];
+          }
+          if (object == 'file' && method == 'exec') {
+            return [
+              0,
+              {
+                'code': 0,
+                'stdout':
+                    'qdisc cake 8010: root refcnt 2 bandwidth 50Mbit besteffort\n Sent 1000 bytes 5 pkt (dropped 0, overlimits 0)',
+              },
+            ];
+          }
+          return [0, {}];
+        });
+
+        final controller = SqmController(
+          'offload-kernel-router',
+          apiServiceOverride: api,
+        );
+        addTearDown(controller.dispose);
+
+        await controller.refresh(forceTelemetry: true);
+
+        final state = controller.state;
+        expect(state.isServiceRunning, isTrue);
+        expect(
+          state.operatingState,
+          equals(SqmOperatingState.flowOffloadingConflict),
+        );
+        expect(
+          state.queueOperationalStatus(state.queues.single),
+          equals(SqmQueueOperationalStatus.flowOffloadingBypassed),
+        );
+      },
+    );
+
+    test(
+      '25. Coalesced forceRefresh runs a follow-up pass when invoked during an in-flight refresh',
+      () async {
+        final firstGetGate = Completer<void>();
+        bool hasCreatedQueue = false;
+        int uciGetCalls = 0;
+
+        final api = _DynamicLuciApiService((object, method, params) async {
+          if (object == 'rc' && method == 'list') {
+            return [
+              0,
+              {
+                'sqm': {'enabled': true, 'running': false},
+              },
+            ];
+          }
+          if (object == 'uci' &&
+              method == 'get' &&
+              params?['config'] == 'sqm') {
+            uciGetCalls++;
+            if (uciGetCalls == 1) {
+              await firstGetGate.future;
+            }
+            if (!hasCreatedQueue) {
+              return [
+                0,
+                {'values': {}},
+              ];
+            }
+            return [
+              0,
+              {
+                'values': {
+                  'sqm1': {
+                    '.type': 'queue',
+                    'interface': 'wan',
+                    'download': '100000',
+                    'upload': '20000',
+                    'qdisc': 'cake',
+                    'enabled': '1',
+                  },
+                },
+              },
+            ];
+          }
+          if (object == 'file' && method == 'exec') {
+            return [
+              0,
+              {
+                'code': 0,
+                'stdout':
+                    'qdisc cake 8020: root bandwidth 20Mbit\n Sent 100 bytes 1 pkt (dropped 0, overlimits 0)',
+              },
+            ];
+          }
+          return [0, {}];
+        });
+
+        final controller = SqmController(
+          'coalesce-router',
+          apiServiceOverride: api,
+        );
+        addTearDown(controller.dispose);
+
+        final f1 = controller.refresh();
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+
+        // Simulate save completing while initial refresh is still awaiting RPC
+        hasCreatedQueue = true;
+        final f2 = controller.forceRefresh(forceTelemetry: true);
+
+        firstGetGate.complete();
+        await Future.wait([f1, f2]);
+
+        expect(uciGetCalls, equals(2));
+        expect(controller.state.queues.length, equals(1));
+        expect(controller.state.queues.first.name, equals('sqm1'));
+        expect(
+          controller.state.operatingState,
+          equals(SqmOperatingState.active),
+        );
+      },
+    );
+
+    test(
+      '26. telemetryUnavailable recovers automatically to active when subsequent poll succeeds',
+      () async {
+        final telemetryService = _MockTelemetryService(cannedTelemetry: null);
+        final api = _MockLuciApiService(
+          responses: {
+            'rc.list': [
+              0,
+              {
+                'sqm': {'running': true, 'enabled': true},
+              },
+            ],
+            'uci.get': [
+              0,
+              {
+                'values': {
+                  'wan_q': {
+                    '.type': 'queue',
+                    'interface': 'wan',
+                    'download': 100000,
+                    'upload': 20000,
+                    'qdisc': 'cake',
+                    'enabled': '1',
+                  },
+                },
+              },
+            ],
+          },
+        );
+
+        final controller = SqmController(
+          'recover-router',
+          apiServiceOverride: api,
+          telemetryServiceOverride: telemetryService,
+        );
+        addTearDown(controller.dispose);
+
+        await controller.refresh(forceTelemetry: true);
+        expect(
+          controller.state.operatingState,
+          equals(SqmOperatingState.telemetryUnavailable),
+        );
+
+        telemetryService.cannedTelemetry = SqmQueueTelemetry(
+          interfaceName: 'wan',
+          qdisc: 'cake',
+          handle: '8015:',
+          root: true,
+          sentBytes: 5000,
+          sentPackets: 40,
+          timestamp: DateTime.now(),
+        );
+
+        await controller.pollTelemetryForTest();
+        expect(
+          controller.state.operatingState,
+          equals(SqmOperatingState.active),
+        );
+        expect(controller.state.isServiceRunning, isTrue);
+        expect(controller.state.telemetryByInterface['wan'], isNotNull);
+      },
+    );
+
+    test(
+      '27. ACL denial [6] on tc surfaces tcCommandUnavailable and interface discovery prefers l3_device',
+      () async {
+        final api = _DynamicLuciApiService((object, method, params) async {
+          if (object == 'rc' && method == 'list') {
+            return [
+              0,
+              {
+                'sqm': {'running': false, 'enabled': true},
+              },
+            ];
+          }
+          if (object == 'uci' &&
+              method == 'get' &&
+              params?['config'] == 'sqm') {
+            return [
+              0,
+              {
+                'values': {
+                  'wan_q': {
+                    '.type': 'queue',
+                    'interface': 'pppoe-wan',
+                    'download': '100000',
+                    'upload': '20000',
+                    'qdisc': 'cake',
+                    'enabled': '1',
+                  },
+                },
+              },
+            ];
+          }
+          if (object == 'network.interface' && method == 'dump') {
+            return [
+              0,
+              {
+                'interface': [
+                  {
+                    'interface': 'wan',
+                    'device': 'eth0',
+                    'l3_device': 'pppoe-wan',
+                  },
+                  {'interface': 'wan6', 'device': 'eth0', 'l3_device': 'eth0'},
+                ],
+              },
+            ];
+          }
+          if (object == 'file' && method == 'exec') {
+            return [6];
+          }
+          return [0, {}];
+        });
+
+        final controller = SqmController(
+          'acl-pppoe-router',
+          apiServiceOverride: api,
+        );
+        addTearDown(controller.dispose);
+
+        await controller.refresh(forceTelemetry: true);
+
+        final state = controller.state;
+        expect(state.primaryWanInterface, equals('pppoe-wan'));
+        expect(state.networkInterfaces, containsAll(['eth0', 'pppoe-wan']));
+        expect(
+          state.operatingState,
+          equals(SqmOperatingState.tcCommandUnavailable),
+        );
+        expect(state.isServiceRunning, isFalse);
+        expect(
+          state.queueOperationalStatus(state.queues.single),
+          equals(SqmQueueOperationalStatus.kernelUnverified),
+        );
+      },
+    );
+  });
+
+  group('SQM Installer Auto-Update & Fatal Guard Regression Tests', () {
+    test(
+      'installSqmPackage automatically runs feed update and retries once on missing package index',
+      () async {
+        var installCalls = 0;
+        var updateCalls = 0;
+        final api = _DynamicLuciApiService((object, method, params) async {
+          return [0, {}];
+        });
+
+        final controller = SqmController(
+          'retry-sqm-router',
+          apiServiceOverride: api,
+          packageInstallerOverride: (pkg) async {
+            installCalls++;
+            if (installCalls == 1) {
+              return RpcResult.failed(
+                "Unknown package '$pkg'.\nCannot install package $pkg.",
+              );
+            }
+            return RpcResult.success('Installing $pkg... done.');
+          },
+          packageListUpdaterOverride: () async {
+            updateCalls++;
+            return RpcResult.success('Updated list of available packages.');
+          },
+        );
+        addTearDown(controller.dispose);
+
+        final res = await controller.installSqmPackage();
+        expect(res.isSuccess, isTrue);
+        expect(installCalls, equals(2));
+        expect(updateCalls, equals(1));
+      },
+    );
+
+    test(
+      'installSqmPackage skips feed update retry on fatal storage, read-only, OOM, or ACL errors',
+      () async {
+        final fatalResults = [
+          RpcResult<String>.failed('No space left on device'),
+          RpcResult<String>.failed('Read-only file system'),
+          RpcResult<String>.failed('Killed', code: 137),
+          const RpcResult<String>(
+            status: RpcCallStatus.permissionDenied,
+            errorMessage: 'Access denied',
+            errorCode: 126,
+          ),
+        ];
+
+        for (final fatal in fatalResults) {
+          var installCalls = 0;
+          var updateCalls = 0;
+          final api = _DynamicLuciApiService((object, method, params) async {
+            return [0, {}];
+          });
+          final controller = SqmController(
+            'fatal-sqm-router',
+            apiServiceOverride: api,
+            packageInstallerOverride: (pkg) async {
+              installCalls++;
+              return fatal;
+            },
+            packageListUpdaterOverride: () async {
+              updateCalls++;
+              return RpcResult.success('Updated');
+            },
+          );
+
+          final res = await controller.installSqmPackage();
+          controller.dispose();
+          expect(res.isSuccess, isFalse);
+          expect(installCalls, equals(1));
+          expect(updateCalls, equals(0));
+        }
+      },
+    );
+
+    test(
+      'installSqmPackage returns update failure when feed update fails during retry',
+      () async {
+        var installCalls = 0;
+        var updateCalls = 0;
+        final api = _DynamicLuciApiService((object, method, params) async {
+          return [0, {}];
+        });
+        final controller = SqmController(
+          'update-fail-sqm-router',
+          apiServiceOverride: api,
+          packageInstallerOverride: (pkg) async {
+            installCalls++;
+            return RpcResult.failed(
+              'ERROR: unable to select packages:\n  $pkg (no such package)',
+            );
+          },
+          packageListUpdaterOverride: () async {
+            updateCalls++;
+            return RpcResult.networkError('Failed to download Packages.gz');
+          },
+        );
+        addTearDown(controller.dispose);
+
+        final res = await controller.installSqmPackage();
+        expect(res.isSuccess, isFalse);
+        expect(res.status, equals(RpcCallStatus.networkError));
+        expect(installCalls, equals(1));
+        expect(updateCalls, equals(1));
       },
     );
   });

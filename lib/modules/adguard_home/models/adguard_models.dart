@@ -109,6 +109,9 @@ enum AdGuardConnectionStatus {
   /// API endpoint unreachable (socket error, timeout, connection refused).
   apiUnreachable,
 
+  /// Local Network permission (`ACCESS_LOCAL_NETWORK`) is denied/blocked on a local route.
+  localNetworkDenied,
+
   /// HTTP 200 returned but response payload failed AdGuard heuristic validation.
   invalidEndpoint,
 

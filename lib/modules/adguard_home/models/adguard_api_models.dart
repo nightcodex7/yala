@@ -124,6 +124,12 @@ enum AdGuardApiErrorType {
   /// Socket error, DNS resolution failure, or connection refused.
   networkFailure,
 
+  /// Local Network permission (`ACCESS_LOCAL_NETWORK`) is denied/blocked on a local route.
+  localNetworkDenied,
+
+  /// TLS handshake or certificate verification error on HTTPS AdGuard endpoints.
+  tlsError,
+
   /// Request deadline or connection timeout expired.
   timeout,
 

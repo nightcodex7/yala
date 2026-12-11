@@ -157,7 +157,6 @@ class _RecordingApiService implements IApiService {
     required String object,
     required String method,
     Map<String, dynamic>? params,
-    dynamic context,
   }) async {
     final key = '$object.$method';
     final pathSuffix = params != null && params.containsKey('config')
@@ -182,7 +181,6 @@ class _RecordingApiService implements IApiService {
     required String sysauth,
     required bool useHttps,
     required String interface,
-    dynamic context,
   }) async => null;
 
   @override

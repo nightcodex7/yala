@@ -2,6 +2,16 @@
 
 All notable changes to **yala** will be documented in this file.
 
+## [2.11.6+239] - 2026-12-11
+
+### What's New
+- Biometrics & Screen Security for login, passwords, SSH, packages, firmware, etc
+- Themes: Added LuCI Bootstrap, AMOLED Pitch Black, custom accent picker
+- SSH Console: custom port, custom creds, PEM key import auth support
+- Login screen now has an HTTPS toggle
+- Reorderable Quick Actions, swipeable tabs & smoother UI
+- General bug fixes and UI improvements
+
 ## [2.8.14+238] - 2026-11-30
 
 ### Added & Fixed

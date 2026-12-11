@@ -129,17 +129,14 @@ class DiagnosticsController extends StateNotifier<DiagnosticsState> {
 
     state = state.copyWith(isTestingReachability: true, generalError: null);
     try {
-      final res = await api.testInternetReachability(
-        ip,
-        auth,
-        _useHttps,
-        context: context,
-      );
+      final res = await api.testInternetReachability(ip, auth, _useHttps);
+      if (!mounted) return;
       state = state.copyWith(
         internetReachability: res,
         isTestingReachability: false,
       );
     } catch (e) {
+      if (!mounted) return;
       state = state.copyWith(
         isTestingReachability: false,
         generalError: e.toString(),
@@ -171,10 +168,11 @@ class DiagnosticsController extends StateNotifier<DiagnosticsState> {
         count: count,
         timeoutSec: timeout,
         isIpv6: isIpv6,
-        context: context,
       );
+      if (!mounted) return;
       state = state.copyWith(lastPingResult: res, isPinging: false);
     } catch (e) {
+      if (!mounted) return;
       state = state.copyWith(isPinging: false, generalError: 'Ping error: $e');
     }
   }
@@ -203,10 +201,11 @@ class DiagnosticsController extends StateNotifier<DiagnosticsState> {
         maxHops: maxHops,
         timeoutSec: timeout,
         isIpv6: isIpv6,
-        context: context,
       );
+      if (!mounted) return;
       state = state.copyWith(lastTracerouteResult: res, isTracing: false);
     } catch (e) {
+      if (!mounted) return;
       state = state.copyWith(
         isTracing: false,
         generalError: 'Traceroute error: $e',
@@ -234,10 +233,11 @@ class DiagnosticsController extends StateNotifier<DiagnosticsState> {
         _useHttps,
         host: host.trim(),
         server: server?.trim().isNotEmpty == true ? server!.trim() : null,
-        context: context,
       );
+      if (!mounted) return;
       state = state.copyWith(lastDnsResult: res, isLookingUpDns: false);
     } catch (e) {
+      if (!mounted) return;
       state = state.copyWith(
         isLookingUpDns: false,
         generalError: 'DNS error: $e',
@@ -254,10 +254,11 @@ class DiagnosticsController extends StateNotifier<DiagnosticsState> {
     state = state.copyWith(isLoadingNetworkTables: true, generalError: null);
     try {
       final results = await Future.wait([
-        api.fetchRoutingTable(ip, auth, _useHttps, context: context),
-        api.fetchNeighborTable(ip, auth, _useHttps, context: context),
-        api.fetchConntrackInfo(ip, auth, _useHttps, context: context),
+        api.fetchRoutingTable(ip, auth, _useHttps),
+        api.fetchNeighborTable(ip, auth, _useHttps),
+        api.fetchConntrackInfo(ip, auth, _useHttps),
       ]);
+      if (!mounted) return;
 
       state = state.copyWith(
         routes: results[0] as List<RouteEntry>,
@@ -266,6 +267,7 @@ class DiagnosticsController extends StateNotifier<DiagnosticsState> {
         isLoadingNetworkTables: false,
       );
     } catch (e) {
+      if (!mounted) return;
       state = state.copyWith(
         isLoadingNetworkTables: false,
         generalError: 'Failed to load network tables: $e',
@@ -281,15 +283,12 @@ class DiagnosticsController extends StateNotifier<DiagnosticsState> {
 
     state = state.copyWith(isGeneratingReport: true, generalError: null);
     try {
-      final rep = await api.generateFullDiagnosticReport(
-        ip,
-        auth,
-        _useHttps,
-        context: context,
-      );
+      final rep = await api.generateFullDiagnosticReport(ip, auth, _useHttps);
+      if (!mounted) return rep;
       state = state.copyWith(lastReport: rep, isGeneratingReport: false);
       return rep;
     } catch (e) {
+      if (!mounted) return null;
       state = state.copyWith(
         isGeneratingReport: false,
         generalError: 'Failed to generate diagnostic report: $e',
@@ -306,11 +305,13 @@ class DiagnosticsController extends StateNotifier<DiagnosticsState> {
 
     state = state.copyWith(isFlushingDns: true, generalError: null);
     try {
-      final res = await api.flushDns(ip, auth, _useHttps, context: context);
+      final res = await api.flushDns(ip, auth, _useHttps);
+      if (!mounted) return res;
       state = state.copyWith(lastFlushResult: res, isFlushingDns: false);
       return res;
     } catch (e) {
       final err = FlushDnsResult.failure('Failed to flush DNS cache: $e');
+      if (!mounted) return err;
       state = state.copyWith(
         isFlushingDns: false,
         lastFlushResult: err,
@@ -323,5 +324,6 @@ class DiagnosticsController extends StateNotifier<DiagnosticsState> {
 
 final diagnosticsControllerProvider =
     StateNotifierProvider<DiagnosticsController, DiagnosticsState>((ref) {
+      ref.watch(appStateProvider.select((s) => s.activeRouterSessionScope));
       return DiagnosticsController(ref);
     });

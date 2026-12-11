@@ -23,7 +23,6 @@ class MockApiService implements IApiService {
     required String ipAddress,
     required String sysauth,
     required bool useHttps,
-    BuildContext? context,
   }) async => {};
 
   @override
@@ -32,7 +31,6 @@ class MockApiService implements IApiService {
     required String ipAddress,
     required String sysauth,
     required bool useHttps,
-    BuildContext? context,
   }) async => {};
 
   List<Map<String, dynamic>> dhcpLeases = [];
@@ -60,7 +58,6 @@ class MockApiService implements IApiService {
     required String object,
     required String method,
     Map<String, dynamic>? params,
-    BuildContext? context,
   }) async {
     if (method == 'getDHCPLeases') {
       return [
@@ -76,7 +73,6 @@ class MockApiService implements IApiService {
     required String ipAddress,
     required String sysauth,
     required bool useHttps,
-    BuildContext? context,
   }) async => {};
 
   @override

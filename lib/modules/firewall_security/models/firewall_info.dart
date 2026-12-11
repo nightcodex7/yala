@@ -770,7 +770,7 @@ class FirewallCustomRule {
       sectionKey: secName.isNotEmpty ? secName : key,
       name: json['name']?.toString() ?? 'Custom Rule',
       srcZone: json['src']?.toString() ?? 'wan',
-      destZone: json['dest']?.toString() ?? 'lan',
+      destZone: json['dest']?.toString() ?? '',
       target: rawTarget,
       enabled:
           json['enabled'] != '0' &&
@@ -792,10 +792,12 @@ class FirewallCustomRule {
     final values = <String, dynamic>{
       'name': name,
       'src': srcZone,
-      'dest': destZone,
       'target': target,
       'enabled': enabled ? '1' : '0',
     };
+    if (destZone.trim().isNotEmpty) {
+      values['dest'] = destZone.trim();
+    }
     if (proto.isNotEmpty && proto != 'any') {
       values['proto'] = proto;
     }

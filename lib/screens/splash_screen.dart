@@ -4,6 +4,8 @@
 
 import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:yet_another_luci_app/design/luci_theme.dart';
 import 'package:yet_another_luci_app/state/app_state.dart';
 import 'package:yet_another_luci_app/services/secure_storage_service.dart';
 import 'package:yet_another_luci_app/config/app_config.dart';
@@ -92,11 +94,15 @@ class _SplashScreenState extends State<SplashScreen>
       final savedIp = creds['ipAddress'] ?? appState.selectedRouter?.ipAddress;
       final savedUser = creds['username'] ?? appState.selectedRouter?.username;
       final savedPass = creds['password'] ?? appState.selectedRouter?.password;
+      final bioPrefs = appState.biometricPreferences;
 
       _navigateToLoginScreen(
         initialIp: savedIp,
         initialUsername: savedUser,
-        initialPassword: savedPass,
+        initialPassword: bioPrefs.protectsLoginScreenSavedCredentials
+            ? null
+            : savedPass,
+        autoPromptBiometrics: bioPrefs.requireForProfileLogin,
       );
     } catch (e, stack) {
       Logger.exception(
@@ -121,6 +127,7 @@ class _SplashScreenState extends State<SplashScreen>
     String? initialIp,
     String? initialUsername,
     String? initialPassword,
+    bool autoPromptBiometrics = false,
   }) {
     if (!mounted) return;
     final disableAnimations = MediaQuery.of(context).disableAnimations;
@@ -130,6 +137,7 @@ class _SplashScreenState extends State<SplashScreen>
           initialIp: initialIp,
           initialUsername: initialUsername,
           initialPassword: initialPassword,
+          autoPromptBiometrics: autoPromptBiometrics,
         ),
         transitionsBuilder: (context, animation, secondaryAnimation, child) {
           if (disableAnimations) return child;
@@ -150,7 +158,7 @@ class _SplashScreenState extends State<SplashScreen>
         },
         transitionDuration: disableAnimations
             ? Duration.zero
-            : const Duration(milliseconds: 450),
+            : const Duration(milliseconds: 300),
       ),
     );
   }
@@ -168,233 +176,192 @@ class _SplashScreenState extends State<SplashScreen>
     final primaryColor = colorScheme.primary;
     final isDark = theme.brightness == Brightness.dark;
     final l10n = AppLocalizations.of(context);
+    final tokens = theme.extension<LuciAppearanceTokens>();
+    final isAmoled = tokens?.isAmoled ?? false;
+    final scaffoldBg = theme.scaffoldBackgroundColor;
 
     final meshColor = isDark
         ? Colors.white.withValues(alpha: 0.05)
         : Colors.black.withValues(alpha: 0.04);
 
-    return Scaffold(
-      backgroundColor: theme.scaffoldBackgroundColor,
-      body: Stack(
-        children: [
-          // Subtle Network Topology Mesh Background Graphic
-          Positioned.fill(
-            child: RepaintBoundary(
-              child: CustomPaint(
-                painter: _NetworkTopologyMeshPainter(meshColor: meshColor),
-              ),
+    final overlayStyle = LuciTheme.overlayStyleForBackground(
+      topBackground: scaffoldBg,
+      bottomBackground: scaffoldBg,
+    );
+
+    final meshLayer = RepaintBoundary(
+      child: CustomPaint(
+        painter: _NetworkTopologyMeshPainter(meshColor: meshColor),
+      ),
+    );
+
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: overlayStyle,
+      child: Scaffold(
+        backgroundColor: scaffoldBg,
+        body: Stack(
+          children: [
+            // Subtle Network Topology Mesh Background Graphic
+            // Bounded inside SafeArea on AMOLED so top/bottom system bar strips stay #000000
+            Positioned.fill(
+              child: isAmoled ? SafeArea(child: meshLayer) : meshLayer,
             ),
-          ),
 
-          SafeArea(
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
-              child: Column(
-                children: [
-                  // Centered Vertical Lockup
-                  Expanded(
-                    child: Center(
-                      child: SingleChildScrollView(
-                        physics: const ClampingScrollPhysics(),
-                        child: Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          crossAxisAlignment: CrossAxisAlignment.center,
-                          children: [
-                            // Clean Logo Container
-                            ScaleTransition(
-                              scale: _logoScale,
-                              child: FadeTransition(
-                                opacity: _logoFade,
-                                child: Container(
-                                  padding: const EdgeInsets.all(20),
-                                  decoration: BoxDecoration(
-                                    color: colorScheme.surfaceContainer,
-                                    borderRadius: BorderRadius.circular(24),
-                                    boxShadow: [
-                                      BoxShadow(
-                                        color: Colors.black.withValues(
-                                          alpha: 0.04,
-                                        ),
-                                        blurRadius: 16,
-                                        offset: const Offset(0, 4),
-                                      ),
-                                    ],
-                                  ),
-                                  child: const ThemeRouterLogo(
-                                    width: 88,
-                                    height: 88,
-                                    showShadow: false,
-                                  ),
-                                ),
-                              ),
-                            ),
-                            const SizedBox(height: 24),
-
-                            // Technical Brand Typography
-                            FadeTransition(
-                              opacity: _logoFade,
-                              child: Column(
-                                children: [
-                                  Text(
-                                    'Yet Another LuCI App',
-                                    style: theme.textTheme.headlineMedium
-                                        ?.copyWith(
-                                          color: colorScheme.onSurface,
-                                          fontWeight: FontWeight.w800,
-                                          letterSpacing: 0.3,
-                                        ),
-                                    textAlign: TextAlign.center,
-                                  ),
-                                  const SizedBox(height: 10),
-
-                                  // Matte Technical Subtitle Badge
-                                  Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 14,
-                                      vertical: 6,
-                                    ),
+            SafeArea(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 24,
+                  vertical: 16,
+                ),
+                child: Column(
+                  children: [
+                    // Centered Vertical Lockup
+                    Expanded(
+                      child: Center(
+                        child: SingleChildScrollView(
+                          child: Column(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            crossAxisAlignment: CrossAxisAlignment.center,
+                            children: [
+                              // Clean Logo Container
+                              ScaleTransition(
+                                scale: _logoScale,
+                                child: FadeTransition(
+                                  opacity: _logoFade,
+                                  child: Container(
+                                    padding: const EdgeInsets.all(20),
                                     decoration: BoxDecoration(
-                                      color: colorScheme.surfaceContainerHighest
-                                          .withValues(alpha: 0.5),
-                                      borderRadius: BorderRadius.circular(14),
-                                      border: Border.all(
-                                        color: colorScheme.outlineVariant
-                                            .withValues(alpha: 0.6),
-                                        width: 1,
-                                      ),
-                                    ),
-                                    child: Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        Icon(
-                                          Icons.router_outlined,
-                                          size: 14,
-                                          color: primaryColor,
-                                        ),
-                                        const SizedBox(width: 6),
-                                        Flexible(
-                                          child: Text(
-                                            l10n?.splashRouterManagementSubtitle ??
-                                                'OpenWrt Router Management System',
-                                            style: theme.textTheme.labelMedium
-                                                ?.copyWith(
-                                                  color: colorScheme
-                                                      .onSurfaceVariant,
-                                                  fontWeight: FontWeight.w600,
-                                                  letterSpacing: 0.2,
-                                                ),
-                                            overflow: TextOverflow.ellipsis,
+                                      color: colorScheme.surfaceContainer,
+                                      borderRadius: BorderRadius.circular(24),
+                                      boxShadow: [
+                                        BoxShadow(
+                                          color: Colors.black.withValues(
+                                            alpha: 0.04,
                                           ),
+                                          blurRadius: 16,
+                                          offset: const Offset(0, 4),
                                         ),
                                       ],
                                     ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            const SizedBox(height: 32),
-
-                            // Compact Status / Loading Indicator
-                            FadeTransition(
-                              opacity: _logoFade,
-                              child: Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 16,
-                                  vertical: 10,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: colorScheme.surfaceContainer
-                                      .withValues(alpha: 0.8),
-                                  borderRadius: BorderRadius.circular(14),
-                                  border: Border.all(
-                                    color: colorScheme.outlineVariant
-                                        .withValues(alpha: 0.5),
-                                  ),
-                                ),
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    SizedBox(
-                                      width: 14,
-                                      height: 14,
-                                      child: CircularProgressIndicator(
-                                        strokeWidth: 2,
-                                        valueColor:
-                                            AlwaysStoppedAnimation<Color>(
-                                              primaryColor,
-                                            ),
-                                      ),
+                                    child: const ThemeRouterLogo(
+                                      width: 88,
+                                      height: 88,
+                                      showShadow: false,
                                     ),
-                                    const SizedBox(width: 10),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(height: 24),
+
+                              // Technical Brand Typography
+                              FadeTransition(
+                                opacity: _logoFade,
+                                child: Column(
+                                  children: [
                                     Text(
-                                      l10n?.splashInitializingConsole ??
-                                          'INITIALIZING CONSOLE',
-                                      style: TextStyle(
-                                        fontSize: 11,
-                                        fontWeight: FontWeight.w700,
-                                        letterSpacing: 0.8,
-                                        color: colorScheme.onSurfaceVariant,
+                                      'Yet Another LuCI App',
+                                      style: theme.textTheme.headlineMedium
+                                          ?.copyWith(
+                                            color: colorScheme.onSurface,
+                                            fontWeight: FontWeight.w800,
+                                            letterSpacing: 0.3,
+                                          ),
+                                      textAlign: TextAlign.center,
+                                    ),
+                                    const SizedBox(height: 10),
+
+                                    // Matte Technical Subtitle Badge
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 14,
+                                        vertical: 6,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: colorScheme
+                                            .surfaceContainerHighest
+                                            .withValues(alpha: 0.5),
+                                        borderRadius: BorderRadius.circular(14),
+                                        border: Border.all(
+                                          color: colorScheme.outlineVariant
+                                              .withValues(alpha: 0.6),
+                                          width: 1,
+                                        ),
+                                      ),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Icon(
+                                            Icons.router_outlined,
+                                            size: 14,
+                                            color: primaryColor,
+                                          ),
+                                          const SizedBox(width: 6),
+                                          Flexible(
+                                            child: Text(
+                                              l10n?.splashRouterManagementSubtitle ??
+                                                  'OpenWrt Router Management System',
+                                              style: theme.textTheme.labelMedium
+                                                  ?.copyWith(
+                                                    color: colorScheme
+                                                        .onSurfaceVariant,
+                                                    fontWeight: FontWeight.w600,
+                                                    letterSpacing: 0.2,
+                                                  ),
+                                              overflow: TextOverflow.ellipsis,
+                                            ),
+                                          ),
+                                        ],
                                       ),
                                     ),
                                   ],
                                 ),
                               ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
+                              const SizedBox(height: 32),
 
-                  // Clean Footer Pinned at Bottom
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 12),
-                    child: Tooltip(
-                      message: 'GitHub: @nightcodex7',
-                      child: InkWell(
-                        onTap: () => launchUrlString(
-                          'https://github.com/nightcodex7',
-                          mode: LaunchMode.externalApplication,
-                        ),
-                        borderRadius: BorderRadius.circular(12),
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 14,
-                            vertical: 6,
-                          ),
-                          decoration: BoxDecoration(
-                            color: colorScheme.surfaceContainer.withValues(
-                              alpha: 0.7,
-                            ),
-                            borderRadius: BorderRadius.circular(12),
-                            border: Border.all(
-                              color: colorScheme.outlineVariant.withValues(
-                                alpha: 0.4,
-                              ),
-                            ),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              CustomPaint(
-                                size: const Size(14, 14),
-                                painter: _GithubMarkPainter(
-                                  color: colorScheme.onSurfaceVariant
-                                      .withValues(alpha: 0.85),
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              Flexible(
-                                child: Text(
-                                  '@nightcodex7',
-                                  style: theme.textTheme.bodySmall?.copyWith(
-                                    color: colorScheme.onSurfaceVariant
-                                        .withValues(alpha: 0.9),
-                                    fontWeight: FontWeight.w600,
-                                    letterSpacing: 0.2,
+                              // Compact Status / Loading Indicator
+                              FadeTransition(
+                                opacity: _logoFade,
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 16,
+                                    vertical: 10,
                                   ),
-                                  overflow: TextOverflow.ellipsis,
-                                  maxLines: 1,
+                                  decoration: BoxDecoration(
+                                    color: colorScheme.surfaceContainer
+                                        .withValues(alpha: 0.8),
+                                    borderRadius: BorderRadius.circular(14),
+                                    border: Border.all(
+                                      color: colorScheme.outlineVariant
+                                          .withValues(alpha: 0.5),
+                                    ),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      SizedBox(
+                                        width: 14,
+                                        height: 14,
+                                        child: CircularProgressIndicator(
+                                          strokeWidth: 2,
+                                          valueColor:
+                                              AlwaysStoppedAnimation<Color>(
+                                                primaryColor,
+                                              ),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 10),
+                                      Text(
+                                        l10n?.splashInitializingConsole ??
+                                            'INITIALIZING CONSOLE',
+                                        style: TextStyle(
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.w700,
+                                          letterSpacing: 0.8,
+                                          color: colorScheme.onSurfaceVariant,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
                                 ),
                               ),
                             ],
@@ -402,12 +369,70 @@ class _SplashScreenState extends State<SplashScreen>
                         ),
                       ),
                     ),
-                  ),
-                ],
+
+                    // Clean Footer Pinned at Bottom
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 12),
+                      child: Tooltip(
+                        message: 'GitHub: @nightcodex7',
+                        child: InkWell(
+                          onTap: () => launchUrlString(
+                            'https://github.com/nightcodex7',
+                            mode: LaunchMode.externalApplication,
+                          ),
+                          borderRadius: BorderRadius.circular(12),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 14,
+                              vertical: 6,
+                            ),
+                            decoration: BoxDecoration(
+                              color: colorScheme.surfaceContainer.withValues(
+                                alpha: 0.7,
+                              ),
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(
+                                color: colorScheme.outlineVariant.withValues(
+                                  alpha: 0.4,
+                                ),
+                              ),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                CustomPaint(
+                                  size: const Size(14, 14),
+                                  painter: _GithubMarkPainter(
+                                    color: colorScheme.onSurfaceVariant
+                                        .withValues(alpha: 0.85),
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Flexible(
+                                  child: Text(
+                                    '@nightcodex7',
+                                    style: theme.textTheme.bodySmall?.copyWith(
+                                      color: colorScheme.onSurfaceVariant
+                                          .withValues(alpha: 0.9),
+                                      fontWeight: FontWeight.w600,
+                                      letterSpacing: 0.2,
+                                    ),
+                                    overflow: TextOverflow.ellipsis,
+                                    maxLines: 1,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }

@@ -2,15 +2,59 @@
 // Copyright (C) 2025-2026 cogwheel0
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
+import 'package:dio/dio.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:yet_another_luci_app/models/router.dart' as model;
 import 'package:yet_another_luci_app/modules/parental_controls/models/parental_controls_store.dart';
 import 'package:yet_another_luci_app/modules/parental_controls/models/parental_profile.dart';
+import 'package:yet_another_luci_app/services/api_service.dart';
+import 'package:yet_another_luci_app/services/auth_service.dart';
+import 'package:yet_another_luci_app/services/interfaces/api_service_interface.dart';
 import 'package:yet_another_luci_app/services/router_service.dart';
+import 'package:yet_another_luci_app/services/secure_storage_service.dart';
+
+class _MultiRouterScriptedAdapter implements HttpClientAdapter {
+  _MultiRouterScriptedAdapter(this.handler);
+  final Future<ResponseBody> Function(RequestOptions options) handler;
+
+  @override
+  Future<ResponseBody> fetch(
+    RequestOptions options,
+    Stream<Uint8List>? requestStream,
+    Future<void>? cancelFuture,
+  ) => handler(options);
+
+  @override
+  void close({bool force = false}) {}
+}
+
+class _MultiRouterTestApiService extends RealApiService {
+  final Map<String, Completer<AuthResult>> pendingAuths = {};
+
+  @override
+  Future<AuthResult> authenticate(
+    String ipAddress,
+    String username,
+    String password,
+    bool useHttps,
+  ) async {
+    final completer = pendingAuths[ipAddress];
+    if (completer != null) {
+      return completer.future;
+    }
+    return AuthResult(
+      status: AuthStatus.success,
+      token: 'renewed_$ipAddress',
+      actualUseHttps: useHttps,
+    );
+  }
+}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -646,6 +690,156 @@ void main() {
         expect(store.profiles.length, 1);
         expect(store.profiles.first.id, 'profile_router1');
         expect(store.profiles.first.name, 'Router 1 Kid Phone');
+      },
+    );
+  });
+
+  group('Multi-Router Session Renewal & Credential Isolation Tests', () {
+    setUp(() {
+      FlutterSecureStorage.setMockInitialValues({});
+    });
+
+    test(
+      'RealApiService session renewal coalesces per router without blocking a second router',
+      () async {
+        final completerR1 = Completer<String?>();
+        final r1RenewalStarted = Completer<void>();
+        final renewalCounts = <String, int>{};
+
+        final realApi = RealApiService(
+          httpClientFactory: (useHttps, host) {
+            final dio = Dio();
+            dio.httpClientAdapter = _MultiRouterScriptedAdapter((
+              options,
+            ) async {
+              final body = jsonDecode(options.data as String) as Map;
+              final params = body['params'] as List;
+              final sid = params[0] as String;
+              if (sid == 'expired_sid') {
+                return ResponseBody.fromString('Unauthorized', 401);
+              }
+              return ResponseBody.fromString(
+                jsonEncode({
+                  'jsonrpc': '2.0',
+                  'id': 1,
+                  'result': [
+                    0,
+                    {'host': host, 'sid': sid},
+                  ],
+                }),
+                200,
+                headers: {
+                  Headers.contentTypeHeader: [Headers.jsonContentType],
+                },
+              );
+            });
+            return dio;
+          },
+        );
+
+        realApi.onSessionRenew = (ipAddress, useHttps) async {
+          final key = '$ipAddress-$useHttps';
+          renewalCounts[key] = (renewalCounts[key] ?? 0) + 1;
+          if (ipAddress == '10.0.0.100') {
+            if (!r1RenewalStarted.isCompleted) {
+              r1RenewalStarted.complete();
+            }
+            return completerR1.future;
+          }
+          return 'fresh_$ipAddress';
+        };
+
+        // Trigger two concurrent calls on Router A while holding Router A renewal pending
+        final callR1A = realApi.call(
+          '10.0.0.100',
+          'expired_sid',
+          false,
+          object: 'system',
+          method: 'board',
+        );
+        final callR1B = realApi.call(
+          '10.0.0.100',
+          'expired_sid',
+          false,
+          object: 'system',
+          method: 'info',
+        );
+
+        await r1RenewalStarted.future.timeout(const Duration(seconds: 2));
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(renewalCounts['10.0.0.100-false'], equals(1));
+
+        // While Router A renewal is still in flight, Router B must renew independently
+        final resR2 = await realApi.call(
+          '192.168.1.1',
+          'expired_sid',
+          true,
+          object: 'system',
+          method: 'board',
+        );
+        expect(renewalCounts['192.168.1.1-true'], equals(1));
+        expect((resR2 as List)[1]['sid'], equals('fresh_192.168.1.1'));
+
+        // Complete Router A renewal -> both coalesced Router A requests succeed
+        completerR1.complete('fresh_10.0.0.100');
+        final resR1List = await Future.wait([callR1A, callR1B]);
+        expect(renewalCounts['10.0.0.100-false'], equals(1));
+        expect((resR1List[0] as List)[1]['sid'], equals('fresh_10.0.0.100'));
+        expect((resR1List[1] as List)[1]['sid'], equals('fresh_10.0.0.100'));
+      },
+    );
+
+    test(
+      'SecureStorageService.getCredentialsForHost isolates secrets and logout invalidates renewal epoch',
+      () async {
+        final storage = SecureStorageService();
+        final r1 = model.Router(
+          id: RouterService.generateId('10.0.0.100', 'root', false),
+          ipAddress: '10.0.0.100',
+          username: 'root',
+          password: 'password_r1',
+          useHttps: false,
+        );
+        final r2 = model.Router(
+          id: RouterService.generateId('192.168.1.1', 'admin', true),
+          ipAddress: '192.168.1.1',
+          username: 'admin',
+          password: 'password_r2',
+          useHttps: true,
+        );
+        await storage.saveRouters([r1, r2]);
+        await storage.saveSelectedRouterId(r1.id);
+
+        // Even with r1 selected, getCredentialsForHost returns r2 secrets for 192.168.1.1
+        final credsR2 = await storage.getCredentialsForHost(
+          '192.168.1.1',
+          true,
+        );
+        expect(credsR2['username'], equals('admin'));
+        expect(credsR2['password'], equals('password_r2'));
+
+        // Unregistered host returns null fields instead of falling back to r1
+        final credsUnknown = await storage.getCredentialsForHost(
+          '172.16.0.1',
+          false,
+        );
+        expect(credsUnknown['username'], isNull);
+        expect(credsUnknown['password'], isNull);
+
+        // RealAuthService logout advances authEpoch and discards stale in-flight renewal
+        final api = _MultiRouterTestApiService();
+        final authCompleter = Completer<AuthResult>();
+        api.pendingAuths['10.0.0.100'] = authCompleter;
+        final authService = RealAuthService(api);
+
+        final inFlightRenewal = api.onSessionRenew?.call('10.0.0.100', false);
+        await Future<void>.delayed(Duration.zero);
+        await authService.logout();
+        authCompleter.complete(
+          const AuthResult(status: AuthStatus.success, token: 'stale_sid'),
+        );
+        expect(await inFlightRenewal, isNull);
+        expect(authService.isAuthenticated, isFalse);
       },
     );
   });

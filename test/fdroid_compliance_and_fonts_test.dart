@@ -2,11 +2,15 @@
 // Copyright (C) 2025-2026 cogwheel0
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:google_fonts/google_fonts.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:yet_another_luci_app/config/app_config.dart';
 import 'package:yet_another_luci_app/main.dart';
@@ -20,6 +24,7 @@ void main() {
   group('F-Droid Compliance & Bundled Fonts', () {
     tearDown(() {
       AppConfig.debugIsFdroidBuild = null;
+      UpdateCheckerService.resetForTesting();
     });
 
     test(
@@ -117,7 +122,7 @@ void main() {
     });
 
     testWidgets(
-      'Update checker is completely hidden when isFdroidBuild is true',
+      'Update checker is visible with F-Droid target when isFdroidBuild is true',
       (tester) async {
         tester.view.physicalSize = const Size(800, 1600);
         tester.view.devicePixelRatio = 1.0;
@@ -135,26 +140,68 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        expect(find.text('APP UPDATES'), findsNothing);
-        expect(find.text('Check for Updates'), findsNothing);
+        final updateTile = find.text('Check for Updates');
+        await tester.scrollUntilVisible(
+          updateTile,
+          300,
+          scrollable: find.byType(Scrollable).first,
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('APP UPDATES'), findsOneWidget);
+        expect(updateTile, findsOneWidget);
+        expect(find.text('Check for new releases on F-Droid'), findsOneWidget);
+        expect(find.textContaining('GitHub'), findsNothing);
       },
     );
 
     testWidgets(
-      'UpdateCheckerService.checkForUpdates no-ops when isFdroidBuild is true',
+      'UpdateCheckerService.checkForUpdates queries F-Droid instead of GitHub when isFdroidBuild is true',
       (tester) async {
         AppConfig.debugIsFdroidBuild = true;
+        PackageInfo.setMockInitialValues(
+          appName: 'Yet Another LuCI App',
+          packageName: 'com.nightcode.luci',
+          version: '2.8.14',
+          buildNumber: '2382',
+          buildSignature: '',
+        );
+
+        final requestedUris = <Uri>[];
+        final mockClient = MockClient((request) async {
+          requestedUris.add(request.url);
+          return http.Response(
+            json.encode({
+              'packageName': 'com.nightcode.luci',
+              'suggestedVersionCode': 2383,
+              'packages': [
+                {'versionName': '2.8.14', 'versionCode': 2383},
+                {'versionName': '2.8.14', 'versionCode': 2382},
+              ],
+            }),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        });
 
         await tester.pumpWidget(
           const MaterialApp(home: Scaffold(body: Text('Test'))),
         );
         final context = tester.element(find.text('Test'));
 
-        // Should return immediately without displaying progress dialog or throwing
-        await UpdateCheckerService.checkForUpdates(context);
-        await tester.pump();
+        await UpdateCheckerService.checkForUpdates(context, client: mockClient);
+        await tester.pumpAndSettle();
 
-        expect(find.byType(CircularProgressIndicator), findsNothing);
+        expect(requestedUris.length, 1);
+        expect(
+          requestedUris.single.toString(),
+          'https://f-droid.org/api/v1/packages/com.nightcode.luci',
+        );
+        expect(
+          requestedUris.where((u) => u.host.contains('github.com')),
+          isEmpty,
+        );
+        expect(find.text('Up to Date'), findsOneWidget);
       },
     );
   });

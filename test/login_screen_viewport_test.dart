@@ -83,9 +83,17 @@ void main() {
       );
       expect(connectButtonFinder, findsOneWidget);
 
-      // Verify Direct LAN Connection badge and brand identity are rendered
-      expect(find.text('DIRECT LAN CONNECTION'), findsOneWidget);
+      // Verify brand identity is rendered without Direct LAN/Local connection chrome
+      expect(find.text('DIRECT LAN CONNECTION'), findsNothing);
+      expect(find.textContaining('Direct Local Connection'), findsNothing);
       expect(find.text('Yet Another LuCI App'), findsOneWidget);
+      expect(find.text('OpenWrt Router Console'), findsOneWidget);
+
+      // Verify collapsed HTTPS/HTTP bar has reduced compact height
+      final httpsRowRect = tester.getRect(
+        find.byKey(const ValueKey('login_https_toggle_row')),
+      );
+      expect(httpsRowRect.height, lessThanOrEqualTo(28.0));
     },
   );
 }

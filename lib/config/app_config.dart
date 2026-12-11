@@ -62,6 +62,9 @@ class AppConfig {
     defaultValue: 'community',
   );
 
+  // Official Android application ID (matches android/app/build.gradle.kts)
+  static const String androidPackageId = 'com.nightcode.luci';
+
   /// Whether this build is verified as an official release build.
   /// Controlled via compile-time flag `--dart-define=OFFICIAL_BUILD=true`.
   /// Defaults to `false` for local developer builds, debug builds, and unofficial forks.
@@ -86,14 +89,21 @@ class AppConfig {
   @visibleForTesting
   static bool? debugIsFdroidBuild;
 
+  static bool get _isCompileTimeFdroidBuild =>
+      const bool.fromEnvironment('FDROID_BUILD', defaultValue: false) ||
+      _flavorStr.toLowerCase() == 'fdroid';
+
+  /// Whether the build configuration simultaneously sets Play Store flavor and F-Droid flags.
+  static bool get hasConflictingStoreAndFdroidFlags =>
+      !isCommunityFlavor && _isCompileTimeFdroidBuild;
+
   /// Whether this build is targeting F-Droid distribution.
   /// Controlled via compile-time flag `--dart-define=FDROID_BUILD=true` or `--dart-define=FLAVOR=fdroid`.
-  /// Defaults to `false`. When true, third-party update checkers and external
-  /// binary prompts are disabled to comply with F-Droid inclusion policies.
+  /// Defaults to `false`. Compile-time F-Droid flags are authoritative and cannot
+  /// be suppressed by [debugIsFdroidBuild]. When true, update checks query F-Droid
+  /// directly rather than GitHub Releases.
   static bool get isFdroidBuild =>
-      debugIsFdroidBuild ??
-      (const bool.fromEnvironment('FDROID_BUILD', defaultValue: false) ||
-          _flavorStr.toLowerCase() == 'fdroid');
+      _isCompileTimeFdroidBuild || (debugIsFdroidBuild ?? false);
 
   @visibleForTesting
   static bool? debugIsIpaBuild;

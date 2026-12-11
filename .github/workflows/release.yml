@@ -30,12 +30,22 @@ jobs:
       - name: Verify F-Droid Fastlane Changelogs
         run: sh scripts/fdroid_changelog.sh --check
 
+      - name: Resolve Release Changelog
+        run: |
+          BUILD_NUM=$(sed -n 's/^version:[[:space:]]*[^+]*+\([0-9][0-9]*\).*/\1/p' pubspec.yaml | head -n 1)
+          CHANGELOG_FILE="fastlane/metadata/android/en-US/changelogs/${BUILD_NUM}.txt"
+          test -s "$CHANGELOG_FILE"
+          echo "CHANGELOG_FILE=$CHANGELOG_FILE" >> "$GITHUB_ENV"
+
       - name: Create Release with Notes
         uses: ncipollo/release-action@339a81892b84b4eeb0f6e744e4574d79d0d9b8dd # v1
         with:
-          tag: ${{ github.ref_name }}
+          tag: ${{ inputs.version != '' && inputs.version || github.ref_name }}
+          name: YALA ${{ inputs.version != '' && inputs.version || github.ref_name }}
           token: ${{ secrets.GITHUB_TOKEN }}
-          generateReleaseNotes: true
+          bodyFile: ${{ env.CHANGELOG_FILE }}
+          generateReleaseNotes: false
+          allowUpdates: true
           makeLatest: true
 
   build-android:
@@ -68,7 +78,7 @@ jobs:
       - name: Set Up Flutter
         uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
-          flutter-version: '3.47.1'
+          flutter-version: '3.50.2'
           channel: 'stable'
           cache: true
 
@@ -76,8 +86,13 @@ jobs:
       - name: Install Dependencies
         run: flutter pub get
 
-      - name: Disable jni GNU build-id
-        run: sed -i -e 's/-Wl,/-Wl,--build-id=none,/' ${PUB_CACHE}/hosted/*/jni-*/src/CMakeLists.txt
+      - name: Disable jni GNU build-id for reproducible Community APKs
+        run: |
+          for cmake in ${PUB_CACHE}/hosted/*/jni-*/src/CMakeLists.txt; do
+            if [ -f "$cmake" ] && ! grep -q -- '--build-id=none' "$cmake"; then
+              sed -i -e 's/-Wl,/-Wl,--build-id=none,/' "$cmake"
+            fi
+          done
 
         #5 Setup Keystore
       - name: Create Keystore
@@ -112,6 +127,56 @@ jobs:
           done
           cp app-community-release.apk app-universal-release.apk || true
 
+      - name: Verify Release Manifests & Version Codes
+        run: |
+          sh scripts/verify_android_manifest.sh --manifest android/app/src/main/AndroidManifest.xml --expected-target 37
+          MERGED_MANIFEST=$(find build/app/intermediates/merged_manifest/communityRelease -maxdepth 3 -name AndroidManifest.xml | head -n 1)
+          test -n "$MERGED_MANIFEST"
+          sh scripts/verify_android_manifest.sh \
+            --manifest "$MERGED_MANIFEST" \
+            --expected-target 37 \
+            --pubspec pubspec.yaml \
+            --require-uses-sdk
+          for apk in \
+            build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk \
+            build/app/outputs/flutter-apk/app-arm64-v8a-release.apk \
+            build/app/outputs/flutter-apk/app-x86_64-release.apk; do
+            sh scripts/verify_android_manifest.sh \
+              --apk "$apk" \
+              --expected-target 37 \
+              --pubspec pubspec.yaml \
+              --allow-abi-split-version-code
+          done
+          sh scripts/verify_android_manifest.sh \
+            --apk build/app/outputs/flutter-apk/app-universal-release.apk \
+            --expected-target 37 \
+            --pubspec pubspec.yaml
+          if command -v bundletool >/dev/null 2>&1 || [ -n "${BUNDLETOOL_JAR:-}" ]; then
+            sh scripts/verify_android_manifest.sh \
+              --aab build/app/outputs/bundle/communityRelease/app-community-release.aab \
+              --expected-target 37 \
+              --pubspec pubspec.yaml
+          fi
+          test -s build/app/outputs/mapping/communityRelease/mapping.txt
+          python3 - <<'PY'
+          import sys
+          import zipfile
+          from pathlib import Path
+
+          aab = Path("build/app/outputs/bundle/communityRelease/app-community-release.aab")
+          meta_out = Path("build/ci-private-symbols/communityRelease/bundle-metadata")
+          meta_out.mkdir(parents=True, exist_ok=True)
+          with zipfile.ZipFile(aab) as zf:
+              names = set(zf.namelist())
+              if "base/manifest/AndroidManifest.xml" not in names:
+                  sys.exit("AAB missing base/manifest/AndroidManifest.xml")
+              for name in names:
+                  if name.startswith("BUNDLE-METADATA/") and not name.endswith("/"):
+                      dest = meta_out / name
+                      dest.parent.mkdir(parents=True, exist_ok=True)
+                      dest.write_bytes(zf.read(name))
+          PY
+
       - name: Upload Artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -123,11 +188,23 @@ jobs:
             build/app/outputs/flutter-apk/app-universal-release.apk
             build/app/outputs/bundle/communityRelease/app-community-release.aab
 
+      - name: Upload Private Mapping & Symbols
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: Community-Mapping-And-Symbols
+          if-no-files-found: warn
+          path: |
+            build/app/outputs/mapping/communityRelease/**
+            build/app/outputs/native-debug-symbols/communityRelease/**
+            build/app/intermediates/merged_native_libs/communityRelease/**
+            build/ci-private-symbols/communityRelease/**
+
       - name: Update Release with Artifacts
         uses: ncipollo/release-action@339a81892b84b4eeb0f6e744e4574d79d0d9b8dd # v1
         with:
           artifacts: "build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk,build/app/outputs/flutter-apk/app-arm64-v8a-release.apk,build/app/outputs/flutter-apk/app-x86_64-release.apk,build/app/outputs/flutter-apk/app-universal-release.apk,build/app/outputs/bundle/communityRelease/app-community-release.aab"
-          tag: ${{ github.ref_name }}
+          tag: ${{ inputs.version != '' && inputs.version || github.ref_name }}
           token: ${{ secrets.GITHUB_TOKEN }}
           allowUpdates: true
           makeLatest: true

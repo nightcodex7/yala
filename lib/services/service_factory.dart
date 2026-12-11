@@ -4,14 +4,17 @@
 
 import 'package:yet_another_luci_app/services/interfaces/auth_service_interface.dart';
 import 'package:yet_another_luci_app/services/interfaces/api_service_interface.dart';
+import 'package:yet_another_luci_app/services/interfaces/biometric_auth_service_interface.dart';
 import 'package:yet_another_luci_app/services/interfaces/ssh_service_interface.dart';
 import 'package:yet_another_luci_app/services/interfaces/ssh_persistent_session_interface.dart';
 import 'package:yet_another_luci_app/services/auth_service.dart';
 import 'package:yet_another_luci_app/services/api_service.dart';
+import 'package:yet_another_luci_app/services/biometric_auth_service.dart';
 import 'package:yet_another_luci_app/services/ssh_service.dart';
 import 'package:yet_another_luci_app/services/ssh_persistent_session.dart';
 import 'package:yet_another_luci_app/services/mock_auth_service.dart';
 import 'package:yet_another_luci_app/services/mock_api_service.dart';
+import 'package:yet_another_luci_app/services/mock_biometric_auth_service.dart';
 import 'package:yet_another_luci_app/services/mock_ssh_service.dart';
 import 'package:yet_another_luci_app/services/mock_ssh_persistent_session.dart';
 import 'package:yet_another_luci_app/services/secure_storage_service.dart';
@@ -21,6 +24,7 @@ import 'package:yet_another_luci_app/services/throughput_service.dart';
 abstract class ServiceFactory {
   IAuthService createAuthService();
   IApiService createApiService();
+  IBiometricAuthService createBiometricAuthService();
   ISshService createSshService();
   ISshPersistentSession createSshPersistentSession();
   SecureStorageService createSecureStorageService();
@@ -31,6 +35,7 @@ abstract class ServiceFactory {
 class ProductionServiceFactory implements ServiceFactory {
   RealApiService? _apiService;
   RealAuthService? _authService;
+  RealBiometricAuthService? _biometricAuthService;
   RealSshService? _sshService;
   SecureStorageService? _secureStorageService;
   RouterService? _routerService;
@@ -42,6 +47,10 @@ class ProductionServiceFactory implements ServiceFactory {
   @override
   IAuthService createAuthService() =>
       _authService ??= RealAuthService(createApiService());
+
+  @override
+  IBiometricAuthService createBiometricAuthService() =>
+      _biometricAuthService ??= RealBiometricAuthService();
 
   @override
   ISshService createSshService() => _sshService ??= RealSshService();
@@ -65,6 +74,7 @@ class ProductionServiceFactory implements ServiceFactory {
 class ReviewerModeServiceFactory implements ServiceFactory {
   MockApiService? _apiService;
   MockAuthService? _authService;
+  MockBiometricAuthService? _biometricAuthService;
   MockSshService? _sshService;
   SecureStorageService? _secureStorageService;
   RouterService? _routerService;
@@ -75,6 +85,10 @@ class ReviewerModeServiceFactory implements ServiceFactory {
 
   @override
   IApiService createApiService() => _apiService ??= MockApiService();
+
+  @override
+  IBiometricAuthService createBiometricAuthService() =>
+      _biometricAuthService ??= MockBiometricAuthService();
 
   @override
   ISshService createSshService() => _sshService ??= MockSshService();
@@ -99,6 +113,7 @@ class ReviewerModeServiceFactory implements ServiceFactory {
   void reset() {
     _apiService = null;
     _authService = null;
+    _biometricAuthService = null;
     _sshService = null;
     _secureStorageService = null;
     _routerService = null;

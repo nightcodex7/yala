@@ -2,9 +2,38 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:yet_another_luci_app/modules/sqm/models/sqm_queue.dart';
 import 'package:yet_another_luci_app/modules/sqm/models/sqm_telemetry.dart';
 import 'package:yet_another_luci_app/modules/sqm/services/sqm_telemetry_service.dart';
 import 'package:yet_another_luci_app/services/interfaces/api_service_interface.dart';
+
+class _ScriptedTelemetryApiService implements IApiService {
+  final Future<dynamic> Function(
+    String object,
+    String method,
+    Map<String, dynamic>? params,
+  )
+  onCall;
+  int callCount = 0;
+
+  _ScriptedTelemetryApiService(this.onCall);
+
+  @override
+  Future<dynamic> call(
+    String ipAddress,
+    String sysauth,
+    bool useHttps, {
+    required String object,
+    required String method,
+    Map<String, dynamic>? params,
+  }) async {
+    callCount++;
+    return onCall(object, method, params);
+  }
+
+  @override
+  noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
 
 class _FakeFailingApiService implements IApiService {
   final int errorCode;
@@ -20,7 +49,6 @@ class _FakeFailingApiService implements IApiService {
     required String object,
     required String method,
     Map<String, dynamic>? params,
-    dynamic context,
   }) async {
     if (errorMessage != null) {
       throw Exception(errorMessage);
@@ -504,6 +532,144 @@ qdisc cake 800e: dev eth0 root refcnt 2 bandwidth 100Mbit besteffort
           timestamp: DateTime.now(),
         );
         expect(sample4.hasRecentDropActivity(sample2), isTrue);
+      },
+    );
+  });
+
+  group('Issue #2 & Linux Kernel qdisc Classification Tests', () {
+    test(
+      '19. Headerless cake_mq output parses and qualifies as active CAKE qdisc',
+      () {
+        const cakeMqStdout = '''
+qdisc cake_mq 8012: root refcnt 5 bandwidth 500Mbit besteffort
+ Sent 450000 bytes 320 pkt (dropped 1, overlimits 4 requeues 0)
+ backlog 0b 0p requeues 0
+''';
+        final telem = SqmTelemetryService.parseTcOutput('eth0', cakeMqStdout);
+        expect(telem.qdisc, equals('cake_mq'));
+        expect(telem.root, isTrue);
+        expect(telem.isCake, isTrue);
+        expect(SqmTelemetryService.isActiveSqmQdisc(telem), isTrue);
+      },
+    );
+
+    test(
+      '20. OpenWrt default mq and fq_codel 0: kernel defaults are rejected while htb+fq_codel passes',
+      () {
+        const mqStdout = '''
+qdisc mq 0: root
+ Sent 597280908 bytes 676817 pkt (dropped 0, overlimits 0 requeues 10)
+ backlog 0b 0p requeues 10
+qdisc fq_codel 0: parent :4 limit 10240p flows 1024 quantum 1514 target 5ms interval 100ms
+ Sent 102191192 bytes 112944 pkt (dropped 0, overlimits 0 requeues 3)
+''';
+        final mqTelem = SqmTelemetryService.parseTcOutput('eth0', mqStdout);
+        expect(mqTelem.qdisc, equals('mq'));
+        expect(mqTelem.root, isTrue);
+        expect(SqmTelemetryService.isActiveSqmQdisc(mqTelem), isFalse);
+
+        const kernelDefaultFqCodel = '''
+qdisc fq_codel 0: root refcnt 2 limit 10240p flows 1024 quantum 1514
+ Sent 100 bytes 1 pkt (dropped 0, overlimits 0)
+''';
+        final fqDefault = SqmTelemetryService.parseTcOutput(
+          'eth0',
+          kernelDefaultFqCodel,
+        );
+        expect(SqmTelemetryService.isActiveSqmQdisc(fqDefault), isFalse);
+        expect(
+          SqmTelemetryService.isActiveSqmQdisc(fqDefault, hasStateFile: true),
+          isTrue,
+        );
+
+        const sqmHtbStdout = '''
+qdisc htb 1: root refcnt 2 r2q 10 default 0x10 direct_packets_stat 0
+ Sent 250000 bytes 200 pkt (dropped 0, overlimits 0)
+qdisc fq_codel 110: parent 1:10 limit 1024p flows 1024
+''';
+        final htbTelem = SqmTelemetryService.parseTcOutput('wan', sqmHtbStdout);
+        expect(htbTelem.qdisc, equals('htb'));
+        expect(SqmTelemetryService.isActiveSqmQdisc(htbTelem), isTrue);
+      },
+    );
+
+    test(
+      '21. Falls back cleanly to /sbin/tc when bare tc returns exit 127',
+      () async {
+        final service = SqmTelemetryService();
+        final cmdsTried = <String>[];
+        final api = _ScriptedTelemetryApiService((obj, method, params) async {
+          final cmd = params?['command']?.toString() ?? '';
+          cmdsTried.add(cmd);
+          if (cmd == 'tc') {
+            return [
+              0,
+              {'code': 127, 'stdout': '', 'stderr': 'sh: tc: not found'},
+            ];
+          }
+          if (cmd == '/sbin/tc') {
+            return [
+              0,
+              {
+                'code': 0,
+                'stdout':
+                    'qdisc cake 8010: root refcnt 2 bandwidth 50Mbit besteffort\n Sent 1000 bytes 10 pkt (dropped 0, overlimits 0)',
+              },
+            ];
+          }
+          return [
+            0,
+            {'code': 1, 'stdout': ''},
+          ];
+        });
+
+        final res = await service.fetchQueueTelemetryDetailed(
+          apiService: api,
+          ipAddress: '10.0.0.100',
+          sysauth: 'sid',
+          useHttps: false,
+          interfaceName: 'wan',
+        );
+
+        expect(cmdsTried, equals(['tc', '/sbin/tc']));
+        expect(res.failureReason, equals(SqmTelemetryFailureReason.none));
+        expect(res.telemetry, isNotNull);
+        expect(res.telemetry!.qdisc, equals('cake'));
+      },
+    );
+
+    test(
+      '22. Fast-fails on RPCD ACL error [6] with aclDenied without extra retries',
+      () async {
+        final service = SqmTelemetryService();
+        final api = _ScriptedTelemetryApiService(
+          (obj, method, params) async => [6],
+        );
+
+        final res = await service.fetchQueueTelemetryDetailed(
+          apiService: api,
+          ipAddress: '10.0.0.100',
+          sysauth: 'sid',
+          useHttps: false,
+          interfaceName: 'wan',
+        );
+
+        expect(res.telemetry, isNull);
+        expect(res.failureReason, equals(SqmTelemetryFailureReason.aclDenied));
+        expect(res.isCommandUnavailable, isTrue);
+        expect(api.callCount, equals(1));
+      },
+    );
+
+    test(
+      '23. ifbDeviceName follows Linux 15-char IFNAMSIZ truncation rule',
+      () {
+        expect(SqmQueue.ifbDeviceName('wan'), equals('ifb4wan'));
+        expect(SqmQueue.ifbDeviceName('pppoe-wan'), equals('ifb4pppoe-wan'));
+        expect(
+          SqmQueue.ifbDeviceName('br-guestvlan123'),
+          equals('ifb4br-guestvla'),
+        );
       },
     );
   });

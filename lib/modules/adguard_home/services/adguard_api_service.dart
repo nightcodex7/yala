@@ -9,6 +9,7 @@ import 'dart:io';
 import 'package:dio/dio.dart';
 import 'package:yet_another_luci_app/modules/adguard_home/models/adguard_api_models.dart';
 import 'package:yet_another_luci_app/modules/adguard_home/models/adguard_models.dart';
+import 'package:yet_another_luci_app/services/local_network_permission_service.dart';
 import 'package:yet_another_luci_app/services/secure_storage_service.dart';
 import 'package:yet_another_luci_app/utils/http_client_manager.dart';
 import 'package:yet_another_luci_app/utils/logger.dart';
@@ -142,6 +143,8 @@ class AdGuardApiService implements IAdGuardApiService {
   final HttpClientManager httpClientManager;
   final SecureStorageService? secureStorageService;
   final Dio? dioOverride;
+  final Future<LocalNetworkTargetAccessResult> Function(String host)?
+  _localNetworkAccessGate;
 
   AdGuardCredentials? _activeCredentials;
   bool _isAuthenticated = false;
@@ -156,8 +159,21 @@ class AdGuardApiService implements IAdGuardApiService {
     HttpClientManager? httpClientManager,
     this.secureStorageService,
     this.dioOverride,
+    Future<LocalNetworkTargetAccessResult> Function(String host)?
+    localNetworkAccessGate,
   }) : _instanceId = instanceId,
-       httpClientManager = httpClientManager ?? HttpClientManager();
+       httpClientManager = httpClientManager ?? HttpClientManager(),
+       _localNetworkAccessGate = localNetworkAccessGate;
+
+  Future<LocalNetworkTargetAccessResult> _checkLocalNetworkAccess() async {
+    final gate = _localNetworkAccessGate;
+    if (gate != null) {
+      return await gate(host);
+    }
+    return await LocalNetworkPermissionService.evaluateDestinationAccessNoPrompt(
+      host: host,
+    );
+  }
 
   @override
   bool get isAuthenticated => _isAuthenticated;
@@ -258,6 +274,11 @@ class AdGuardApiService implements IAdGuardApiService {
     AdGuardCredentials? credentials,
   }) async {
     try {
+      final access = await _checkLocalNetworkAccess();
+      if (!access.isAllowed) {
+        return AdGuardConnectionStatus.localNetworkDenied;
+      }
+
       final credsToUse =
           credentials ?? _activeCredentials ?? await getStoredCredentials();
       final headers = <String, dynamic>{};
@@ -351,6 +372,16 @@ class AdGuardApiService implements IAdGuardApiService {
       validateStatus: (status) => true,
     );
 
+    final access = await _checkLocalNetworkAccess();
+    if (!access.isAllowed) {
+      throw AdGuardApiException(
+        type: AdGuardApiErrorType.localNetworkDenied,
+        message:
+            'Local network permission is required to reach AdGuard Home at $host.',
+        underlyingError: access.permissionOutcome,
+      );
+    }
+
     try {
       return await _dio
           .request(
@@ -377,6 +408,14 @@ class AdGuardApiService implements IAdGuardApiService {
         throw AdGuardApiException(
           type: AdGuardApiErrorType.timeout,
           message: 'HTTP timeout communicating with AdGuard Home',
+          underlyingError: e,
+        );
+      }
+      if (e.error is HandshakeException || e.error is TlsException) {
+        throw AdGuardApiException(
+          type: AdGuardApiErrorType.tlsError,
+          message:
+              'TLS handshake or certificate verification failed communicating with AdGuard Home',
           underlyingError: e,
         );
       }

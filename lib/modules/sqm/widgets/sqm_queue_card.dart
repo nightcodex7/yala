@@ -14,6 +14,7 @@ import '../models/sqm_overview.dart';
 import '../models/sqm_preset.dart';
 import '../models/sqm_queue.dart';
 import '../models/sqm_telemetry.dart';
+import '../services/sqm_telemetry_service.dart';
 import 'sqm_flow_offloading_dialog.dart';
 
 /// Card for editing and managing a specific SQM queue instance with live telemetry.
@@ -68,36 +69,84 @@ class _SqmQueueCardState extends ConsumerState<SqmQueueCard> {
   bool _isSaving = false;
   bool _isDeleting = false;
   bool _showAdvanced = false;
+  bool _lastDirty = false;
 
   @override
   void initState() {
     super.initState();
-    _initFromQueue(widget.queue);
+    _downloadController = TextEditingController();
+    _uploadController = TextEditingController();
+    _overheadController = TextEditingController();
+    _syncFromQueue(widget.queue);
+    _downloadController.addListener(_handleControllerEdit);
+    _uploadController.addListener(_handleControllerEdit);
+    _overheadController.addListener(_handleControllerEdit);
   }
 
   @override
   void didUpdateWidget(covariant SqmQueueCard oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.queue != widget.queue) {
-      _initFromQueue(widget.queue);
+    if (oldWidget.queue != widget.queue &&
+        !_isDirtyRelativeTo(oldWidget.queue)) {
+      _syncFromQueue(widget.queue);
     }
   }
 
-  void _initFromQueue(SqmQueue q) {
+  void _handleControllerEdit() {
+    final dirtyNow = _hasUnsavedChanges;
+    if (dirtyNow != _lastDirty && mounted) {
+      setState(() => _lastDirty = dirtyNow);
+    }
+  }
+
+  bool _isDirtyRelativeTo(SqmQueue q) {
+    final currentDl =
+        ((double.tryParse(_downloadController.text.trim()) ?? 0.0) * 1000)
+            .round();
+    final currentUl =
+        ((double.tryParse(_uploadController.text.trim()) ?? 0.0) * 1000)
+            .round();
+    final currentOh = int.tryParse(_overheadController.text.trim()) ?? 0;
+
+    return _enabled != q.enabled ||
+        _selectedInterface != q.interface ||
+        currentDl != q.download ||
+        currentUl != q.upload ||
+        _selectedQdisc != q.qdisc ||
+        _selectedScript != q.script ||
+        _selectedLinklayer != q.linklayer ||
+        currentOh != q.overhead ||
+        _qdiscAdvanced != q.qdiscAdvanced ||
+        _squashDscp != q.squashDscp ||
+        _squashIngress != q.squashIngress ||
+        _ingressEcn != q.ingressEcn ||
+        _egressEcn != q.egressEcn ||
+        _debugLogging != q.debugLogging ||
+        _verbosity != q.verbosity;
+  }
+
+  bool get _hasUnsavedChanges => _isDirtyRelativeTo(widget.queue);
+
+  void _syncFromQueue(SqmQueue q) {
     _enabled = q.enabled;
     _selectedInterface = q.interface;
     _selectedQdisc = q.qdisc;
     _selectedScript = q.script;
     _selectedLinklayer = q.linklayer;
 
-    // Convert kbit/s to Mbps
-    _downloadController = TextEditingController(
-      text: q.download > 0 ? (q.download / 1000.0).toString() : '0',
-    );
-    _uploadController = TextEditingController(
-      text: q.upload > 0 ? (q.upload / 1000.0).toString() : '0',
-    );
-    _overheadController = TextEditingController(text: q.overhead.toString());
+    // Convert kbit/s to Mbps without allocating new TextEditingControllers
+    final dlText = q.download > 0 ? (q.download / 1000.0).toString() : '0';
+    final ulText = q.upload > 0 ? (q.upload / 1000.0).toString() : '0';
+    final ohText = q.overhead.toString();
+    if (_downloadController.text != dlText) {
+      _downloadController.text = dlText;
+    }
+    if (_uploadController.text != ulText) {
+      _uploadController.text = ulText;
+    }
+    if (_overheadController.text != ohText) {
+      _overheadController.text = ohText;
+    }
 
     _qdiscAdvanced = q.qdiscAdvanced;
     _squashDscp = q.squashDscp;
@@ -106,10 +155,14 @@ class _SqmQueueCardState extends ConsumerState<SqmQueueCard> {
     _egressEcn = q.egressEcn;
     _debugLogging = q.debugLogging;
     _verbosity = q.verbosity;
+    _lastDirty = false;
   }
 
   @override
   void dispose() {
+    _downloadController.removeListener(_handleControllerEdit);
+    _uploadController.removeListener(_handleControllerEdit);
+    _overheadController.removeListener(_handleControllerEdit);
     _downloadController.dispose();
     _uploadController.dispose();
     _overheadController.dispose();
@@ -345,10 +398,80 @@ class _SqmQueueCardState extends ConsumerState<SqmQueueCard> {
     setState(() {});
   }
 
+  SqmQueueOperationalStatus _resolveQueueStatus() {
+    final state = widget.sqmState;
+    if (state != null) {
+      return state.queueOperationalStatus(widget.queue);
+    }
+    if (!widget.queue.enabled) {
+      return SqmQueueOperationalStatus.disabled;
+    }
+    if (!widget.queue.isConfigured) {
+      return SqmQueueOperationalStatus.needsBandwidth;
+    }
+    if (widget.hasFlowOffloading) {
+      return SqmQueueOperationalStatus.flowOffloadingBypassed;
+    }
+    return SqmQueueOperationalStatus.activeShaping;
+  }
+
+  (String label, Color color) _statusPresentation(
+    SqmQueueOperationalStatus status,
+    AppLocalizations? l10n,
+    ThemeData theme,
+  ) {
+    return switch (status) {
+      SqmQueueOperationalStatus.activeShaping => (
+        l10n?.modSqmQueueEnabled ?? 'Active & Shaping Traffic',
+        LuciStatusColors.connected,
+      ),
+      SqmQueueOperationalStatus.needsBandwidth => (
+        '0 Mbps — Not Shaping',
+        LuciStatusColors.warningColor(context),
+      ),
+      SqmQueueOperationalStatus.flowOffloadingBypassed => (
+        'Bypassed by Flow Offloading',
+        theme.colorScheme.error,
+      ),
+      SqmQueueOperationalStatus.kernelUnverified => (
+        'Enabled — Kernel Telemetry N/A',
+        theme.colorScheme.tertiary,
+      ),
+      SqmQueueOperationalStatus.serviceStopped => (
+        'Enabled in Config — Service Stopped',
+        LuciStatusColors.warningColor(context),
+      ),
+      SqmQueueOperationalStatus.disabled => (
+        l10n?.modSqmQueueDisabled ?? 'Disabled',
+        LuciStatusColors.inactive,
+      ),
+    };
+  }
+
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
     final theme = Theme.of(context);
+    final queueStatus = _resolveQueueStatus();
+    final (statusLabel, statusColor) = _statusPresentation(
+      queueStatus,
+      l10n,
+      theme,
+    );
+    final isUnsaved = _hasUnsavedChanges;
+    final headerIconColor = switch (queueStatus) {
+      SqmQueueOperationalStatus.activeShaping => theme.colorScheme.primary,
+      SqmQueueOperationalStatus.flowOffloadingBypassed =>
+        theme.colorScheme.error,
+      SqmQueueOperationalStatus.needsBandwidth ||
+      SqmQueueOperationalStatus.serviceStopped => LuciStatusColors.warningColor(
+        context,
+      ),
+      SqmQueueOperationalStatus.kernelUnverified => theme.colorScheme.tertiary,
+      SqmQueueOperationalStatus.disabled => LuciStatusColors.inactiveColor(
+        context,
+      ),
+    };
 
     // Interface options ensuring selected interface is in the list
     final interfaces = Set<String>.from(widget.availableInterfaces);
@@ -371,16 +494,14 @@ class _SqmQueueCardState extends ConsumerState<SqmQueueCard> {
                 Container(
                   padding: const EdgeInsets.all(8),
                   decoration: BoxDecoration(
-                    color: _enabled
-                        ? theme.colorScheme.primary.withValues(alpha: 0.12)
-                        : theme.colorScheme.surfaceContainerHighest,
+                    color: queueStatus == SqmQueueOperationalStatus.disabled
+                        ? theme.colorScheme.surfaceContainerHighest
+                        : headerIconColor.withValues(alpha: 0.12),
                     borderRadius: BorderRadius.circular(10),
                   ),
                   child: Icon(
                     Icons.tune_rounded,
-                    color: _enabled
-                        ? theme.colorScheme.primary
-                        : LuciStatusColors.inactiveColor(context),
+                    color: headerIconColor,
                     size: 22,
                   ),
                 ),
@@ -423,17 +544,33 @@ class _SqmQueueCardState extends ConsumerState<SqmQueueCard> {
                               ),
                             ),
                           ],
+                          if (isUnsaved) ...[
+                            const SizedBox(width: 6),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 2,
+                              ),
+                              decoration: BoxDecoration(
+                                color: theme.colorScheme.tertiaryContainer,
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                              child: Text(
+                                'Unsaved',
+                                style: TextStyle(
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.bold,
+                                  color: theme.colorScheme.onTertiaryContainer,
+                                ),
+                              ),
+                            ),
+                          ],
                         ],
                       ),
                       Text(
-                        _enabled
-                            ? (l10n?.modSqmQueueEnabled ??
-                                  'Active & Shaping Traffic')
-                            : (l10n?.modSqmQueueDisabled ?? 'Disabled'),
+                        statusLabel,
                         style: theme.textTheme.bodySmall?.copyWith(
-                          color: _enabled
-                              ? LuciStatusColors.connected
-                              : LuciStatusColors.inactive,
+                          color: statusColor,
                           fontWeight: FontWeight.w600,
                         ),
                       ),
@@ -1273,15 +1410,46 @@ class _SqmQueueCardState extends ConsumerState<SqmQueueCard> {
 
     final l10n = AppLocalizations.of(context);
     final theme = Theme.of(context);
-    final iface = _selectedInterface.isNotEmpty
-        ? _selectedInterface
-        : widget.queue.interface;
+    final iface = widget.queue.interface.isNotEmpty
+        ? widget.queue.interface
+        : _selectedInterface;
     final telemetry = widget.sqmState!.telemetryByInterface[iface];
     final prevTelemetry = widget.sqmState!.previousTelemetryByInterface[iface];
+    final isShapingTelemetry = SqmTelemetryService.isActiveSqmQdisc(
+      telemetry,
+      hasStateFile:
+          telemetry != null &&
+          telemetry.isFqCodel &&
+          (widget.sqmState?.isServiceRunning ?? false),
+    );
     final memBytes = telemetry?.memoryUsedBytes;
     final capBps = telemetry?.capacityEstimateBps;
     final ecnMarks = telemetry?.ecnMarked;
     final newFlows = telemetry?.newFlowCount;
+    final headerIfaceText = telemetry?.shapingDevice != null
+        ? '$iface via ${telemetry!.shapingDevice}'
+        : iface;
+
+    String? unshapedPlaceholderText;
+    if (telemetry == null) {
+      if (!widget.queue.enabled) {
+        unshapedPlaceholderText =
+            l10n?.modSqmOperatingStateInactive ?? 'Inactive';
+      } else if (!widget.queue.isConfigured) {
+        unshapedPlaceholderText =
+            'Bandwidth is 0 Mbps — OpenWrt sqm-scripts disables kernel shaping qdiscs until Download or Upload > 0 Mbps.';
+      } else if (widget.hasFlowOffloading) {
+        unshapedPlaceholderText =
+            'Flow offloading is enabled in Firewall and bypassing Traffic Control.';
+      } else if (widget.sqmState?.isServiceRunning == false) {
+        unshapedPlaceholderText =
+            'SQM service is stopped — tap Save & Apply or enable SQM Daemon Service above.';
+      } else {
+        unshapedPlaceholderText =
+            l10n?.modSqmTelemetryWaitingForData(iface) ??
+            'Waiting for queue traffic on $iface...';
+      }
+    }
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -1300,13 +1468,29 @@ class _SqmQueueCardState extends ConsumerState<SqmQueueCard> {
             const SizedBox(width: 8),
             Expanded(
               child: Text(
-                '${l10n?.modSqmTelemetryTitle ?? "Queue Telemetry"} ($iface)',
+                '${l10n?.modSqmTelemetryTitle ?? "Queue Telemetry"} ($headerIfaceText)',
                 style: theme.textTheme.titleSmall?.copyWith(
                   fontWeight: FontWeight.bold,
                 ),
               ),
             ),
-            if (telemetry != null) ...[
+            if (telemetry != null && !isShapingTelemetry)
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                decoration: BoxDecoration(
+                  color: LuciStatusColors.warning.withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Text(
+                  'Unshaped (${telemetry.qdisc})',
+                  style: TextStyle(
+                    fontSize: 10,
+                    fontWeight: FontWeight.bold,
+                    color: LuciStatusColors.warningColor(context),
+                  ),
+                ),
+              )
+            else if (telemetry != null) ...[
               if (telemetry.hasRecentDropActivity(prevTelemetry))
                 Container(
                   padding: const EdgeInsets.symmetric(
@@ -1389,30 +1573,41 @@ class _SqmQueueCardState extends ConsumerState<SqmQueueCard> {
 
         const SizedBox(height: 10),
 
-        if (telemetry == null)
+        if (telemetry == null || !isShapingTelemetry)
           Container(
             width: double.infinity,
             padding: const EdgeInsets.all(12),
             decoration: BoxDecoration(
-              color: theme.colorScheme.surfaceContainerHighest.withValues(
-                alpha: 0.5,
-              ),
+              color: (telemetry != null && !isShapingTelemetry
+                  ? LuciStatusColors.warning.withValues(alpha: 0.1)
+                  : theme.colorScheme.surfaceContainerHighest.withValues(
+                      alpha: 0.5,
+                    )),
               borderRadius: BorderRadius.circular(12),
+              border: telemetry != null && !isShapingTelemetry
+                  ? Border.all(
+                      color: LuciStatusColors.warning.withValues(alpha: 0.35),
+                    )
+                  : null,
             ),
             child: Row(
               children: [
                 Icon(
-                  Icons.info_outline_rounded,
+                  telemetry != null && !isShapingTelemetry
+                      ? Icons.warning_amber_rounded
+                      : Icons.info_outline_rounded,
                   size: 16,
-                  color: theme.colorScheme.onSurfaceVariant,
+                  color: telemetry != null && !isShapingTelemetry
+                      ? LuciStatusColors.warningColor(context)
+                      : theme.colorScheme.onSurfaceVariant,
                 ),
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
-                    _enabled
-                        ? (l10n?.modSqmTelemetryWaitingForData(iface) ??
-                              'Waiting for queue traffic on $iface...')
-                        : (l10n?.modSqmOperatingStateInactive ?? 'Inactive'),
+                    unshapedPlaceholderText ??
+                        (!widget.queue.isConfigured
+                            ? 'Kernel reports "${telemetry!.qdisc}" on $iface because both Download and Upload are 0 Mbps.'
+                            : 'Kernel reports "${telemetry!.qdisc}" on $iface instead of configured "${widget.queue.qdisc}" — restart SQM or verify the interface.'),
                     style: theme.textTheme.bodySmall?.copyWith(
                       color: theme.colorScheme.onSurfaceVariant,
                     ),

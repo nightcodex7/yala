@@ -126,10 +126,24 @@ class _RouterDiscoverySheetState extends State<RouterDiscoverySheet> {
     final l10n = AppLocalizations.of(context);
     final maxHeight = MediaQuery.of(context).size.height * 0.72;
 
+    final scanStatus = _lastResult?.status;
+    final bool permissionBlocked =
+        !_isScanning &&
+        (scanStatus == DiscoveryScanStatus.permissionBlocked ||
+            scanStatus == DiscoveryScanStatus.permissionRevoked);
+    final bool permissionBridgeError =
+        !_isScanning && scanStatus == DiscoveryScanStatus.permissionBridgeError;
+    final bool networkChanged =
+        !_isScanning && scanStatus == DiscoveryScanStatus.networkChanged;
     final bool noPrivateLan =
         !_isScanning &&
+        !permissionBlocked &&
+        !permissionBridgeError &&
+        !networkChanged &&
         _lastResult != null &&
         (!_lastResult!.hasActiveLanInterface || !_lastResult!.isPrivateLan);
+    final bool hasStaleResults =
+        !_isScanning && (_lastResult?.hasStalePartialResults ?? false);
 
     final double? progressValue = _totalHosts > 0
         ? (_completedHosts / _totalHosts).clamp(0.0, 1.0)
@@ -226,28 +240,46 @@ class _RouterDiscoverySheetState extends State<RouterDiscoverySheet> {
                 ),
               ),
               const SizedBox(height: 14),
-            ] else if (_lastResult != null && !noPrivateLan) ...[
+            ] else if (_lastResult != null &&
+                !noPrivateLan &&
+                !permissionBlocked &&
+                !permissionBridgeError) ...[
               Row(
                 children: [
                   Icon(
-                    _discoveredRouters.isNotEmpty
+                    hasStaleResults || networkChanged
+                        ? Icons.warning_amber_rounded
+                        : _discoveredRouters.isNotEmpty
                         ? Icons.check_circle_rounded
                         : Icons.info_outline_rounded,
                     size: 16,
-                    color: _discoveredRouters.isNotEmpty
+                    color: hasStaleResults || networkChanged
+                        ? colorScheme.error
+                        : _discoveredRouters.isNotEmpty
                         ? colorScheme.primary
                         : colorScheme.onSurfaceVariant,
                   ),
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      l10n?.discoverRoutersCompleteCount(
-                            _discoveredRouters.length,
-                          ) ??
-                          'Scan complete • ${_discoveredRouters.length} router(s) found',
+                      hasStaleResults
+                          ? (scanStatus == DiscoveryScanStatus.permissionRevoked
+                                ? 'Scan stopped: Local Network permission revoked (partial results may be stale)'
+                                : scanStatus ==
+                                      DiscoveryScanStatus.networkChanged
+                                ? 'Scan stopped: Active network changed (partial results may be stale)'
+                                : 'Scan interrupted • ${_discoveredRouters.length} partial router(s)')
+                          : networkChanged
+                          ? 'Active Wi-Fi or LAN changed during scan. Run a fresh scan.'
+                          : (l10n?.discoverRoutersCompleteCount(
+                                  _discoveredRouters.length,
+                                ) ??
+                                'Scan complete • ${_discoveredRouters.length} router(s) found'),
                       style: theme.textTheme.bodySmall?.copyWith(
                         fontWeight: FontWeight.w600,
-                        color: colorScheme.onSurfaceVariant,
+                        color: hasStaleResults || networkChanged
+                            ? colorScheme.error
+                            : colorScheme.onSurfaceVariant,
                       ),
                     ),
                   ),
@@ -256,9 +288,60 @@ class _RouterDiscoverySheetState extends State<RouterDiscoverySheet> {
               const SizedBox(height: 12),
             ],
 
-            // Discovered routers list or empty states
+            // Discovered routers list or empty/recovery states
             Flexible(
-              child: noPrivateLan
+              child: permissionBridgeError && _discoveredRouters.isEmpty
+                  ? SingleChildScrollView(
+                      child: _buildEmptyState(
+                        context,
+                        icon: Icons.warning_amber_rounded,
+                        title: 'Permission Status Unavailable',
+                        description:
+                            'Could not verify Android Local Network permission state with the system bridge. Retry the scan or restart the app.',
+                      ),
+                    )
+                  : permissionBlocked && _discoveredRouters.isEmpty
+                  ? SingleChildScrollView(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          _buildEmptyState(
+                            context,
+                            icon: Icons.gpp_bad_rounded,
+                            title:
+                                l10n?.localNetworkPermissionDeniedTitle ??
+                                'Local Network Access Denied',
+                            description:
+                                l10n?.localNetworkPermissionDeniedDesc ??
+                                'Local network access was denied or revoked. Allow Local Network access to discover routers on Wi-Fi or LAN.',
+                          ),
+                          const SizedBox(height: 12),
+                          FilledButton.tonalIcon(
+                            key: const ValueKey('discovery_grant_perm_btn'),
+                            onPressed: () async {
+                              final ok =
+                                  await LocalNetworkPermissionService.requestWithRationale(
+                                    context,
+                                  );
+                              if (ok && mounted) {
+                                unawaited(_startScan());
+                              }
+                            },
+                            icon: const Icon(Icons.security_rounded, size: 18),
+                            label: Text(
+                              _lastResult?.permissionStatus ==
+                                      LocalNetworkPermissionStatus
+                                          .deniedSettingsRequired
+                                  ? (l10n?.localNetworkPermissionBtnOpenSettings ??
+                                        'Open App Settings')
+                                  : (l10n?.actionRetry ?? 'Allow Access'),
+                            ),
+                          ),
+                        ],
+                      ),
+                    )
+                  : noPrivateLan
                   ? SingleChildScrollView(
                       child: _buildEmptyState(
                         context,
@@ -269,6 +352,16 @@ class _RouterDiscoverySheetState extends State<RouterDiscoverySheet> {
                         description:
                             l10n?.discoverRoutersNoLanDesc ??
                             'Connect to your router\'s Wi-Fi or local Ethernet network (private IPv4 subnet) to scan for routers.',
+                      ),
+                    )
+                  : networkChanged && _discoveredRouters.isEmpty
+                  ? SingleChildScrollView(
+                      child: _buildEmptyState(
+                        context,
+                        icon: Icons.wifi_find_rounded,
+                        title: 'Network Changed During Scan',
+                        description:
+                            'Your Wi-Fi or LAN interface changed while scanning. Tap Scan Again to probe the current subnet.',
                       ),
                     )
                   : _discoveredRouters.isEmpty && !_isScanning
@@ -284,14 +377,47 @@ class _RouterDiscoverySheetState extends State<RouterDiscoverySheet> {
                             'No devices responded as OpenWrt/LuCI on ports 80 or 443. You can still enter the router IP manually.',
                       ),
                     )
-                  : ListView.separated(
-                      shrinkWrap: true,
-                      itemCount: _discoveredRouters.length,
-                      separatorBuilder: (_, _) => const SizedBox(height: 8),
-                      itemBuilder: (context, index) {
-                        final router = _discoveredRouters[index];
-                        return _buildRouterTile(context, router);
-                      },
+                  : Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        if (permissionBlocked && hasStaleResults)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 10),
+                            child: OutlinedButton.icon(
+                              key: const ValueKey('discovery_grant_perm_btn'),
+                              onPressed: () async {
+                                final ok =
+                                    await LocalNetworkPermissionService.requestWithRationale(
+                                      context,
+                                    );
+                                if (ok && mounted) {
+                                  unawaited(_startScan());
+                                }
+                              },
+                              icon: const Icon(
+                                Icons.security_rounded,
+                                size: 18,
+                              ),
+                              label: Text(
+                                l10n?.localNetworkPermissionBtnOpenSettings ??
+                                    'Open App Settings',
+                              ),
+                            ),
+                          ),
+                        Flexible(
+                          child: ListView.separated(
+                            shrinkWrap: true,
+                            itemCount: _discoveredRouters.length,
+                            separatorBuilder: (_, _) =>
+                                const SizedBox(height: 8),
+                            itemBuilder: (context, index) {
+                              final router = _discoveredRouters[index];
+                              return _buildRouterTile(context, router);
+                            },
+                          ),
+                        ),
+                      ],
                     ),
             ),
 

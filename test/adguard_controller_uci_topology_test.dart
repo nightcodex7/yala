@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import 'dart:async';
-import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -221,7 +220,6 @@ class TrackingFakeLuciApiService implements IApiService {
     required String object,
     required String method,
     Map<String, dynamic>? params,
-    BuildContext? context,
   }) async {
     callLog.add(
       LuciCallRecord(
@@ -275,7 +273,6 @@ class TrackingFakeLuciApiService implements IApiService {
     bool useHttps, {
     required String serviceName,
     required String action,
-    BuildContext? context,
   }) async {
     return true;
   }

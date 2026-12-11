@@ -41,15 +41,12 @@ jobs:
       - name: Set Up Flutter
         uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
-          flutter-version: '3.47.1'
+          flutter-version: '3.50.2'
           channel: 'stable'
           cache: true
 
       - name: Install Dependencies
         run: flutter pub get
-
-      - name: Disable jni GNU build-id
-        run: sed -i -e 's/-Wl,/-Wl,--build-id=none,/' ${PUB_CACHE}/hosted/*/jni-*/src/CMakeLists.txt
 
       - name: Setup Keystore
         run: |
@@ -62,8 +59,56 @@ jobs:
       - name: Build Play Store AppBundle
         run: flutter build appbundle --release --flavor playstore --dart-define=FLAVOR=playstore --dart-define=OFFICIAL_BUILD=true
 
+      - name: Verify Release Manifest & R8 Mapping
+        run: |
+          sh scripts/verify_android_manifest.sh --manifest android/app/src/main/AndroidManifest.xml --expected-target 37
+          MERGED_MANIFEST=$(find build/app/intermediates/merged_manifest/playstoreRelease -maxdepth 3 -name AndroidManifest.xml | head -n 1)
+          test -n "$MERGED_MANIFEST"
+          sh scripts/verify_android_manifest.sh \
+            --manifest "$MERGED_MANIFEST" \
+            --expected-target 37 \
+            --pubspec pubspec.yaml \
+            --require-uses-sdk
+          if command -v bundletool >/dev/null 2>&1 || [ -n "${BUNDLETOOL_JAR:-}" ]; then
+            sh scripts/verify_android_manifest.sh \
+              --aab build/app/outputs/bundle/playstoreRelease/app-playstore-release.aab \
+              --expected-target 37 \
+              --pubspec pubspec.yaml
+          fi
+          test -s build/app/outputs/mapping/playstoreRelease/mapping.txt
+          python3 - <<'PY'
+          import sys
+          import zipfile
+          from pathlib import Path
+
+          aab = Path("build/app/outputs/bundle/playstoreRelease/app-playstore-release.aab")
+          meta_out = Path("build/ci-private-symbols/playstoreRelease/bundle-metadata")
+          meta_out.mkdir(parents=True, exist_ok=True)
+          with zipfile.ZipFile(aab) as zf:
+              names = set(zf.namelist())
+              if "base/manifest/AndroidManifest.xml" not in names:
+                  sys.exit("AAB missing base/manifest/AndroidManifest.xml")
+              for name in names:
+                  if name.startswith("BUNDLE-METADATA/") and not name.endswith("/"):
+                      dest = meta_out / name
+                      dest.parent.mkdir(parents=True, exist_ok=True)
+                      dest.write_bytes(zf.read(name))
+          PY
+
       - name: Upload Artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: PlayStore-Release-AAB
           path: build/app/outputs/bundle/playstoreRelease/app-playstore-release.aab
+
+      - name: Upload Private Mapping & Symbols
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: PlayStore-Mapping-And-Symbols
+          if-no-files-found: warn
+          path: |
+            build/app/outputs/mapping/playstoreRelease/**
+            build/app/outputs/native-debug-symbols/playstoreRelease/**
+            build/app/intermediates/merged_native_libs/playstoreRelease/**
+            build/ci-private-symbols/playstoreRelease/**

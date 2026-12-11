@@ -6,7 +6,6 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
-import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -67,17 +66,15 @@ class _ConntrackTestMockApiService extends MockApiService {
   Future<bool> checkNlbwmonInstalled(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async => nlbwmonInstalled;
+    bool useHttps,
+  ) async => nlbwmonInstalled;
 
   @override
   Future<List<String>> fetchNlbwmonPeriods(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async => nlbwmonInstalled ? const ['2026-11-01'] : const [];
+    bool useHttps,
+  ) async => nlbwmonInstalled ? const ['2026-11-01'] : const [];
 
   @override
   Future<NlbwmonReport?> fetchNlbwmonData(
@@ -86,16 +83,14 @@ class _ConntrackTestMockApiService extends MockApiService {
     bool useHttps, {
     String groupBy = 'mac',
     String? period,
-    BuildContext? context,
   }) async => customNlbwmonReport;
 
   @override
   Future<List<ConntrackFlow>?> fetchConntrackFlows(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     if (conntrackFetchDelay > Duration.zero) {
       await Future<void>.delayed(conntrackFetchDelay);
     }

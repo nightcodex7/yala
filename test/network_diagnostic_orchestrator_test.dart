@@ -30,7 +30,6 @@ class OrchestratorMockApiService extends MockApiService {
     required String object,
     required String method,
     Map<String, dynamic>? params,
-    dynamic context,
   }) async {
     if (failApi) {
       throw Exception('Connection refused');
@@ -42,7 +41,6 @@ class OrchestratorMockApiService extends MockApiService {
       object: object,
       method: method,
       params: params,
-      context: context,
     );
   }
 
@@ -55,7 +53,6 @@ class OrchestratorMockApiService extends MockApiService {
     int count = 3,
     int timeoutSec = 2,
     bool isIpv6 = false,
-    dynamic context,
   }) async {
     if (failPing) {
       return PingResult.failure(
@@ -71,7 +68,6 @@ class OrchestratorMockApiService extends MockApiService {
       count: count,
       timeoutSec: timeoutSec,
       isIpv6: isIpv6,
-      context: context,
     );
   }
 
@@ -82,7 +78,6 @@ class OrchestratorMockApiService extends MockApiService {
     bool useHttps, {
     required String host,
     String? server,
-    dynamic context,
   }) async {
     if (failDns) {
       return DnsLookupResult.failure(
@@ -96,7 +91,6 @@ class OrchestratorMockApiService extends MockApiService {
       useHttps,
       host: host,
       server: server,
-      context: context,
     );
   }
 }

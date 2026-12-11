@@ -6,9 +6,9 @@
         commonly use as default gateway addresses.
 
         Note: Android's network-security-config does NOT support subnet ranges or wildcards
-        for IP octets. Each known gateway pattern must be listed explicitly. The app also
-        sets android:usesCleartextTraffic="true" at the application level, which together
-        with this config ensures HTTP access to any LAN IP the user configures manually.
+        for IP octets. Listed common router gateway addresses are permitted for platform stacks,
+        while base-config denies public cleartext by default; custom LAN HTTP targets in Yala
+        use Dart sockets / IOHttpClientAdapter.
     -->
     <domain-config cleartextTrafficPermitted="true">
 

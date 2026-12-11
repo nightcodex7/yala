@@ -14,6 +14,7 @@ import 'package:yet_another_luci_app/modules/adguard_home/services/adguard_api_s
 import 'package:yet_another_luci_app/modules/adguard_home/services/mock_adguard_api_service.dart';
 import 'package:yet_another_luci_app/services/interfaces/api_service_interface.dart';
 import 'package:yet_another_luci_app/services/interfaces/auth_service_interface.dart';
+import 'package:yet_another_luci_app/services/local_network_permission_service.dart';
 import 'package:yet_another_luci_app/services/operation_queue.dart';
 import 'package:yet_another_luci_app/services/secure_storage_service.dart';
 import 'package:yet_another_luci_app/utils/logger.dart';
@@ -141,6 +142,7 @@ class AdGuardState {
       status == null &&
       lastSuccessfulRefresh == null &&
       (connectionStatus == AdGuardConnectionStatus.apiUnreachable ||
+          connectionStatus == AdGuardConnectionStatus.localNetworkDenied ||
           connectionStatus == AdGuardConnectionStatus.invalidEndpoint ||
           connectionStatus == AdGuardConnectionStatus.error);
 
@@ -339,6 +341,8 @@ class AdGuardController extends StateNotifier<AdGuardState>
   final IAuthService? _authServiceOverride;
   final SecureStorageService? _secureStorageOverride;
   final IConnectivityChecker? _connectivityCheckerOverride;
+  final Future<LocalNetworkTargetAccessResult> Function(String host)?
+  _localNetworkAccessGateOverride;
 
   IConnectivityChecker get _connectivityChecker =>
       _connectivityCheckerOverride ?? const DefaultConnectivityChecker();
@@ -443,12 +447,15 @@ class AdGuardController extends StateNotifier<AdGuardState>
     IAuthService? authServiceOverride,
     SecureStorageService? secureStorageOverride,
     IConnectivityChecker? connectivityCheckerOverride,
+    Future<LocalNetworkTargetAccessResult> Function(String host)?
+    localNetworkAccessGateOverride,
   }) : _apiServiceOverride = apiServiceOverride,
        _operationQueueOverride = operationQueueOverride,
        _luciApiServiceOverride = luciApiServiceOverride,
        _authServiceOverride = authServiceOverride,
        _secureStorageOverride = secureStorageOverride,
        _connectivityCheckerOverride = connectivityCheckerOverride,
+       _localNetworkAccessGateOverride = localNetworkAccessGateOverride,
        super(
          _sessionCache[initialProfile?.id ?? 'local_$routerId'] ??
              _sessionCache[routerId] ??
@@ -549,8 +556,19 @@ class AdGuardController extends StateNotifier<AdGuardState>
       port: port,
       useHttps: useHttps,
       secureStorageService: _secureStorage,
+      localNetworkAccessGate: _localNetworkAccessGateOverride,
     );
     return _cachedApiService!;
+  }
+
+  Future<bool> _canReachRouterMediaHost(String host) async {
+    final gate = _localNetworkAccessGateOverride;
+    final access = gate != null
+        ? await gate(host)
+        : await LocalNetworkPermissionService.evaluateDestinationAccessNoPrompt(
+            host: host,
+          );
+    return access.isAllowed;
   }
 
   // ── Profile Management ────────────────────────────────────────────────────
@@ -736,6 +754,7 @@ class AdGuardController extends StateNotifier<AdGuardState>
           host: host,
           port: port,
           useHttps: useHttps,
+          localNetworkAccessGate: _localNetworkAccessGateOverride,
         );
     AdGuardCredentials? creds;
     if (username != null && username.trim().isNotEmpty) {
@@ -825,12 +844,58 @@ class AdGuardController extends StateNotifier<AdGuardState>
     } else if (state == AppLifecycleState.resumed) {
       if (_isPausedForLifecycle) {
         _isPausedForLifecycle = false;
-        if (this.state.isPollingActive) {
+        if (this.state.connectionStatus ==
+            AdGuardConnectionStatus.localNetworkDenied) {
+          unawaited(_recheckAfterPermissionResume());
+        } else if (this.state.isPollingActive) {
           _consecutiveFailures = 0;
           refresh();
         }
       }
     }
+  }
+
+  Future<void> _recheckAfterPermissionResume() async {
+    if (_disposed || !mounted || _isReviewerMode) return;
+    final activeHost =
+        state.activeProfile?.host ?? _currentRouter?.ipAddress ?? '192.168.1.1';
+    final allowed = await _canReachRouterMediaHost(activeHost);
+    if (_disposed || !mounted || !allowed) return;
+    _consecutiveFailures = 0;
+    await refresh(forceProbe: true);
+    if (!_disposed &&
+        mounted &&
+        state.pollingInterval != AdGuardPollingInterval.manual &&
+        state.pollingInterval != AdGuardPollingInterval.off) {
+      startPolling();
+    }
+  }
+
+  /// Foreground user recovery for Local Network permission denial on AdGuard endpoints.
+  Future<bool> grantLocalNetworkPermissionAndRefresh(
+    BuildContext context,
+  ) async {
+    if (_disposed || !mounted) return false;
+    final activeHost =
+        state.activeProfile?.host ?? _currentRouter?.ipAddress ?? '192.168.1.1';
+    final access =
+        await LocalNetworkPermissionService.ensureForegroundAccessForTarget(
+          host: activeHost,
+          context: context,
+          allowPrompt: true,
+        );
+    if (!access.isAllowed || _disposed || !mounted) {
+      return false;
+    }
+    _consecutiveFailures = 0;
+    await refresh(forceProbe: true);
+    if (!_disposed &&
+        mounted &&
+        state.pollingInterval != AdGuardPollingInterval.manual &&
+        state.pollingInterval != AdGuardPollingInterval.off) {
+      startPolling();
+    }
+    return true;
   }
 
   Future<bool> _checkConnectivity() async {
@@ -1088,6 +1153,26 @@ class AdGuardController extends StateNotifier<AdGuardState>
           ),
         );
         _scheduleNextPoll(calculateNextPollDelay());
+        return;
+      }
+
+      // Handle Local Network Permission Denied (Android 17+)
+      if (statusResult.error?.type == AdGuardApiErrorType.localNetworkDenied) {
+        stopPolling();
+        final unreachTop = buildUnreachableTopology();
+        state = state.copyWith(
+          isLoading: false,
+          isRefreshing: false,
+          connectionStatus: AdGuardConnectionStatus.localNetworkDenied,
+          statusError:
+              statusResult.error?.message ??
+              'Local network permission is required to communicate with AdGuard Home.',
+          topology: unreachTop,
+          capabilities: state.capabilities.copyWith(
+            isApiReachable: false,
+            topology: unreachTop,
+          ),
+        );
         return;
       }
 
@@ -2069,6 +2154,7 @@ class AdGuardController extends StateNotifier<AdGuardState>
     final router = _currentRouter;
     final sysauth = _authServiceOverride?.sysauth ?? _sysauth ?? '';
     if (api == null || router == null) return null;
+    if (!await _canReachRouterMediaHost(router.ipAddress)) return null;
     final res = await api.call(
       router.ipAddress,
       sysauth,
@@ -2099,6 +2185,7 @@ class AdGuardController extends StateNotifier<AdGuardState>
     final router = _currentRouter;
     final sysauth = _authServiceOverride?.sysauth ?? _sysauth ?? '';
     if (api == null || router == null) return null;
+    if (!await _canReachRouterMediaHost(router.ipAddress)) return null;
 
     try {
       final rcRes = await api.call(
@@ -2144,6 +2231,7 @@ class AdGuardController extends StateNotifier<AdGuardState>
     final router = _currentRouter;
     final sysauth = _authServiceOverride?.sysauth ?? _sysauth ?? '';
     if (api == null || router == null) return null;
+    if (!await _canReachRouterMediaHost(router.ipAddress)) return null;
 
     dynamic dhcpRaw;
     dynamic firewallRaw;

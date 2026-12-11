@@ -6,7 +6,6 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:google_fonts/google_fonts.dart';
 import 'package:yet_another_luci_app/design/luci_design_system.dart';
 import 'package:yet_another_luci_app/utils/os_platform_integration.dart';
 import 'package:yet_another_luci_app/widgets/luci_app_bar.dart';
@@ -706,7 +705,7 @@ class _DiagnosticsScreenState extends ConsumerState<DiagnosticsScreen>
                     children: [
                       Text(
                         'icmp_seq=${r.seq}',
-                        style: GoogleFonts.geistMono(
+                        style: LuciTypography.monoStyle(
                           fontSize: 12,
                           color: theme.colorScheme.onSurfaceVariant,
                         ),
@@ -715,7 +714,7 @@ class _DiagnosticsScreenState extends ConsumerState<DiagnosticsScreen>
                       if (r.ttl != null)
                         Text(
                           'ttl=${r.ttl}',
-                          style: GoogleFonts.geistMono(
+                          style: LuciTypography.monoStyle(
                             fontSize: 12,
                             color: theme.colorScheme.onSurfaceVariant,
                           ),
@@ -723,7 +722,7 @@ class _DiagnosticsScreenState extends ConsumerState<DiagnosticsScreen>
                       const Spacer(),
                       Text(
                         '${r.timeMs.toStringAsFixed(2)} ms',
-                        style: GoogleFonts.geistMono(
+                        style: LuciTypography.monoStyle(
                           fontSize: 12,
                           fontWeight: FontWeight.bold,
                           color: theme.colorScheme.primary,
@@ -970,7 +969,7 @@ class _DiagnosticsScreenState extends ConsumerState<DiagnosticsScreen>
                                   ? (l10n?.diagRequestTimedOut ??
                                         '* * * Request Timed Out')
                                   : hop.displayAddress,
-                              style: GoogleFonts.geistMono(
+                              style: LuciTypography.monoStyle(
                                 fontSize: 13,
                                 fontWeight: FontWeight.bold,
                                 color: isTimeout
@@ -994,7 +993,7 @@ class _DiagnosticsScreenState extends ConsumerState<DiagnosticsScreen>
                       if (!isTimeout && avg != null)
                         Text(
                           '${avg.toStringAsFixed(1)} ms',
-                          style: GoogleFonts.geistMono(
+                          style: LuciTypography.monoStyle(
                             fontSize: 12,
                             fontWeight: FontWeight.bold,
                             color: latencyColor,
@@ -1294,7 +1293,10 @@ class _DiagnosticsScreenState extends ConsumerState<DiagnosticsScreen>
                     avatar: const Icon(Icons.public, size: 14),
                     label: Text(
                       ip,
-                      style: GoogleFonts.geistMono(fontWeight: FontWeight.w600),
+                      style: LuciTypography.monoStyle(
+                        fontSize: null,
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
                     onPressed: () {
                       Clipboard.setData(ClipboardData(text: ip));
@@ -1321,7 +1323,10 @@ class _DiagnosticsScreenState extends ConsumerState<DiagnosticsScreen>
                     avatar: const Icon(Icons.language, size: 14),
                     label: Text(
                       ip,
-                      style: GoogleFonts.geistMono(fontWeight: FontWeight.w600),
+                      style: LuciTypography.monoStyle(
+                        fontSize: null,
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
                     onPressed: () {
                       Clipboard.setData(ClipboardData(text: ip));
@@ -1343,7 +1348,8 @@ class _DiagnosticsScreenState extends ConsumerState<DiagnosticsScreen>
               ...dns.cnames.map(
                 (c) => Text(
                   '• $c',
-                  style: GoogleFonts.geistMono(
+                  style: LuciTypography.monoStyle(
+                    fontSize: null,
                     color: theme.colorScheme.onSurfaceVariant,
                   ),
                 ),
@@ -1740,7 +1746,7 @@ class _DiagnosticsScreenState extends ConsumerState<DiagnosticsScreen>
                 Text(
                   l10n?.diagActiveConnectionsCount(conntrack.count) ??
                       '${conntrack.count} active connections',
-                  style: GoogleFonts.geistMono(
+                  style: LuciTypography.monoStyle(
                     fontWeight: FontWeight.bold,
                     fontSize: 13,
                   ),
@@ -2001,11 +2007,11 @@ class _DiagnosticsScreenState extends ConsumerState<DiagnosticsScreen>
                       child: _isReportSelectable
                           ? SelectableText(
                               report.generateMarkdown(redact: redact),
-                              style: GoogleFonts.geistMono(fontSize: 11),
+                              style: LuciTypography.monoStyle(fontSize: 11),
                             )
                           : Text(
                               report.generateMarkdown(redact: redact),
-                              style: GoogleFonts.geistMono(fontSize: 11),
+                              style: LuciTypography.monoStyle(fontSize: 11),
                             ),
                     ),
                   ],
@@ -2146,7 +2152,7 @@ class _DiagnosticsScreenState extends ConsumerState<DiagnosticsScreen>
           ),
           child: Text(
             rawText,
-            style: GoogleFonts.geistMono(
+            style: LuciTypography.monoStyle(
               color: Colors.greenAccent,
               fontSize: 11,
             ),

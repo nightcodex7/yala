@@ -21,6 +21,8 @@ class RouteEntry {
     this.isDefault = false,
   });
 
+  static final RegExp _whitespaceRegex = RegExp(r'\s+');
+
   /// Parses output lines from `ip -4 route show table all` or `ip route show`.
   static List<RouteEntry> parseList(String raw) {
     final list = <RouteEntry>[];
@@ -30,7 +32,7 @@ class RouteEntry {
       final trimmed = line.trim();
       if (trimmed.isEmpty) continue;
 
-      final tokens = trimmed.split(RegExp(r'\s+'));
+      final tokens = trimmed.split(_whitespaceRegex);
       if (tokens.isEmpty) continue;
 
       final dest = tokens[0];
@@ -101,6 +103,8 @@ class NeighborEntry {
     required this.state,
   });
 
+  static final RegExp _whitespaceRegex = RegExp(r'\s+');
+
   /// Parses lines from `ip -4 neigh show`.
   static List<NeighborEntry> parseList(String raw) {
     final list = <NeighborEntry>[];
@@ -110,7 +114,7 @@ class NeighborEntry {
       final trimmed = line.trim();
       if (trimmed.isEmpty) continue;
 
-      final tokens = trimmed.split(RegExp(r'\s+'));
+      final tokens = trimmed.split(_whitespaceRegex);
       if (tokens.isEmpty) continue;
 
       final ip = tokens[0];

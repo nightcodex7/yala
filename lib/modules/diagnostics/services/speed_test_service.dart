@@ -498,13 +498,13 @@ class SpeedTestService implements ISpeedTestService {
     _isCancelled = false;
     _isAclPermissionDenied = false;
 
-    // Check if capabilities indicate restricted rpcd execution permissions
+    // Check if capabilities indicate restricted rpcd /bin/sh execution permissions
     if (capabilities != null &&
         !capabilities.probeFailed &&
         ((capabilities.filePermissions.isNotEmpty &&
-                !capabilities.canExecCommand('/bin/sh') &&
-                !capabilities.canExecCommand('/usr/bin/curl')) ||
-            !capabilities.hasFileExec)) {
+                !capabilities.canExecCommand('/bin/sh')) ||
+            !capabilities.hasFileExec ||
+            !capabilities.hasShellExec)) {
       _isAclPermissionDenied = true;
     }
 

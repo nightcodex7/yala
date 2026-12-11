@@ -2,7 +2,6 @@
 // Copyright (C) 2025-2026 cogwheel0
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:yet_another_luci_app/services/api_service.dart';
 import 'package:yet_another_luci_app/services/mock_api_service.dart';
@@ -383,7 +382,6 @@ class _TestableRealApiService extends RealApiService {
     String sysauth,
     bool useHttps, {
     String? pattern,
-    BuildContext? context,
   }) async {
     return mockObjects;
   }
@@ -396,7 +394,6 @@ class _TestableRealApiService extends RealApiService {
     required String object,
     required String method,
     Map<String, dynamic>? params,
-    BuildContext? context,
     bool isRetry = false,
   }) async {
     return onCall(object, method, params);

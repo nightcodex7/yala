@@ -4,13 +4,11 @@
 
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
-import 'package:google_fonts/google_fonts.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:fl_chart/fl_chart.dart';
 import 'package:yet_another_luci_app/state/app_state.dart';
 import 'package:yet_another_luci_app/main.dart';
 import 'package:yet_another_luci_app/widgets/luci_app_bar.dart';
-import 'package:yet_another_luci_app/models/router.dart' as model;
 import 'package:yet_another_luci_app/modules/core/luci_module_registry.dart';
 import 'package:yet_another_luci_app/modules/wireless_management/models/wireless_info.dart';
 import 'package:yet_another_luci_app/utils/logger.dart';
@@ -19,6 +17,7 @@ import 'package:yet_another_luci_app/design/luci_design_system.dart';
 import 'package:yet_another_luci_app/models/client.dart';
 import 'package:yet_another_luci_app/widgets/luci_toast.dart';
 import 'package:yet_another_luci_app/widgets/luci_loading_states.dart';
+import 'package:yet_another_luci_app/widgets/luci_refresh_components.dart';
 import 'package:yet_another_luci_app/modules/system_monitoring/models/system_metrics.dart';
 import 'package:yet_another_luci_app/modules/system_monitoring/models/router_temperature.dart';
 import 'package:yet_another_luci_app/modules/system_monitoring/screens/system_monitoring_screen.dart';
@@ -29,6 +28,9 @@ import 'package:yet_another_luci_app/modules/vpn_connectivity/screens/vpn_connec
 import 'package:yet_another_luci_app/screens/manage_routers_screen.dart';
 import 'package:yet_another_luci_app/widgets/rpc_permissions_dialog.dart';
 import 'package:yet_another_luci_app/l10n/app_localizations.dart';
+import 'package:yet_another_luci_app/services/router_service.dart';
+import 'package:yet_another_luci_app/widgets/biometric_gate_helper.dart';
+import 'package:yet_another_luci_app/widgets/logout_dialog_helper.dart';
 
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -106,33 +108,79 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     super.dispose();
   }
 
-  ({Color background, Color foreground}) _channelColors(String channel) {
+  ({Color background, Color foreground}) _channelColors(
+    BuildContext context,
+    String channel,
+  ) {
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final tokens = theme.extension<LuciAppearanceTokens>();
     switch (channel) {
       case 'snapshot':
-        return (
-          background: Colors.orange.withValues(alpha: 0.15),
-          foreground: Colors.orange.shade800,
-        );
+        return isDark
+            ? (
+                background: const Color(0xFF3E2208),
+                foreground: const Color(0xFFFDBA74),
+              )
+            : (
+                background: const Color(0xFFFFEDD5),
+                foreground: const Color(0xFF9A3412),
+              );
       case 'beta':
-        return (
-          background: Colors.blue.withValues(alpha: 0.15),
-          foreground: Colors.blue.shade800,
-        );
+        return tokens?.isEnhancedPath == true
+            ? (
+                background: tokens!.info.background,
+                foreground: tokens.info.foreground,
+              )
+            : (isDark
+                  ? (
+                      background: const Color(0xFF0C2A3E),
+                      foreground: const Color(0xFF93C5FD),
+                    )
+                  : (
+                      background: const Color(0xFFDBEAFE),
+                      foreground: const Color(0xFF1E40AF),
+                    ));
       case 'rc':
-        return (
-          background: Colors.purple.withValues(alpha: 0.15),
-          foreground: Colors.purple.shade800,
-        );
+        return isDark
+            ? (
+                background: const Color(0xFF2D163E),
+                foreground: const Color(0xFFE9D5FF),
+              )
+            : (
+                background: const Color(0xFFF3E8FF),
+                foreground: const Color(0xFF6B21A8),
+              );
       case 'testing':
-        return (
-          background: Colors.amber.withValues(alpha: 0.18),
-          foreground: Colors.amber.shade900,
-        );
+        return tokens?.isEnhancedPath == true
+            ? (
+                background: tokens!.warning.background,
+                foreground: tokens.warning.foreground,
+              )
+            : (isDark
+                  ? (
+                      background: const Color(0xFF3E2B0A),
+                      foreground: const Color(0xFFFDE68A),
+                    )
+                  : (
+                      background: const Color(0xFFFEF3C7),
+                      foreground: const Color(0xFF78350F),
+                    ));
       default:
-        return (
-          background: Colors.green.withValues(alpha: 0.15),
-          foreground: Colors.green.shade800,
-        );
+        return tokens?.isEnhancedPath == true
+            ? (
+                background: tokens!.success.background,
+                foreground: tokens.success.foreground,
+              )
+            : (isDark
+                  ? (
+                      background: const Color(0xFF0E2A1A),
+                      foreground: const Color(0xFF86EFAC),
+                    )
+                  : (
+                      background: const Color(0xFFDCFCE7),
+                      foreground: const Color(0xFF166534),
+                    ));
     }
   }
 
@@ -156,7 +204,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
         ? releaseInfo.version
         : (release?['version']?.toString() ?? 'N/A');
     final channelLabel = releaseInfo.channel.toUpperCase();
-    final channelColors = _channelColors(releaseInfo.channel);
+    final channelColors = _channelColors(context, releaseInfo.channel);
 
     final labelStyle = Theme.of(context).textTheme.bodySmall?.copyWith(
       color: Theme.of(context).colorScheme.onSurface,
@@ -316,14 +364,14 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     return titleRow;
   }
 
-  void _showRouterSwitchModal(BuildContext context, AppState appState) {
-    final theme = Theme.of(context);
-    final l10n = AppLocalizations.of(context);
+  void _showRouterSwitchModal(BuildContext hostContext, AppState appState) {
+    final theme = Theme.of(hostContext);
+    final l10n = AppLocalizations.of(hostContext);
     final colorScheme = theme.colorScheme;
     final selectedRouterId = appState.selectedRouter?.id;
 
     showModalBottomSheet<void>(
-      context: context,
+      context: hostContext,
       isScrollControlled: true,
       useSafeArea: true,
       builder: (bottomSheetContext) {
@@ -355,7 +403,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                       label: Text(l10n?.btnManage ?? 'Manage'),
                       onPressed: () {
                         Navigator.pop(bottomSheetContext);
-                        Navigator.of(context).push(
+                        if (!hostContext.mounted) return;
+                        Navigator.of(hostContext).push(
                           MaterialPageRoute(
                             builder: (context) => const ManageRoutersScreen(),
                           ),
@@ -369,11 +418,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
               Flexible(
                 child: ListView.builder(
                   shrinkWrap: true,
-                  physics: const ClampingScrollPhysics(
-                    parent: AlwaysScrollableScrollPhysics(),
-                  ),
+                  physics: const AlwaysScrollableScrollPhysics(),
                   itemCount: appState.routers.length,
-                  itemBuilder: (context, index) {
+                  itemBuilder: (itemContext, index) {
                     final r = appState.routers[index];
                     final isSelected = r.id == selectedRouterId;
                     final displayName = (r.name != null && r.name!.isNotEmpty)
@@ -435,11 +482,25 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                               ),
                             )
                           : null,
-                      onTap: () {
+                      onTap: () async {
                         Navigator.pop(bottomSheetContext);
-                        if (!isSelected) {
-                          appState.selectRouter(r.id, context: context);
+                        if (isSelected || !hostContext.mounted) return;
+                        if (appState
+                                .biometricPreferences
+                                .requireForProfileSwitch &&
+                            !RouterService.isMockRouter(r)) {
+                          final promptL10n = AppLocalizations.of(hostContext);
+                          final gate = await BiometricGateHelper.verify(
+                            hostContext,
+                            appState: appState,
+                            localizedReason:
+                                promptL10n?.biometricPromptReasonSwitch ??
+                                'Authenticate to switch router profile',
+                          );
+                          if (!hostContext.mounted || !gate.isVerified) return;
                         }
+                        if (!hostContext.mounted) return;
+                        await appState.selectRouter(r.id, context: hostContext);
                       },
                     );
                   },
@@ -747,114 +808,117 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                                 '$rxLabel: ${_formatSpeed(effectiveRxRate)}, '
                                 '$txLabel: ${_formatSpeed(effectiveTxRate)}',
                             excludeSemantics: true,
-                            child: LineChart(
-                              key: ValueKey(
-                                'chart_${appState.selectedRouter?.id}',
-                              ),
-                              LineChartData(
-                                minX: 0,
-                                maxX: 49,
-                                minY: 0,
-                                maxY: chartMaxY,
-                                gridData: FlGridData(
-                                  show: true,
-                                  drawVerticalLine: false,
-                                  horizontalInterval: chartInterval > 0
-                                      ? chartInterval
-                                      : 1.0,
-                                  getDrawingHorizontalLine: (val) => FlLine(
-                                    color: colorScheme.outlineVariant
-                                        .withValues(alpha: 0.2),
-                                    strokeWidth: 1,
-                                  ),
+                            child: RepaintBoundary(
+                              child: LineChart(
+                                key: ValueKey(
+                                  'chart_${appState.selectedRouter?.id}',
                                 ),
-                                titlesData: FlTitlesData(
-                                  show: true,
-                                  topTitles: const AxisTitles(
-                                    sideTitles: SideTitles(showTitles: false),
+                                LineChartData(
+                                  minX: 0,
+                                  maxX: 49,
+                                  minY: 0,
+                                  maxY: chartMaxY,
+                                  gridData: FlGridData(
+                                    show: true,
+                                    drawVerticalLine: false,
+                                    horizontalInterval: chartInterval > 0
+                                        ? chartInterval
+                                        : 1.0,
+                                    getDrawingHorizontalLine: (val) => FlLine(
+                                      color: colorScheme.outlineVariant
+                                          .withValues(alpha: 0.2),
+                                      strokeWidth: 1,
+                                    ),
                                   ),
-                                  rightTitles: const AxisTitles(
-                                    sideTitles: SideTitles(showTitles: false),
-                                  ),
-                                  bottomTitles: const AxisTitles(
-                                    sideTitles: SideTitles(showTitles: false),
-                                  ),
-                                  leftTitles: AxisTitles(
-                                    sideTitles: SideTitles(
-                                      showTitles: true,
-                                      reservedSize: yAxisReservedSize,
-                                      interval: chartInterval > 0
-                                          ? chartInterval
-                                          : 1.0,
-                                      getTitlesWidget: (value, meta) {
-                                        if (value < -0.001 ||
-                                            value >= chartMaxY * 0.95) {
-                                          return const SizedBox.shrink();
-                                        }
-                                        return SideTitleWidget(
-                                          meta: meta,
-                                          space: 6,
-                                          fitInside:
-                                              SideTitleFitInsideData.fromTitleMeta(
-                                                meta,
-                                              ),
-                                          child: Text(
-                                            _formatSpeedCompact(value),
-                                            style: theme.textTheme.labelSmall
-                                                ?.copyWith(
-                                                  color: colorScheme
-                                                      .onSurfaceVariant,
-                                                  fontWeight: FontWeight.w600,
+                                  titlesData: FlTitlesData(
+                                    show: true,
+                                    topTitles: const AxisTitles(
+                                      sideTitles: SideTitles(showTitles: false),
+                                    ),
+                                    rightTitles: const AxisTitles(
+                                      sideTitles: SideTitles(showTitles: false),
+                                    ),
+                                    bottomTitles: const AxisTitles(
+                                      sideTitles: SideTitles(showTitles: false),
+                                    ),
+                                    leftTitles: AxisTitles(
+                                      sideTitles: SideTitles(
+                                        showTitles: true,
+                                        reservedSize: yAxisReservedSize,
+                                        interval: chartInterval > 0
+                                            ? chartInterval
+                                            : 1.0,
+                                        getTitlesWidget: (value, meta) {
+                                          if (value < -0.001 ||
+                                              value >= chartMaxY * 0.95) {
+                                            return const SizedBox.shrink();
+                                          }
+                                          return SideTitleWidget(
+                                            meta: meta,
+                                            space: 6,
+                                            fitInside:
+                                                SideTitleFitInsideData.fromTitleMeta(
+                                                  meta,
                                                 ),
-                                            textAlign: TextAlign.right,
-                                          ),
-                                        );
-                                      },
-                                    ),
-                                  ),
-                                ),
-                                borderData: FlBorderData(show: false),
-                                lineTouchData: LineTouchData(
-                                  touchTooltipData: LineTouchTooltipData(
-                                    fitInsideVertically: true,
-                                    getTooltipColor: (LineBarSpot spot) =>
-                                        colorScheme.inverseSurface,
-                                    tooltipBorderRadius: BorderRadius.circular(
-                                      8,
-                                    ),
-                                    tooltipPadding: const EdgeInsets.symmetric(
-                                      horizontal: 12,
-                                      vertical: 8,
-                                    ),
-                                    getTooltipItems:
-                                        (List<LineBarSpot> touchedSpots) {
-                                          return touchedSpots.map((barSpot) {
-                                            final isRx = barSpot.barIndex == 0;
-                                            return LineTooltipItem(
-                                              '${isRx ? "RX" : "TX"}: ${_formatSpeed(barSpot.y)}',
-                                              TextStyle(
-                                                color: colorScheme
-                                                    .onInverseSurface,
-                                                fontWeight: FontWeight.w900,
-                                              ),
-                                              textAlign: TextAlign.left,
-                                            );
-                                          }).toList();
+                                            child: Text(
+                                              _formatSpeedCompact(value),
+                                              style: theme.textTheme.labelSmall
+                                                  ?.copyWith(
+                                                    color: colorScheme
+                                                        .onSurfaceVariant,
+                                                    fontWeight: FontWeight.w600,
+                                                  ),
+                                              textAlign: TextAlign.right,
+                                            ),
+                                          );
                                         },
+                                      ),
+                                    ),
                                   ),
+                                  borderData: FlBorderData(show: false),
+                                  lineTouchData: LineTouchData(
+                                    touchTooltipData: LineTouchTooltipData(
+                                      fitInsideVertically: true,
+                                      getTooltipColor: (LineBarSpot spot) =>
+                                          colorScheme.inverseSurface,
+                                      tooltipBorderRadius:
+                                          BorderRadius.circular(8),
+                                      tooltipPadding:
+                                          const EdgeInsets.symmetric(
+                                            horizontal: 12,
+                                            vertical: 8,
+                                          ),
+                                      getTooltipItems:
+                                          (List<LineBarSpot> touchedSpots) {
+                                            return touchedSpots.map((barSpot) {
+                                              final isRx =
+                                                  barSpot.barIndex == 0;
+                                              return LineTooltipItem(
+                                                '${isRx ? "RX" : "TX"}: ${_formatSpeed(barSpot.y)}',
+                                                TextStyle(
+                                                  color: colorScheme
+                                                      .onInverseSurface,
+                                                  fontWeight: FontWeight.w900,
+                                                ),
+                                                textAlign: TextAlign.left,
+                                              );
+                                            }).toList();
+                                          },
+                                    ),
+                                  ),
+                                  lineBarsData: [
+                                    _buildLineChartBarData(rxHistory, [
+                                      rxColor,
+                                      rxColor,
+                                    ], isRx: true),
+                                    _buildLineChartBarData(txHistory, [
+                                      txColor,
+                                      txColor,
+                                    ], isRx: false),
+                                  ],
                                 ),
-                                lineBarsData: [
-                                  _buildLineChartBarData(rxHistory, [
-                                    rxColor,
-                                    rxColor,
-                                  ], isRx: true),
-                                  _buildLineChartBarData(txHistory, [
-                                    txColor,
-                                    txColor,
-                                  ], isRx: false),
-                                ],
+                                duration: Duration.zero,
                               ),
-                              duration: Duration.zero,
                             ),
                           ),
                         )
@@ -1725,12 +1789,13 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     List<WirelessStation> stations,
     AppState appState,
   ) {
+    final hostContext = mounted ? this.context : context;
     showModalBottomSheet(
-      context: context,
+      context: hostContext,
       isScrollControlled: true,
       useSafeArea: true,
-      builder: (context) {
-        final l10n = AppLocalizations.of(context);
+      builder: (sheetContext) {
+        final l10n = AppLocalizations.of(sheetContext);
         final leasesRaw = appState.dashboardData?['dhcpLeases'];
         final leases = <String, Map<String, dynamic>>{};
         if (leasesRaw is Map<String, dynamic>) {
@@ -1752,7 +1817,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
         return Container(
           padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
           constraints: BoxConstraints(
-            maxHeight: MediaQuery.of(context).size.height * 0.75,
+            maxHeight: MediaQuery.of(sheetContext).size.height * 0.75,
           ),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -1762,7 +1827,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                 children: [
                   Icon(
                     Icons.wifi_tethering,
-                    color: Theme.of(context).colorScheme.primary,
+                    color: Theme.of(sheetContext).colorScheme.primary,
                   ),
                   const SizedBox(width: 10),
                   Expanded(
@@ -1771,15 +1836,15 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                       children: [
                         Text(
                           ssid,
-                          style: Theme.of(context).textTheme.titleMedium
+                          style: Theme.of(sheetContext).textTheme.titleMedium
                               ?.copyWith(fontWeight: FontWeight.bold),
                         ),
                         Text(
                           '$radioName • $bandLabel • Channel $channel',
-                          style: Theme.of(context).textTheme.bodySmall
+                          style: Theme.of(sheetContext).textTheme.bodySmall
                               ?.copyWith(
                                 color: Theme.of(
-                                  context,
+                                  sheetContext,
                                 ).colorScheme.onSurfaceVariant,
                               ),
                         ),
@@ -1792,10 +1857,12 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                           '${stations.length} connected',
                     ),
                     backgroundColor: Theme.of(
-                      context,
+                      sheetContext,
                     ).colorScheme.primaryContainer,
                     labelStyle: TextStyle(
-                      color: Theme.of(context).colorScheme.onPrimaryContainer,
+                      color: Theme.of(
+                        sheetContext,
+                      ).colorScheme.onPrimaryContainer,
                       fontWeight: FontWeight.bold,
                       fontSize: 11,
                     ),
@@ -1833,9 +1900,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                   child: ListView.separated(
                     shrinkWrap: true,
                     itemCount: stations.length,
-                    separatorBuilder: (context, index) =>
+                    separatorBuilder: (separatorContext, index) =>
                         const Divider(height: 1),
-                    itemBuilder: (context, index) {
+                    itemBuilder: (itemContext, index) {
                       final st = stations[index];
                       final normMac = st.macAddress.toUpperCase();
                       final lease = leases[normMac];
@@ -1852,11 +1919,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                         contentPadding: EdgeInsets.zero,
                         leading: CircleAvatar(
                           backgroundColor: Theme.of(
-                            context,
+                            itemContext,
                           ).colorScheme.primary.withValues(alpha: 0.15),
                           child: Icon(
                             Icons.devices,
-                            color: Theme.of(context).colorScheme.primary,
+                            color: Theme.of(itemContext).colorScheme.primary,
                             size: 20,
                           ),
                         ),
@@ -1885,16 +1952,22 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                                     color:
                                         st.signalDbm != null &&
                                             st.signalDbm! > -65
-                                        ? LuciStatusColors.connected
-                                        : Colors.orange,
+                                        ? LuciStatusColors.successText(
+                                            sheetContext,
+                                          )
+                                        : LuciStatusColors.warningText(
+                                            sheetContext,
+                                          ),
                                     fontSize: 12,
                                   ),
                                 ),
                                 Text(
                                   st.signalQualityLabel,
-                                  style: const TextStyle(
+                                  style: TextStyle(
                                     fontSize: 10,
-                                    color: Colors.grey,
+                                    color: Theme.of(
+                                      sheetContext,
+                                    ).colorScheme.onSurfaceVariant,
                                   ),
                                 ),
                               ],
@@ -1903,36 +1976,68 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                               tooltip: '',
                               icon: const Icon(Icons.more_vert, size: 20),
                               onSelected: (val) async {
-                                Navigator.pop(context);
+                                Navigator.pop(sheetContext);
                                 final actionKey =
                                     'pause_internet_${st.macAddress}';
                                 final isPaused = appState.isInternetPaused(
                                   st.macAddress,
                                 );
                                 if (val == 'pause') {
-                                  context.showToastLoading(
+                                  LuciToastManager.safeShowLoading(
+                                    hostContext.mounted ? hostContext : null,
                                     '${!isPaused ? "Pausing" : "Resuming"} internet access...',
                                     subtitle: 'Target: $hostname',
                                     actionKey: actionKey,
                                   );
-                                  final res = await appState
-                                      .pauseClientInternet(
-                                        st.macAddress,
-                                        pause: !isPaused,
-                                        context: context,
-                                      );
-                                  if (context.mounted) {
+                                  bool res = false;
+                                  try {
+                                    res = await appState.pauseClientInternet(
+                                      st.macAddress,
+                                      pause: !isPaused,
+                                      context: hostContext.mounted
+                                          ? hostContext
+                                          : null,
+                                    );
+                                  } catch (e) {
+                                    LuciToastManager.dismissAllLoading();
+                                    LuciToastManager.safeShowError(
+                                      hostContext.mounted ? hostContext : null,
+                                      'Failed to update internet access for $hostname.',
+                                      subtitle:
+                                          LuciToastManager.parseErrorReason(e),
+                                      actionKey: actionKey,
+                                    );
+                                    return;
+                                  }
+                                  if (!hostContext.mounted) {
+                                    LuciToastManager.dismissAllLoading();
                                     if (res) {
-                                      context.showToastSuccess(
+                                      LuciToastManager.safeShowSuccess(
+                                        null,
                                         'Internet ${!isPaused ? "paused" : "restored"} for $hostname.',
                                         actionKey: actionKey,
                                       );
                                     } else {
-                                      context.showToastError(
+                                      LuciToastManager.safeShowError(
+                                        null,
                                         'Failed to update internet access for $hostname.',
                                         actionKey: actionKey,
                                       );
                                     }
+                                    return;
+                                  }
+                                  if (res) {
+                                    LuciToastManager.safeShowSuccess(
+                                      hostContext,
+                                      'Internet ${!isPaused ? "paused" : "restored"} for $hostname.',
+                                      actionKey: actionKey,
+                                    );
+                                  } else {
+                                    LuciToastManager.safeShowError(
+                                      hostContext,
+                                      'Failed to update internet access for $hostname.',
+                                      actionKey: actionKey,
+                                    );
                                   }
                                 }
                               },
@@ -1950,8 +2055,12 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                                               ? Icons.play_circle_outline
                                               : Icons.pause_circle_outline,
                                           color: isPaused
-                                              ? LuciStatusColors.connected
-                                              : Colors.orange,
+                                              ? LuciStatusColors.successText(
+                                                  sheetContext,
+                                                )
+                                              : LuciStatusColors.warningText(
+                                                  sheetContext,
+                                                ),
                                           size: 18,
                                         ),
                                         const SizedBox(width: 8),
@@ -2467,7 +2576,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                       Expanded(
                         child: Text(
                           displayIp,
-                          style: GoogleFonts.geistMono(
+                          style: LuciTypography.monoStyle(
+                            fontSize: null,
                             fontWeight: FontWeight.w600,
                           ),
                           softWrap: true,
@@ -2642,10 +2752,113 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     );
   }
 
+  Widget _buildReactiveTitle(String title) {
+    return Consumer(
+      builder: (context, ref, _) {
+        ref.watch(appStateProvider.select((s) => s.connectionStatus));
+        ref.watch(appStateProvider.select((s) => s.routers.length));
+        return _buildTitleWithTimestamp(title, ref.read(appStateProvider));
+      },
+    );
+  }
+
+  Widget _buildReactiveRealtimeThroughputCard({
+    required bool showHeaderInCard,
+    required bool isWide,
+  }) {
+    return RepaintBoundary(
+      child: Consumer(
+        builder: (context, ref, _) {
+          ref.watch(
+            appStateProvider.select(
+              (s) => (
+                s.currentRxRate,
+                s.currentTxRate,
+                s.rxHistory.length,
+                s.txHistory.length,
+                s.rxHistory.isEmpty ? 0.0 : s.rxHistory.last,
+                s.txHistory.isEmpty ? 0.0 : s.txHistory.last,
+                s.selectedRouter?.id,
+                s.isLoading && s.dashboardData == null,
+                s.dashboardPreferences.speedUnit,
+                s.dashboardPreferences.showAllThroughput,
+                s.dashboardPreferences.primaryThroughputInterface,
+              ),
+            ),
+          );
+          return _buildRealtimeThroughputCard(
+            ref.read(appStateProvider),
+            showHeaderInCard: showHeaderInCard,
+            isWide: isWide,
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildReactiveSystemVitalsCard() {
+    return RepaintBoundary(
+      child: Consumer(
+        builder: (context, ref, _) {
+          ref.watch(
+            appStateProvider.select(
+              (s) => (
+                s.dashboardData?['sysInfo'],
+                s.dashboardData?['temperature'],
+                s.dashboardData?['boardInfo'],
+                s.dashboardPreferences,
+              ),
+            ),
+          );
+          return _buildSystemVitalsCard(ref.read(appStateProvider));
+        },
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final appState = ref.watch(appStateProvider);
-    final model.Router? selected = appState.selectedRouter;
+    final selected = ref.watch(
+      appStateProvider.select((s) => s.selectedRouter),
+    );
+    final reviewerModeEnabled = ref.watch(
+      appStateProvider.select((s) => s.reviewerModeEnabled),
+    );
+    ref.watch(appStateProvider.select((s) => s.isLoading));
+    ref.watch(appStateProvider.select((s) => s.isDashboardLoading));
+    ref.watch(appStateProvider.select((s) => s.dashboardError));
+    ref.watch(appStateProvider.select((s) => s.isMissingRpcPackages));
+    ref.watch(appStateProvider.select((s) => s.dashboardPreferences));
+    final boardInfo = ref.watch(
+      appStateProvider.select(
+        (s) => s.dashboardData?['boardInfo'] as Map<String, dynamic>?,
+      ),
+    );
+    ref.watch(
+      appStateProvider.select(
+        (s) => (
+          s.dashboardData?['_lastUpdated'],
+          s.dashboardData?['dhcpLeases'],
+          s.dashboardData?['wireless'],
+          s.dashboardData?['interfaceDump'],
+          s.dashboardData?['uciNetworkConfig'],
+          s.dashboardData?['mountPoints'],
+          s.dashboardData?['temperature'],
+          s.dashboardData?['openvpn'],
+          s.dashboardData?['wireguard'],
+          s.dashboardData?['tailscale'],
+          s.dashboardData?['nextdns'],
+          s.dashboardData?['cloudflared'],
+          s.dashboardData?['ddns'],
+          s.dashboardData?['sqm'],
+          s.clients.length,
+          s.publicIpv4,
+          s.publicIpv6,
+          s.capabilities,
+        ),
+      ),
+    );
+    final appState = ref.read(appStateProvider);
     final currentRouterId = selected?.id;
     if (currentRouterId != _lastSelectedRouterId) {
       _lastSelectedRouterId = currentRouterId;
@@ -2656,27 +2869,25 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
       return _lastRenderedScaffold!;
     }
 
-    final boardInfo =
-        appState.dashboardData?['boardInfo'] as Map<String, dynamic>?;
     final hostname = boardInfo?['hostname']?.toString();
     final headerText =
         (selected?.name != null && selected!.name!.trim().isNotEmpty)
         ? selected.name!.trim()
         : (hostname != null && hostname.isNotEmpty)
         ? hostname
-        : (appState.reviewerModeEnabled
+        : (reviewerModeEnabled
               ? 'OpenWrt-Demo'
               : (selected?.ipAddress ?? 'Loading...'));
     final scaffold = Scaffold(
       appBar: LuciAppBar(
         centerTitle: true,
         title: null, // Always use titleWidget now
-        titleWidget: _buildTitleWithTimestamp(headerText, appState),
+        titleWidget: _buildReactiveTitle(headerText),
+        actions: [LogoutDialogHelper.buildAppBarAction(context, appState)],
       ),
       body: Column(
         children: [
-          if (appState.reviewerModeEnabled)
-            _buildReviewerModeBanner(context, ref),
+          if (reviewerModeEnabled) _buildReviewerModeBanner(context, ref),
           Expanded(child: Stack(children: [_buildBody(appState)])),
         ],
       ),
@@ -2749,68 +2960,75 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
             constraints.maxWidth >= LuciBreakpoints.compact ||
             MediaQuery.of(context).orientation == Orientation.landscape;
         final hPad = LuciBreakpoints.horizontalPadding(context);
-
-        return SingleChildScrollView(
-          physics: const AlwaysScrollableScrollPhysics(),
-          padding: EdgeInsets.symmetric(horizontal: hPad),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const SizedBox(height: 12),
-              _buildDeviceInfoCard(appState),
-              if (appState.isMissingRpcPackages && !_dismissedRpcWarning)
-                _buildRpcWarningCard(context, appState),
-              if (!isWide)
-                _buildSectionHeader(
-                  context,
-                  l10n?.cardRealtimeTraffic ?? 'Real-time Network Traffic',
-                  Icons.swap_vert,
-                  action: _buildBandwidthMonitorPill(context),
-                ),
-              _buildRealtimeThroughputCard(
-                appState,
-                showHeaderInCard: isWide,
-                isWide: isWide,
-              ),
-              if (!isWide || tempPill != null)
-                _buildSectionHeader(
-                  context,
-                  l10n?.cardSystemVitals ?? 'System Vitals',
-                  Icons.monitor_heart,
-                  action: tempPill,
-                ),
-              _buildSystemVitalsCard(appState),
-              if (!isWide)
-                _buildSectionHeader(
-                  context,
-                  l10n?.cardConnectedClients ?? 'Connected Clients Overview',
-                  Icons.devices,
-                ),
-              _buildClientsSummaryCard(appState),
-              if (!isWide)
-                _buildSectionHeader(
-                  context,
-                  l10n?.cardWirelessRadios ?? 'Wireless Radios & SSIDs',
-                  Icons.wifi,
-                ),
-              _buildSkeletonCard(context, height: 72),
-              if (!isWide)
-                _buildSectionHeader(
-                  context,
-                  l10n?.cardNetworkInterfaces ?? 'Network Interfaces',
-                  Icons.lan,
-                ),
-              _buildSkeletonCard(context, height: 64),
-              if (!isWide)
-                _buildSectionHeader(
-                  context,
-                  l10n?.cardSystemModules ?? 'System Modules & Storage',
-                  Icons.storage,
-                ),
-              ..._buildModuleDashboardWidgets(context),
-              const SizedBox(height: 100),
-            ],
+        final items = <Widget>[
+          const SizedBox(height: 12),
+          _buildDeviceInfoCard(appState),
+          if (appState.isMissingRpcPackages && !_dismissedRpcWarning)
+            _buildRpcWarningCard(context, appState),
+          if (!isWide)
+            _buildSectionHeader(
+              context,
+              l10n?.cardRealtimeTraffic ?? 'Real-time Network Traffic',
+              Icons.swap_vert,
+              action: _buildBandwidthMonitorPill(context),
+            ),
+          _buildReactiveRealtimeThroughputCard(
+            showHeaderInCard: isWide,
+            isWide: isWide,
           ),
+          if (!isWide || tempPill != null)
+            _buildSectionHeader(
+              context,
+              l10n?.cardSystemVitals ?? 'System Vitals',
+              Icons.monitor_heart,
+              action: tempPill,
+            ),
+          _buildReactiveSystemVitalsCard(),
+          if (!isWide)
+            _buildSectionHeader(
+              context,
+              l10n?.cardConnectedClients ?? 'Connected Clients Overview',
+              Icons.devices,
+            ),
+          _buildClientsSummaryCard(appState),
+          if (!isWide)
+            _buildSectionHeader(
+              context,
+              l10n?.cardWirelessRadios ?? 'Wireless Radios & SSIDs',
+              Icons.wifi,
+            ),
+          _buildSkeletonCard(context, height: 72),
+          if (!isWide)
+            _buildSectionHeader(
+              context,
+              l10n?.cardNetworkInterfaces ?? 'Network Interfaces',
+              Icons.lan,
+            ),
+          _buildSkeletonCard(context, height: 64),
+          if (!isWide)
+            _buildSectionHeader(
+              context,
+              l10n?.cardSystemModules ?? 'System Modules & Storage',
+              Icons.storage,
+            ),
+          ..._buildModuleDashboardWidgets(context),
+          const SizedBox(height: 100),
+        ];
+
+        return CustomScrollView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          slivers: [
+            SliverPadding(
+              padding: EdgeInsets.symmetric(horizontal: hPad),
+              sliver: SliverList.builder(
+                itemCount: items.length,
+                itemBuilder: (context, index) => Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: items[index],
+                ),
+              ),
+            ),
+          ],
         );
       },
     );
@@ -2818,14 +3036,24 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
 
   Widget _buildBody(AppState appState) {
     final l10n = AppLocalizations.of(context);
+    Future<void> handleRefresh() => appState.fetchDashboardData(force: true);
+
     if (appState.dashboardError != null && appState.dashboardData == null) {
-      return LuciErrorDisplay(
-        title: l10n?.dashConnectionFailed ?? 'Connection Failed',
-        message:
-            'Unable to connect to the router. Please check your network connection and router settings.',
-        actionLabel: 'Retry Connection',
-        onAction: () => appState.fetchDashboardData(force: true),
-        icon: Icons.wifi_off_rounded,
+      return LuciPullToRefresh(
+        onRefresh: handleRefresh,
+        child: LuciScrollableFill(
+          child: LuciErrorDisplay(
+            title: l10n?.dashConnectionFailed ?? 'Connection Failed',
+            message: LuciToastManager.parseErrorReason(
+              appState.dashboardError,
+              context,
+              'Unable to connect to the router. Please check your network connection and router settings.',
+            ),
+            actionLabel: 'Retry Connection',
+            onAction: handleRefresh,
+            icon: Icons.wifi_off_rounded,
+          ),
+        ),
       );
     }
 
@@ -2835,23 +3063,28 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
 
     if (!hasCompleteData) {
       if (appState.isDashboardLoading || appState.isLoading) {
-        return RefreshIndicator(
-          onRefresh: () => appState.fetchDashboardData(force: true),
+        return LuciPullToRefresh(
+          onRefresh: handleRefresh,
           child: _buildSkeletonDashboard(context, appState),
         );
       }
-      return LuciEmptyState(
-        title: l10n?.dashNoDataAvailable ?? 'No Data Available',
-        message:
-            'Unable to fetch dashboard data. Pull down to refresh or tap the button below.',
-        icon: Icons.dashboard_outlined,
-        actionLabel: 'Fetch Data',
-        onAction: () => appState.fetchDashboardData(force: true),
+      return LuciPullToRefresh(
+        onRefresh: handleRefresh,
+        child: LuciScrollableFill(
+          child: LuciEmptyState(
+            title: l10n?.dashNoDataAvailable ?? 'No Data Available',
+            message:
+                'Unable to fetch dashboard data. Pull down to refresh or tap the button below.',
+            icon: Icons.dashboard_outlined,
+            actionLabel: 'Fetch Data',
+            onAction: handleRefresh,
+          ),
+        ),
       );
     }
 
-    return RefreshIndicator(
-      onRefresh: () => appState.fetchDashboardData(force: true),
+    return LuciPullToRefresh(
+      onRefresh: handleRefresh,
       child: LayoutBuilder(
         builder: (context, constraints) {
           // Width-based breakpoint: treats both landscape phones AND tablets
@@ -2867,13 +3100,20 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
             isWide,
           );
 
-          return SingleChildScrollView(
+          return CustomScrollView(
             physics: const AlwaysScrollableScrollPhysics(),
-            padding: EdgeInsets.symmetric(horizontal: hPad),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: orderedContent,
-            ),
+            slivers: [
+              SliverPadding(
+                padding: EdgeInsets.symmetric(horizontal: hPad),
+                sliver: SliverList.builder(
+                  itemCount: orderedContent.length,
+                  itemBuilder: (context, index) => Align(
+                    alignment: AlignmentDirectional.centerStart,
+                    child: orderedContent[index],
+                  ),
+                ),
+              ),
+            ],
           );
         },
       ),
@@ -2902,9 +3142,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
 
       switch (cardId) {
         case 'quick_actions':
-          final qaCard = _buildQuickActionsCard(context, appState);
-          if (qaCard != null) {
-            widgets.add(qaCard);
+          final qaBar = _buildQuickActionsBar(context, appState);
+          if (qaBar != null) {
+            widgets.add(qaBar);
             widgets.add(const SizedBox(height: 12));
           }
           break;
@@ -2924,8 +3164,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
             );
           }
           widgets.add(
-            _buildRealtimeThroughputCard(
-              appState,
+            _buildReactiveRealtimeThroughputCard(
               showHeaderInCard: isWide,
               isWide: isWide,
             ),
@@ -2944,7 +3183,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
               ),
             );
           }
-          widgets.add(_buildSystemVitalsCard(appState));
+          widgets.add(_buildReactiveSystemVitalsCard());
           widgets.add(const SizedBox(height: 12));
           break;
         case 'connected_clients':
@@ -3025,20 +3264,59 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     return widgets;
   }
 
-  Widget? _buildQuickActionsCard(BuildContext context, AppState appState) {
-    final enabledActions = appState.dashboardPreferences.enabledQuickActions;
+  Widget? _buildQuickActionsBar(BuildContext context, AppState appState) {
+    final prefs = appState.dashboardPreferences;
+    final enabledActions = prefs.enabledQuickActions;
     if (enabledActions.isEmpty) return null;
+
+    final buttons = <Widget>[];
+    for (final actionId in prefs.quickActionsOrder) {
+      if (!enabledActions.contains(actionId)) continue;
+      final button = _buildQuickActionById(context, appState, actionId);
+      if (button != null) {
+        buttons.add(button);
+      }
+    }
+
+    if (buttons.isEmpty) return null;
+
+    return SizedBox(
+      key: const ValueKey('dashboard_quick_actions_bar'),
+      width: double.infinity,
+      child: Center(
+        child: SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          clipBehavior: Clip.none,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              for (var i = 0; i < buttons.length; i++) ...[
+                if (i > 0) const SizedBox(width: 8.0),
+                buttons[i],
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget? _buildQuickActionById(
+    BuildContext context,
+    AppState appState,
+    String actionId,
+  ) {
     final l10n = AppLocalizations.of(context);
     final isRpcMissing = appState.isMissingRpcPackages;
 
-    final buttons = <Widget>[];
-
-    if (enabledActions.contains('reboot')) {
-      buttons.add(
-        _buildQuickActionButton(
+    switch (actionId) {
+      case 'reboot':
+        return _buildQuickActionButton(
           context,
+          key: const ValueKey('quick_action_reboot'),
           icon: isRpcMissing ? Icons.lock_outline_rounded : Icons.restart_alt,
-          color: Colors.amber.shade700,
+          color: LuciStatusColors.warningText(context),
           label: l10n?.quickActionReboot ?? 'Reboot',
           enabled: !isRpcMissing,
           restrictionReason: isRpcMissing
@@ -3050,18 +3328,15 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                   actionName: l10n?.quickActionReboot ?? 'Reboot Router',
                 )
               : () => _showQuickRebootDialog(context, appState),
-        ),
-      );
-    }
-
-    if (enabledActions.contains('flush_dns')) {
-      buttons.add(
-        _buildQuickActionButton(
+        );
+      case 'flush_dns':
+        return _buildQuickActionButton(
           context,
+          key: const ValueKey('quick_action_flush_dns'),
           icon: isRpcMissing
               ? Icons.lock_outline_rounded
               : Icons.cleaning_services,
-          color: Colors.teal,
+          color: LuciStatusColors.infoText(context),
           label: l10n?.quickActionFlushDns ?? 'Flush DNS',
           enabled: !isRpcMissing,
           restrictionReason: isRpcMissing
@@ -3111,14 +3386,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                     }
                   }
                 },
-        ),
-      );
-    }
-
-    if (enabledActions.contains('guest_wifi')) {
-      buttons.add(
-        _buildQuickActionButton(
+        );
+      case 'guest_wifi':
+        return _buildQuickActionButton(
           context,
+          key: const ValueKey('quick_action_guest_wifi'),
           icon: Icons.wifi_tethering,
           color: Colors.indigo,
           label: l10n?.quickActionGuestWifi ?? 'Guest Wi-Fi',
@@ -3129,14 +3401,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
               ),
             );
           },
-        ),
-      );
-    }
-
-    if (enabledActions.contains('vpn')) {
-      buttons.add(
-        _buildQuickActionButton(
+        );
+      case 'vpn':
+        return _buildQuickActionButton(
           context,
+          key: const ValueKey('quick_action_vpn'),
           icon: Icons.vpn_key,
           color: Colors.deepOrange,
           label: l10n?.quickActionVpn ?? 'VPN',
@@ -3145,14 +3414,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
               MaterialPageRoute(builder: (_) => const VpnConnectivityScreen()),
             );
           },
-        ),
-      );
-    }
-
-    if (enabledActions.contains('refresh')) {
-      buttons.add(
-        _buildQuickActionButton(
+        );
+      case 'refresh':
+        return _buildQuickActionButton(
           context,
+          key: const ValueKey('quick_action_refresh'),
           icon: Icons.refresh,
           color: Theme.of(context).colorScheme.primary,
           label: l10n?.quickActionRefresh ?? 'Refresh',
@@ -3180,63 +3446,15 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
               }
             }
           },
-        ),
-      );
+        );
+      default:
+        return null;
     }
-
-    if (buttons.isEmpty) return null;
-
-    return Card(
-      elevation: 2,
-      margin: const EdgeInsets.only(top: 4),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-      child: Padding(
-        padding: const EdgeInsets.all(12.0),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Icon(
-                  Icons.flash_on,
-                  size: 18,
-                  color: Theme.of(context).colorScheme.primary,
-                ),
-                const SizedBox(width: 6),
-                Expanded(
-                  child: Text(
-                    l10n?.cardQuickActions ?? 'Quick Actions',
-                    style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                      fontWeight: FontWeight.bold,
-                    ),
-                    overflow: TextOverflow.ellipsis,
-                    maxLines: 2,
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 10),
-            SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: Row(
-                children: buttons
-                    .map(
-                      (btn) => Padding(
-                        padding: const EdgeInsets.only(right: 8.0),
-                        child: btn,
-                      ),
-                    )
-                    .toList(),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
   }
 
   Widget _buildQuickActionButton(
     BuildContext context, {
+    Key? key,
     required IconData icon,
     required Color color,
     required String label,
@@ -3244,11 +3462,13 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     bool enabled = true,
     String? restrictionReason,
   }) {
-    final effectiveColor = enabled ? color : color.withValues(alpha: 0.55);
+    final colorScheme = Theme.of(context).colorScheme;
+    final effectiveIconColor = enabled ? color : colorScheme.outline;
     final chip = Opacity(
-      opacity: enabled ? 1.0 : 0.6,
+      opacity: enabled ? 1.0 : 0.65,
       child: ActionChip(
-        avatar: Icon(icon, size: 16, color: effectiveColor),
+        key: key,
+        avatar: Icon(icon, size: 16, color: effectiveIconColor),
         label: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -3256,8 +3476,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
               label,
               style: TextStyle(
                 fontSize: 12,
-                fontWeight: FontWeight.w600,
-                color: enabled ? null : Theme.of(context).colorScheme.outline,
+                fontWeight: FontWeight.w500,
+                color: enabled
+                    ? colorScheme.onSurfaceVariant
+                    : colorScheme.outline,
               ),
             ),
             if (!enabled) ...[
@@ -3265,17 +3487,25 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
               Icon(
                 Icons.lock_outline_rounded,
                 size: 11,
-                color: Theme.of(context).colorScheme.outline,
+                color: colorScheme.outline,
               ),
             ],
           ],
         ),
         onPressed: onTap,
-        backgroundColor: effectiveColor.withValues(alpha: enabled ? 0.1 : 0.05),
-        side: BorderSide(
-          color: effectiveColor.withValues(alpha: enabled ? 0.3 : 0.15),
+        elevation: 0,
+        pressElevation: 0,
+        surfaceTintColor: Colors.transparent,
+        backgroundColor: colorScheme.surfaceContainerHigh.withValues(
+          alpha: enabled ? 0.45 : 0.25,
         ),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        side: BorderSide(
+          color: colorScheme.outlineVariant.withValues(
+            alpha: enabled ? 0.45 : 0.2,
+          ),
+          width: 0.8,
+        ),
+        shape: const StadiumBorder(),
       ),
     );
 
@@ -3339,6 +3569,13 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
 
   Widget _buildRpcWarningCard(BuildContext context, AppState appState) {
     final l10n = AppLocalizations.of(context);
+    final hasLuciRpc = appState.capabilities?.hasLuciRpc ?? false;
+    final warningTitle = hasLuciRpc
+        ? 'RPC Execution Permissions Required'
+        : 'RPC Modules & Permissions Required';
+    final warningDescription = hasLuciRpc
+        ? 'Your router has LuCI ubus RPC modules, but lacks rpcd backend execution permissions (/bin/sh ACL). Some real-time diagnostics, wireless, and system control features require full RPC permissions.'
+        : 'Your router is missing LuCI ubus RPC modules (rpcd-mod-luci / rpcd-mod-iwinfo) or backend execution permissions. Some real-time wireless, diagnostics, and system control features require RPC support.';
     return Card(
       color: Theme.of(
         context,
@@ -3361,7 +3598,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
-                    'LuCI RPC Package Required',
+                    warningTitle,
                     style: Theme.of(context).textTheme.titleSmall?.copyWith(
                       color: Theme.of(context).colorScheme.onErrorContainer,
                       fontWeight: FontWeight.bold,
@@ -3383,7 +3620,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
             ),
             const SizedBox(height: 6),
             Text(
-              'Your router is missing `luci-mod-rpc` or backend execution permissions. Some real-time wireless, package, and system control features require RPC support.',
+              warningDescription,
               style: Theme.of(context).textTheme.bodySmall?.copyWith(
                 color: Theme.of(
                   context,
@@ -3399,29 +3636,39 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                       final rpcL10n = AppLocalizations.of(context);
                       const actionKey = 'rpc_autofix';
                       context.showToastLoading(
-                        'Installing RPC packages...',
+                        hasLuciRpc
+                            ? 'Configuring RPC permissions...'
+                            : 'Configuring RPC modules & permissions...',
                         subtitle:
                             rpcL10n?.dashFixingPermissions ??
                             'Fixing router RPC permissions & modules...',
                         actionKey: actionKey,
+                        timeout: const Duration(seconds: 120),
                       );
-                      final success = await appState.autoFixPermissions(
-                        context: context,
-                      );
+                      final repairResult = await appState
+                          .autoFixPermissionsDetailed(
+                            context: context,
+                            forceRepair: true,
+                          );
                       if (context.mounted) {
-                        if (success) {
+                        if (repairResult.success) {
                           context.showToastSuccess(
-                            'RPC Installed',
+                            'RPC Configured',
                             subtitle:
-                                'RPC packages and permissions installed successfully!',
+                                'RPC modules and permissions configured successfully!',
                             actionKey: actionKey,
                           );
                         } else {
                           context.showToastError(
                             'Auto-Install Failed',
                             subtitle:
-                                rpcL10n?.dashManualInfoHint ??
-                                'Tap "Manual Info" for shell commands.',
+                                (repairResult.diagnosticMessage != null &&
+                                    repairResult.diagnosticMessage!
+                                        .trim()
+                                        .isNotEmpty)
+                                ? repairResult.diagnosticMessage!
+                                : (rpcL10n?.dashManualInfoHint ??
+                                      'Tap "Manual Info" for shell commands.'),
                             actionKey: actionKey,
                           );
                         }
@@ -3483,14 +3730,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               const Text(
-                'Connect to your router via SSH and run the following command to enable full RPC functionality:\n',
+                'Connect to your router via SSH and run the following script to configure full RPC permissions and packages:\n',
               ),
-              SelectableText(
-                '# OpenWrt (opkg):\n'
-                'opkg update && opkg install luci-mod-rpc rpcd-mod-luci rpcd-mod-iwinfo luci-mod-status && /etc/init.d/rpcd restart\n\n'
-                '# OpenWrt 25.12+ (apk):\n'
-                'apk update && apk add luci-mod-rpc rpcd-mod-luci rpcd-mod-iwinfo luci-mod-status && /etc/init.d/rpcd restart',
-                style: GoogleFonts.geistMono(fontSize: 12),
+              RpcManualCommandBox(
+                title: l10n?.rpcManualSshCommand ?? 'Manual SSH Command',
+                maxHeight: 220,
               ),
             ],
           ),
@@ -3508,13 +3752,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
   List<Widget> _buildModuleDashboardWidgets(BuildContext context) {
     final widgets = <Widget>[];
     final modules = LuciModuleRegistry.instance.enabledModules;
-    final isRpcMissing = ref.watch(appStateProvider).isMissingRpcPackages;
-    const rpcDependentModules = {
-      'package_manager',
-      'system_backup_upgrade',
-      'diagnostics',
-      'sqm',
-    };
+    final appState = ref.watch(appStateProvider);
+    final isRpcMissing = appState.isMissingRpcPackages;
+    final isPkgPermMissing = appState.isMissingPackageManagerPermissions;
+    const rpcDependentModules = {'system_backup_upgrade', 'diagnostics', 'sqm'};
 
     for (final module in modules) {
       if (module.showInBottomNav) continue; // Skip core tab bar screens
@@ -3537,7 +3778,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
           continue;
         }
         final isRestricted =
-            isRpcMissing && rpcDependentModules.contains(module.id);
+            (module.id == 'package_manager' && isPkgPermMissing) ||
+            (isRpcMissing && rpcDependentModules.contains(module.id));
         widgets.add(
           Stack(
             children: [
@@ -3545,13 +3787,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                 opacity: isRestricted ? 0.65 : 1.0,
                 child: InkWell(
                   borderRadius: BorderRadius.circular(18),
-                  onTap: () {
-                    Navigator.of(context).push(
-                      MaterialPageRoute(
-                        builder: (context) => module.buildScreen(context),
-                      ),
-                    );
-                  },
+                  onTap: () => BiometricGateHelper.openModule(
+                    context,
+                    appState: ref.read(appStateProvider),
+                    module: module,
+                  ),
                   child: widget,
                 ),
               ),

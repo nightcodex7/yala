@@ -142,6 +142,21 @@ class RouterService {
     _selectedRouter = null;
   }
 
+  /// Updates the active in-memory router immediately without disk persistence.
+  void setSelectedRouterInMemory(model.Router? router) {
+    if (router == null) {
+      clearAllRoutersInMemory();
+      return;
+    }
+    final idx = _routers.indexWhere((r) => r.id == router.id);
+    if (idx != -1) {
+      _routers[idx] = router;
+    } else {
+      _routers.add(router);
+    }
+    _selectedRouter = router;
+  }
+
   /// Persists router credentials to secure storage.
   /// First updates in memory to ensure consistent active state.
   Future<void> persistRouterCredentials(model.Router router) async {
@@ -163,9 +178,8 @@ class RouterService {
 
   Future<void> clearAllRouters() async {
     final knownRouters = List<model.Router>.from(_routers);
-    _routers = [];
-    _selectedRouter = null;
     if (!isReviewerMode) {
+      await _secureStorageService.clearAllSshProfileConfigs();
       await _secureStorageService.saveRouters([]);
       await _secureStorageService.saveSelectedRouterId(null);
       await _secureStorageService.clearCredentials();
@@ -174,11 +188,23 @@ class RouterService {
           await _secureStorageService.deleteAdGuardCredentials(r.id);
         }
       }
+    } else {
+      SecureStorageService.clearReviewerSshConfigs();
     }
+    _routers = [];
+    _selectedRouter = null;
   }
 
   Future<bool> removeRouter(String id) async {
     final wasActive = _selectedRouter?.id == id;
+    if (!isReviewerMode && !isMockRouterId(id)) {
+      // Delete SSH profile settings & verify before removing the router entry
+      // so a failed deletion stays retryable and never leaves orphaned secrets.
+      await _secureStorageService.deleteSshProfileConfig(id);
+    } else {
+      await _secureStorageService.deleteSshProfileConfig(id);
+    }
+
     _routers.removeWhere((r) => r.id == id);
     if (!isReviewerMode) {
       await _secureStorageService.saveRouters(
@@ -233,7 +259,27 @@ class RouterService {
 
   Future<void> updateRouter(model.Router router, {String? oldId}) async {
     final targetId = oldId ?? router.id;
+    final isIdMigration = oldId != null && oldId != router.id;
+    if (isIdMigration && _routers.any((r) => r.id == router.id)) {
+      throw StateError('Router ID collision migrating $oldId -> ${router.id}');
+    }
+
     final idx = _routers.indexWhere((r) => r.id == targetId);
+    final isSelectedTarget = _selectedRouter?.id == targetId || idx == -1;
+
+    if (!isReviewerMode && !isMockRouter(router)) {
+      await _secureStorageService.updateRouter(router, oldId: oldId);
+      if (isSelectedTarget) {
+        await _secureStorageService.saveSelectedRouterId(router.id);
+        await _secureStorageService.saveCredentials(
+          ipAddress: router.ipAddress,
+          username: router.username,
+          password: router.password,
+          useHttps: router.useHttps,
+        );
+      }
+    }
+
     if (idx != -1) {
       _routers[idx] = router;
       if (_selectedRouter?.id == targetId) {
@@ -243,21 +289,6 @@ class RouterService {
       _routers.add(router);
       _selectedRouter = router;
     }
-
-    if (isReviewerMode || isMockRouter(router)) {
-      return;
-    }
-
-    if (_selectedRouter?.id == router.id) {
-      await _secureStorageService.saveSelectedRouterId(router.id);
-      await _secureStorageService.saveCredentials(
-        ipAddress: router.ipAddress,
-        username: router.username,
-        password: router.password,
-        useHttps: router.useHttps,
-      );
-    }
-    await _secureStorageService.updateRouter(router, oldId: oldId);
   }
 
   Future<void> updateSelectedRouterHostname(String hostname) async {

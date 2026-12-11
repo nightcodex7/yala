@@ -5,16 +5,19 @@
 import 'dart:math' as math;
 import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter/material.dart';
+import 'package:yet_another_luci_app/design/luci_design_system.dart';
 
 class ChartSeriesData {
   final List<double> spots;
   final List<Color> gradientColors;
   final String label;
+  final List<int>? dashArray;
 
   const ChartSeriesData({
     required this.spots,
     required this.gradientColors,
     required this.label,
+    this.dashArray,
   });
 }
 
@@ -92,16 +95,18 @@ class RealtimeLineChart extends StatelessWidget {
           child: Text(
             'Collecting metric samples...',
             style: Theme.of(context).textTheme.bodySmall?.copyWith(
-              color: Theme.of(
-                context,
-              ).colorScheme.onSurface.withValues(alpha: 0.6),
+              color: Theme.of(context).colorScheme.onSurfaceVariant,
             ),
           ),
         ),
       );
     }
 
-    final colorScheme = Theme.of(context).colorScheme;
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    final tokens = theme.extension<LuciAppearanceTokens>();
+    final isEnhanced = tokens?.isEnhancedPath ?? false;
+    final plotBg = theme.cardTheme.color ?? colorScheme.surface;
 
     double effectiveMaxY = maxY ?? 100.0;
     if (maxY == null) {
@@ -133,6 +138,17 @@ class RealtimeLineChart extends StatelessWidget {
                   ? valueFormatter!(latestVal)
                   : latestVal.toStringAsFixed(1);
               final primaryColor = s.gradientColors.first;
+              final pillBg = primaryColor.withValues(alpha: 0.12);
+              final effectivePillBg = LuciContrast.compositeOver(
+                pillBg,
+                plotBg,
+              );
+              final valueFg = LuciContrast.pickForeground(
+                effectivePillBg,
+                candidates: <Color>[primaryColor, colorScheme.onSurface],
+                minRatio: (tokens?.highContrast ?? false) ? 7.0 : 4.5,
+              );
+              final isDashed = s.dashArray != null && s.dashArray!.isNotEmpty;
 
               return Padding(
                 padding: const EdgeInsets.only(bottom: 6.0),
@@ -142,10 +158,12 @@ class RealtimeLineChart extends StatelessWidget {
                     vertical: 4,
                   ),
                   decoration: BoxDecoration(
-                    color: primaryColor.withValues(alpha: 0.12),
+                    color: effectivePillBg,
                     borderRadius: BorderRadius.circular(12),
                     border: Border.all(
-                      color: primaryColor.withValues(alpha: 0.3),
+                      color: primaryColor.withValues(
+                        alpha: (tokens?.highContrast ?? false) ? 0.75 : 0.35,
+                      ),
                       width: 1,
                     ),
                   ),
@@ -153,11 +171,16 @@ class RealtimeLineChart extends StatelessWidget {
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       Container(
-                        width: 8,
-                        height: 8,
+                        width: isDashed ? 12 : 8,
+                        height: isDashed ? 4 : 8,
                         decoration: BoxDecoration(
-                          color: primaryColor,
-                          shape: BoxShape.circle,
+                          color: valueFg,
+                          borderRadius: isDashed
+                              ? BorderRadius.circular(2)
+                              : null,
+                          shape: isDashed
+                              ? BoxShape.rectangle
+                              : BoxShape.circle,
                         ),
                       ),
                       const SizedBox(width: 6),
@@ -165,7 +188,7 @@ class RealtimeLineChart extends StatelessWidget {
                         '${s.label}: ',
                         style: Theme.of(context).textTheme.labelMedium
                             ?.copyWith(
-                              color: colorScheme.onSurfaceVariant,
+                              color: colorScheme.onSurface,
                               fontWeight: FontWeight.w600,
                             ),
                       ),
@@ -173,7 +196,7 @@ class RealtimeLineChart extends StatelessWidget {
                         formattedText,
                         style: Theme.of(context).textTheme.labelMedium
                             ?.copyWith(
-                              color: primaryColor,
+                              color: valueFg,
                               fontWeight: FontWeight.bold,
                             ),
                       ),
@@ -200,7 +223,11 @@ class RealtimeLineChart extends StatelessWidget {
                   drawVerticalLine: false,
                   horizontalInterval: interval > 0 ? interval : 1.0,
                   getDrawingHorizontalLine: (val) => FlLine(
-                    color: colorScheme.outlineVariant.withValues(alpha: 0.25),
+                    color: isEnhanced
+                        ? tokens!.subtleBorder.withValues(
+                            alpha: tokens.highContrast ? 0.9 : 0.45,
+                          )
+                        : colorScheme.outlineVariant.withValues(alpha: 0.25),
                     strokeWidth: 1,
                   ),
                 ),
@@ -236,9 +263,11 @@ class RealtimeLineChart extends StatelessWidget {
                             text,
                             style: TextStyle(
                               fontSize: 9.5,
-                              color: colorScheme.onSurfaceVariant.withValues(
-                                alpha: 0.75,
-                              ),
+                              color: isEnhanced
+                                  ? colorScheme.onSurfaceVariant
+                                  : colorScheme.onSurfaceVariant.withValues(
+                                      alpha: 0.75,
+                                    ),
                               fontWeight: FontWeight.w600,
                             ),
                             textAlign: TextAlign.right,
@@ -252,9 +281,8 @@ class RealtimeLineChart extends StatelessWidget {
                 lineTouchData: LineTouchData(
                   touchTooltipData: LineTouchTooltipData(
                     fitInsideVertically: true,
-                    getTooltipColor: (spot) => Theme.of(
-                      context,
-                    ).colorScheme.surface.withValues(alpha: 0.95),
+                    getTooltipColor: (spot) =>
+                        Theme.of(context).colorScheme.surfaceContainerHigh,
                     tooltipBorderRadius: BorderRadius.circular(8),
                     tooltipPadding: const EdgeInsets.symmetric(
                       horizontal: 10,
@@ -266,10 +294,18 @@ class RealtimeLineChart extends StatelessWidget {
                             ? series[spot.barIndex]
                             : null;
                         final labelName = seriesData?.label ?? 'Metric';
-                        final color =
+                        final tooltipBg = Theme.of(
+                          context,
+                        ).colorScheme.surfaceContainerHigh;
+                        final rawColor =
                             spot.bar.gradient?.colors.first ??
                             spot.bar.color ??
-                            Colors.white;
+                            colorScheme.onSurface;
+                        final color = LuciContrast.pickForeground(
+                          tooltipBg,
+                          candidates: <Color>[rawColor, colorScheme.onSurface],
+                          minRatio: 4.5,
+                        );
                         final formatted = valueFormatter != null
                             ? valueFormatter!(spot.y)
                             : spot.y.toStringAsFixed(1);
@@ -311,6 +347,7 @@ class RealtimeLineChart extends StatelessWidget {
         spots: [const FlSpot(0, 0), FlSpot((maxPoints - 1).toDouble(), 0)],
         isCurved: false,
         gradient: LinearGradient(colors: colors),
+        dashArray: seriesData.dashArray,
         barWidth: barIndex == 0 ? 2.5 : 2.0,
         isStrokeCapRound: true,
         dotData: const FlDotData(show: false),
@@ -333,6 +370,7 @@ class RealtimeLineChart extends StatelessWidget {
       preventCurveOverShooting: true,
       preventCurveOvershootingThreshold: 0.0,
       gradient: LinearGradient(colors: colors),
+      dashArray: seriesData.dashArray,
       barWidth: 2.8,
       isStrokeCapRound: true,
       dotData: const FlDotData(show: false),

@@ -28,6 +28,8 @@
 	<true/>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Yet Another LuCI App requires local network access to discover, connect to, and manage your OpenWrt router.</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>Yet Another LuCI App uses Face ID as an app-level access gate for profile login, profile switching, and viewing saved passwords.</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsArbitraryLoads</key>

@@ -74,6 +74,20 @@ class PingResult {
     timestamp: DateTime.now(),
   );
 
+  static final RegExp _replyRegex = RegExp(
+    r'(?:from\s+([0-9a-fA-F.:]+).*?)?(?:icmp_seq|seq)=(\d+)(?:.*?ttl=(\d+))?.*?time=([0-9.]+)\s*ms',
+    caseSensitive: false,
+  );
+  static final RegExp _statsRegex = RegExp(
+    r'(\d+)\s+packets\s+transmitted,\s+(\d+)\s+(?:packets\s+)?received.*?(?:([0-9.]+)%\s+packet\s+loss)?',
+    caseSensitive: false,
+  );
+  static final RegExp _rttRegex = RegExp(
+    r'(?:round-trip\s+)?(?:min/avg/max(?:/mdev)?|rtt\s+min/avg/max/mdev)\s*=\s*([0-9.]+)/([0-9.]+)/([0-9.]+)(?:/([0-9.]+))?',
+    caseSensitive: false,
+  );
+  static final RegExp _trailingColonRegex = RegExp(r':$');
+
   /// Parses OpenWrt BusyBox or iputils ping stdout.
   factory PingResult.parse(
     String target,
@@ -100,25 +114,13 @@ class PingResult {
     double? mdevRtt;
 
     final lines = cleanStdout.split('\n');
-    final replyRegex = RegExp(
-      r'(?:from\s+([0-9a-fA-F.:]+).*?)?(?:icmp_seq|seq)=(\d+)(?:.*?ttl=(\d+))?.*?time=([0-9.]+)\s*ms',
-      caseSensitive: false,
-    );
-    final statsRegex = RegExp(
-      r'(\d+)\s+packets\s+transmitted,\s+(\d+)\s+(?:packets\s+)?received.*?(?:([0-9.]+)%\s+packet\s+loss)?',
-      caseSensitive: false,
-    );
-    final rttRegex = RegExp(
-      r'(?:round-trip\s+)?(?:min/avg/max(?:/mdev)?|rtt\s+min/avg/max/mdev)\s*=\s*([0-9.]+)/([0-9.]+)/([0-9.]+)(?:/([0-9.]+))?',
-      caseSensitive: false,
-    );
 
     for (final line in lines) {
       final trimmed = line.trim();
-      final replyMatch = replyRegex.firstMatch(trimmed);
+      final replyMatch = _replyRegex.firstMatch(trimmed);
       if (replyMatch != null) {
         final rawIp = replyMatch.group(1);
-        final ip = rawIp?.replaceAll(RegExp(r':$'), '');
+        final ip = rawIp?.replaceAll(_trailingColonRegex, '');
         final seq = int.tryParse(replyMatch.group(2) ?? '0') ?? 0;
         final ttl = int.tryParse(replyMatch.group(3) ?? '');
         final timeMs = double.tryParse(replyMatch.group(4) ?? '0') ?? 0.0;
@@ -128,7 +130,7 @@ class PingResult {
         continue;
       }
 
-      final statsMatch = statsRegex.firstMatch(trimmed);
+      final statsMatch = _statsRegex.firstMatch(trimmed);
       if (statsMatch != null) {
         transmitted = int.tryParse(statsMatch.group(1) ?? '0') ?? 0;
         received = int.tryParse(statsMatch.group(2) ?? '0') ?? 0;
@@ -140,7 +142,7 @@ class PingResult {
         continue;
       }
 
-      final rttMatch = rttRegex.firstMatch(trimmed);
+      final rttMatch = _rttRegex.firstMatch(trimmed);
       if (rttMatch != null) {
         minRtt = double.tryParse(rttMatch.group(1) ?? '');
         avgRtt = double.tryParse(rttMatch.group(2) ?? '');

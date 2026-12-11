@@ -7,7 +7,8 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:yet_another_luci_app/main.dart';
-import 'package:yet_another_luci_app/screens/login_screen.dart';
+import 'package:yet_another_luci_app/widgets/logout_dialog_helper.dart';
+import 'package:yet_another_luci_app/widgets/biometric_gate_helper.dart';
 import 'package:yet_another_luci_app/screens/manage_routers_screen.dart';
 import 'package:yet_another_luci_app/screens/settings_screen.dart';
 import 'package:yet_another_luci_app/widgets/luci_app_bar.dart';
@@ -16,9 +17,6 @@ import 'package:yet_another_luci_app/design/luci_design_system.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:url_launcher/url_launcher_string.dart';
 import 'package:yet_another_luci_app/config/app_config.dart';
-import 'package:yet_another_luci_app/utils/http_client_manager.dart';
-import 'package:yet_another_luci_app/utils/gateway_utils.dart';
-import 'package:yet_another_luci_app/services/secure_storage_service.dart';
 import 'package:yet_another_luci_app/modules/core/luci_module_registry.dart';
 import 'package:yet_another_luci_app/modules/advanced_reboot/screens/advanced_reboot_screen.dart';
 import 'package:yet_another_luci_app/widgets/theme_router_logo.dart';
@@ -56,76 +54,8 @@ class MoreScreen extends ConsumerStatefulWidget {
 }
 
 class _MoreScreenState extends ConsumerState<MoreScreen> {
-  Future<void> _showLogoutDialog(BuildContext context) async {
-    final appState = ref.read(appStateProvider);
-    final isReviewer = appState.reviewerModeEnabled;
-    final l10n = AppLocalizations.of(context);
-    return showDialog<void>(
-      context: context,
-      builder: (BuildContext context) {
-        return AlertDialog(
-          actionsOverflowButtonSpacing: 8,
-          actionsOverflowDirection: VerticalDirection.down,
-          title: Text(
-            isReviewer
-                ? 'Exit Reviewer Mode?'
-                : (l10n?.dialogLogoutTitle ?? 'Logout?'),
-          ),
-          content: SingleChildScrollView(
-            child: Text(
-              isReviewer
-                  ? 'Are you sure you want to exit Reviewer Mode and return to the login screen?'
-                  : (l10n?.dialogLogoutMessage ??
-                        'Are you sure you want to logout?'),
-            ),
-          ),
-          actions: <Widget>[
-            TextButton(
-              child: Text(l10n?.actionCancel ?? 'Cancel'),
-              onPressed: () {
-                Navigator.of(context).pop();
-              },
-            ),
-            TextButton(
-              child: Text(isReviewer ? 'Exit' : (l10n?.tileLogout ?? 'Logout')),
-              onPressed: () async {
-                await appState.logout();
-                // Clear all accepted certificates on logout
-                await HttpClientManager().clearAcceptedCertificates();
-                if (context.mounted) {
-                  final creds = isReviewer
-                      ? <String, String?>{}
-                      : await SecureStorageService().getCredentials();
-                  final detectedGateway = await GatewayUtils.detectGatewayIp();
-                  final effectiveIp =
-                      (creds['ipAddress'] != null &&
-                          creds['ipAddress']!.isNotEmpty)
-                      ? creds['ipAddress']
-                      : detectedGateway;
-
-                  if (context.mounted) {
-                    await Navigator.of(context).pushAndRemoveUntil(
-                      MaterialPageRoute(
-                        builder: (context) => LoginScreen(
-                          initialIp: isReviewer ? detectedGateway : effectiveIp,
-                          initialUsername: isReviewer
-                              ? 'root'
-                              : creds['username'],
-                          initialPassword: isReviewer
-                              ? null
-                              : creds['password'],
-                        ),
-                      ),
-                      (Route<dynamic> route) => false,
-                    );
-                  }
-                }
-              },
-            ),
-          ],
-        );
-      },
-    );
+  Future<void> _showLogoutDialog(BuildContext context) {
+    return LogoutDialogHelper.show(context, ref.read(appStateProvider));
   }
 
   Future<void> _showRebootDialog(BuildContext context) async {
@@ -581,17 +511,19 @@ class _MoreScreenState extends ConsumerState<MoreScreen> {
               tiles: LuciModuleRegistry.instance.enabledModules
                   .where((m) => !m.showInBottomNav && m.id != 'advanced_reboot')
                   .map((module) {
-                    final isRpcMissing = ref
-                        .watch(appStateProvider)
-                        .isMissingRpcPackages;
+                    final appState = ref.watch(appStateProvider);
+                    final isRpcMissing = appState.isMissingRpcPackages;
+                    final isPkgPermMissing =
+                        appState.isMissingPackageManagerPermissions;
                     const rpcDependentModules = {
-                      'package_manager',
                       'system_backup_upgrade',
                       'diagnostics',
                       'sqm',
                     };
                     final isRestricted =
-                        isRpcMissing && rpcDependentModules.contains(module.id);
+                        (module.id == 'package_manager' && isPkgPermMissing) ||
+                        (isRpcMissing &&
+                            rpcDependentModules.contains(module.id));
 
                     final (modName, modDesc) = _getLocalizedModuleInfo(
                       module.id,
@@ -615,13 +547,46 @@ class _MoreScreenState extends ConsumerState<MoreScreen> {
                       restrictionBadgeText: isRestricted
                           ? 'Permissions Required'
                           : null,
-                      onTap: () {
-                        Navigator.of(context).push(
-                          MaterialPageRoute(
-                            builder: (context) => module.buildScreen(context),
-                          ),
-                        );
-                      },
+                      trailing: module.id == 'ssh_console'
+                          ? FilledButton.tonalIcon(
+                              onPressed: () {
+                                final appState = ref.read(appStateProvider);
+                                unawaited(
+                                  BiometricGateHelper.openSshConfig(
+                                    context,
+                                    appState: appState,
+                                    expectedRouterId:
+                                        appState.selectedRouter?.id,
+                                  ),
+                                );
+                              },
+                              icon: const Icon(Icons.tune_rounded, size: 14),
+                              label: Text(
+                                l10n?.sshConfigureBtn ?? 'Configure',
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                              style: FilledButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 0,
+                                ),
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(16),
+                                ),
+                              ),
+                            )
+                          : null,
+                      onTap: () => unawaited(
+                        BiometricGateHelper.openModule(
+                          context,
+                          appState: ref.read(appStateProvider),
+                          module: module,
+                        ),
+                      ),
                     );
                   })
                   .toList(),

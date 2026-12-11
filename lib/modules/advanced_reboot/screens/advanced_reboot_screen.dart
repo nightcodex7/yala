@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../../design/luci_design_system.dart';
 import '../../../widgets/luci_app_bar.dart';
+import '../../../widgets/luci_refresh_components.dart';
 import '../controllers/advanced_reboot_controller.dart';
 import '../models/reboot_capability.dart';
 import '../models/reboot_state.dart';
@@ -78,7 +79,7 @@ class _AdvancedRebootScreenState extends ConsumerState<AdvancedRebootScreen> {
       body: SafeArea(
         child: state.isDetecting && state.capabilities == null
             ? _buildInitialLoadingView(theme, l10n)
-            : RefreshIndicator(
+            : LuciPullToRefresh(
                 onRefresh: () => controller.detectCapabilities(),
                 child: SingleChildScrollView(
                   physics: const AlwaysScrollableScrollPhysics(),

@@ -1,7 +1,6 @@
 // Copyright (C) 2026 @nightcodex7
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import 'package:flutter/widgets.dart' hide Router;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:yet_another_luci_app/models/router.dart';
 import 'package:yet_another_luci_app/models/router_capabilities.dart';
@@ -29,7 +28,6 @@ class TestInspectorApiService extends MockApiService {
     required String object,
     required String method,
     Map<String, dynamic>? params,
-    BuildContext? context,
   }) async {
     calledObjectsAndMethods.add('$object.$method');
 
@@ -135,7 +133,6 @@ class TestInspectorApiService extends MockApiService {
     required String config,
     required String section,
     required Map<String, String> values,
-    BuildContext? context,
   }) async {
     mutationCallCount++;
     throw UnimplementedError('Strictly read-only: uciSet must never be called');
@@ -147,7 +144,6 @@ class TestInspectorApiService extends MockApiService {
     String sysauth,
     bool useHttps, {
     required String config,
-    BuildContext? context,
   }) async {
     mutationCallCount++;
     throw UnimplementedError(
@@ -170,12 +166,7 @@ class TestInspectorApiService extends MockApiService {
   }
 
   @override
-  Future<bool> reboot(
-    String ipAddress,
-    String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+  Future<bool> reboot(String ipAddress, String sysauth, bool useHttps) async {
     mutationCallCount++;
     throw UnimplementedError('Strictly read-only: reboot must never be called');
   }

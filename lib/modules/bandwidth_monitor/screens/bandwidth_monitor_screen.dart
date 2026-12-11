@@ -8,10 +8,12 @@ import 'package:yet_another_luci_app/design/luci_design_system.dart';
 import 'package:yet_another_luci_app/l10n/app_localizations.dart';
 import 'package:yet_another_luci_app/main.dart';
 import 'package:yet_another_luci_app/models/client.dart';
+import 'package:yet_another_luci_app/models/rpc_result.dart';
 import 'package:yet_another_luci_app/modules/bandwidth_monitor/controllers/bandwidth_monitor_controller.dart';
 import 'package:yet_another_luci_app/modules/bandwidth_monitor/models/bandwidth_data.dart';
 import 'package:yet_another_luci_app/modules/core/luci_module_registry.dart';
 import 'package:yet_another_luci_app/modules/bandwidth_monitor/screens/bandwidth_throttling_summary_screen.dart';
+import 'package:yet_another_luci_app/widgets/biometric_gate_helper.dart';
 import 'package:yet_another_luci_app/widgets/luci_app_bar.dart';
 import 'package:yet_another_luci_app/widgets/luci_refresh_components.dart';
 import 'package:yet_another_luci_app/widgets/luci_toast.dart';
@@ -26,7 +28,7 @@ class BandwidthMonitorScreen extends ConsumerStatefulWidget {
 }
 
 class _BandwidthMonitorScreenState extends ConsumerState<BandwidthMonitorScreen>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   late TabController _tabController;
   final TextEditingController _searchController = TextEditingController();
   final TextEditingController _usageSearchController = TextEditingController();
@@ -35,15 +37,37 @@ class _BandwidthMonitorScreenState extends ConsumerState<BandwidthMonitorScreen>
   final Set<String> _expandedUsageProtocols = {};
   String _usageFilter = 'all'; // 'all', 'connected', 'offline'
   bool _isInstallingNlbwmon = false;
+  bool _pausedStreamForLifecycle = false;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _tabController = TabController(length: 2, vsync: this);
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState appState) {
+    super.didChangeAppLifecycleState(appState);
+    if (!mounted) return;
+    if (appState == AppLifecycleState.paused ||
+        appState == AppLifecycleState.inactive ||
+        appState == AppLifecycleState.hidden) {
+      if (ref.read(bandwidthMonitorProvider).isStreaming) {
+        _pausedStreamForLifecycle = true;
+        ref.read(bandwidthMonitorProvider.notifier).pauseStreaming();
+      }
+    } else if (appState == AppLifecycleState.resumed) {
+      if (_pausedStreamForLifecycle) {
+        _pausedStreamForLifecycle = false;
+        ref.read(bandwidthMonitorProvider.notifier).startStreaming();
+      }
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _tabController.dispose();
     _searchController.dispose();
     _usageSearchController.dispose();
@@ -107,6 +131,11 @@ class _BandwidthMonitorScreenState extends ConsumerState<BandwidthMonitorScreen>
         onRefresh: () async {
           await controller.refreshData();
         },
+        notificationPredicate: (notification) =>
+            notification.depth == 2 ||
+            (notification.depth == 0 &&
+                state.isLoading &&
+                state.devices.isEmpty),
         child: NestedScrollView(
           headerSliverBuilder: (context, innerBoxIsScrolled) => [
             SliverToBoxAdapter(
@@ -848,48 +877,105 @@ class _BandwidthMonitorScreenState extends ConsumerState<BandwidthMonitorScreen>
 
     if (confirmed != true || !mounted || !context.mounted) return;
 
+    final appState = ref.read(appStateProvider);
+    if (appState.biometricPreferences.requireForPackageChanges) {
+      final gate = await BiometricGateHelper.verify(
+        context,
+        appState: appState,
+        localizedReason:
+            l10n?.biometricPromptReasonPackageChanges ??
+            'Authenticate to install or uninstall router packages',
+      );
+      if (!mounted || !context.mounted || !gate.isVerified) return;
+    }
+
     setState(() => _isInstallingNlbwmon = true);
     const actionKey = 'nlbwmon_package_install';
+    final installingTitle =
+        l10n?.pkgInstallingToast(packageName) ?? 'Installing $packageName...';
+    final successTitle =
+        l10n?.pkgInstalledSuccess(packageName) ??
+        '$packageName installed successfully.';
+    final failTitle = l10n?.modSqmInstallFailedTitle ?? 'Installation Failed';
 
     context.showToastLoading(
-      l10n?.pkgInstallingToast(packageName) ?? 'Installing $packageName...',
+      installingTitle,
       actionKey: actionKey,
+      timeout: const Duration(seconds: 120),
     );
 
-    final res = await controller.installNlbwmonPackage(
-      onUpdatingPackageLists: () {
-        if (mounted && context.mounted) {
-          context.showToastLoading(
-            'Updating package lists...',
-            actionKey: actionKey,
-          );
-        }
-      },
-      onInstallingPackage: () {
-        if (mounted && context.mounted) {
-          context.showToastLoading(
-            l10n?.pkgInstallingToast(packageName) ??
-                'Installing $packageName...',
-            actionKey: actionKey,
-          );
-        }
-      },
-    );
-
-    if (!mounted || !context.mounted) return;
-    setState(() => _isInstallingNlbwmon = false);
-
-    if (res.isSuccess) {
-      context.showToastSuccess(
-        l10n?.pkgInstalledSuccess(packageName) ??
-            '$packageName installed successfully.',
+    late final RpcResult<String> res;
+    try {
+      res = await controller.installNlbwmonPackage(
+        onUpdatingPackageLists: () {
+          if (mounted && context.mounted) {
+            context.showToastLoading(
+              'Updating package lists...',
+              actionKey: actionKey,
+              timeout: const Duration(seconds: 120),
+            );
+          }
+        },
+        onInstallingPackage: () {
+          if (mounted && context.mounted) {
+            context.showToastLoading(
+              installingTitle,
+              actionKey: actionKey,
+              timeout: const Duration(seconds: 120),
+            );
+          }
+        },
+      );
+    } catch (e) {
+      if (mounted) {
+        setState(() => _isInstallingNlbwmon = false);
+      }
+      LuciToastManager.dismissAllLoading();
+      LuciToastManager.safeShowError(
+        mounted && context.mounted ? context : null,
+        failTitle,
+        subtitle: LuciToastManager.parseErrorReason(e),
         actionKey: actionKey,
       );
       return;
     }
 
-    context.showToastError(
-      l10n?.modSqmInstallFailedTitle ?? 'Installation Failed',
+    if (!mounted || !context.mounted) {
+      if (mounted) {
+        setState(() => _isInstallingNlbwmon = false);
+      }
+      LuciToastManager.dismissAllLoading();
+      if (res.isSuccess) {
+        LuciToastManager.safeShowSuccess(
+          null,
+          successTitle,
+          actionKey: actionKey,
+        );
+      } else {
+        LuciToastManager.safeShowError(
+          null,
+          failTitle,
+          subtitle: res.userFriendlyPackageError,
+          actionKey: actionKey,
+        );
+      }
+      return;
+    }
+
+    setState(() => _isInstallingNlbwmon = false);
+
+    if (res.isSuccess) {
+      LuciToastManager.safeShowSuccess(
+        context,
+        successTitle,
+        actionKey: actionKey,
+      );
+      return;
+    }
+
+    LuciToastManager.safeShowError(
+      context,
+      failTitle,
       subtitle: res.userFriendlyPackageError,
       actionKey: actionKey,
     );

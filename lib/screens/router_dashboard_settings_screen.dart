@@ -100,6 +100,7 @@ class _RouterDashboardSettingsScreenState
       if (current != widget.routerId) {
         await appState.selectRouter(widget.routerId);
       }
+      if (!mounted) return;
       await _loadPreferences();
     });
   }
@@ -111,12 +112,15 @@ class _RouterDashboardSettingsScreenState
   }
 
   Future<void> _loadPreferences() async {
+    if (!mounted) return;
     try {
       final appState = ref.read(appStateProvider);
       if (appState.dashboardData == null) {
         await appState.fetchDashboardData();
+        if (!mounted) return;
       }
       if (appState.dashboardData == null) {
+        if (!mounted) return;
         setState(() {
           _errorMessage =
               'Unable to load dashboard data. Please check your connection.';
@@ -126,8 +130,10 @@ class _RouterDashboardSettingsScreenState
       }
       _preferences = appState.dashboardPreferences;
       _extractAvailableInterfaces(appState.dashboardData);
+      if (!mounted) return;
       setState(() => _isLoading = false);
     } catch (e) {
+      if (!mounted) return;
       setState(() {
         _errorMessage = 'Failed to load settings: $e';
         _isLoading = false;
@@ -268,6 +274,7 @@ class _RouterDashboardSettingsScreenState
         ReorderableListView.builder(
           shrinkWrap: true,
           physics: const NeverScrollableScrollPhysics(),
+          buildDefaultDragHandles: false,
           itemCount: cardOrder.length,
           onReorderItem: (oldIndex, newIndex) {
             setState(() {
@@ -335,112 +342,59 @@ class _RouterDashboardSettingsScreenState
               }
             }
 
-            return Container(
+            return _buildReorderableToggleTile(
+              context,
               key: ValueKey(cardId),
-              margin: const EdgeInsets.symmetric(vertical: 4),
-              decoration: BoxDecoration(
-                color: Theme.of(context).colorScheme.surfaceContainerHighest
-                    .withValues(alpha: isVisible ? 0.35 : 0.15),
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(
-                  color: isVisible
-                      ? Theme.of(
-                          context,
-                        ).colorScheme.outlineVariant.withValues(alpha: 0.5)
-                      : Colors.transparent,
-                ),
-              ),
-              child: ListTile(
-                leading: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(
-                      Icons.drag_indicator,
-                      color: Theme.of(context).colorScheme.outline,
-                      size: 20,
-                    ),
-                    const SizedBox(width: 8),
-                    Icon(
-                      meta.icon,
-                      color: isVisible
-                          ? Theme.of(context).colorScheme.primary
-                          : Theme.of(context).colorScheme.outline,
-                      size: 20,
-                    ),
-                  ],
-                ),
-                title: Text(
-                  localizedCardName(),
-                  style: TextStyle(
-                    fontWeight: FontWeight.w600,
-                    fontSize: 14,
-                    color: isVisible
-                        ? Theme.of(context).colorScheme.onSurface
-                        : Theme.of(context).colorScheme.outline,
-                  ),
-                ),
-                subtitle: Text(
-                  localizedCardDesc(),
-                  style: TextStyle(
-                    fontSize: 11,
-                    color: Theme.of(
-                      context,
-                    ).colorScheme.onSurfaceVariant.withValues(alpha: 0.8),
-                  ),
-                ),
-                trailing: Switch.adaptive(
-                  value: isVisible,
-                  onChanged: (val) {
-                    setState(() {
-                      switch (cardId) {
-                        case 'quick_actions':
-                          _preferences = _preferences.copyWith(
-                            showQuickActions: val,
-                          );
-                          break;
-                        case 'device_info':
-                          _preferences = _preferences.copyWith(
-                            showDeviceInfo: val,
-                          );
-                          break;
-                        case 'realtime_traffic':
-                          _preferences = _preferences.copyWith(
-                            showRealtimeTraffic: val,
-                          );
-                          break;
-                        case 'system_vitals':
-                          _preferences = _preferences.copyWith(
-                            showSystemVitals: val,
-                          );
-                          break;
-                        case 'connected_clients':
-                          _preferences = _preferences.copyWith(
-                            showConnectedClients: val,
-                          );
-                          break;
-                        case 'wireless_networks':
-                          _preferences = _preferences.copyWith(
-                            showWirelessNetworks: val,
-                          );
-                          break;
-                        case 'network_interfaces':
-                          _preferences = _preferences.copyWith(
-                            showNetworkInterfaces: val,
-                          );
-                          break;
-                        case 'system_modules':
-                          _preferences = _preferences.copyWith(
-                            showSystemModules: val,
-                          );
-                          break;
-                      }
-                    });
-                    _onPreferenceChanged();
-                  },
-                  activeTrackColor: Theme.of(context).colorScheme.primary,
-                  activeThumbColor: Colors.white,
-                ),
-              ),
+              index: index,
+              icon: meta.icon,
+              title: localizedCardName(),
+              subtitle: localizedCardDesc(),
+              isEnabled: isVisible,
+              onChanged: (val) {
+                setState(() {
+                  switch (cardId) {
+                    case 'quick_actions':
+                      _preferences = _preferences.copyWith(
+                        showQuickActions: val,
+                      );
+                      break;
+                    case 'device_info':
+                      _preferences = _preferences.copyWith(showDeviceInfo: val);
+                      break;
+                    case 'realtime_traffic':
+                      _preferences = _preferences.copyWith(
+                        showRealtimeTraffic: val,
+                      );
+                      break;
+                    case 'system_vitals':
+                      _preferences = _preferences.copyWith(
+                        showSystemVitals: val,
+                      );
+                      break;
+                    case 'connected_clients':
+                      _preferences = _preferences.copyWith(
+                        showConnectedClients: val,
+                      );
+                      break;
+                    case 'wireless_networks':
+                      _preferences = _preferences.copyWith(
+                        showWirelessNetworks: val,
+                      );
+                      break;
+                    case 'network_interfaces':
+                      _preferences = _preferences.copyWith(
+                        showNetworkInterfaces: val,
+                      );
+                      break;
+                    case 'system_modules':
+                      _preferences = _preferences.copyWith(
+                        showSystemModules: val,
+                      );
+                      break;
+                  }
+                });
+                _onPreferenceChanged();
+              },
             );
           },
         ),
@@ -448,49 +402,129 @@ class _RouterDashboardSettingsScreenState
     );
   }
 
+  Widget _buildReorderableToggleTile(
+    BuildContext context, {
+    required Key key,
+    required int index,
+    required IconData icon,
+    required String title,
+    required String subtitle,
+    required bool isEnabled,
+    required ValueChanged<bool> onChanged,
+    Key? dragHandleKey,
+    Key? switchKey,
+  }) {
+    final theme = Theme.of(context);
+    return Container(
+      key: key,
+      margin: const EdgeInsets.symmetric(vertical: 4),
+      decoration: BoxDecoration(
+        color: theme.colorScheme.surfaceContainerHighest.withValues(
+          alpha: isEnabled ? 0.35 : 0.15,
+        ),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: isEnabled
+              ? theme.colorScheme.outlineVariant.withValues(alpha: 0.5)
+              : Colors.transparent,
+        ),
+      ),
+      child: ListTile(
+        leading: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ReorderableDragStartListener(
+              key: dragHandleKey,
+              index: index,
+              child: MouseRegion(
+                cursor: SystemMouseCursors.grab,
+                child: Padding(
+                  padding: const EdgeInsets.all(4),
+                  child: Icon(
+                    Icons.drag_indicator,
+                    color: theme.colorScheme.outline,
+                    size: 20,
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 4),
+            Icon(
+              icon,
+              color: isEnabled
+                  ? theme.colorScheme.primary
+                  : theme.colorScheme.outline,
+              size: 20,
+            ),
+          ],
+        ),
+        title: Text(
+          title,
+          style: TextStyle(
+            fontWeight: FontWeight.w600,
+            fontSize: 14,
+            color: isEnabled
+                ? theme.colorScheme.onSurface
+                : theme.colorScheme.outline,
+          ),
+        ),
+        subtitle: Text(
+          subtitle,
+          style: TextStyle(
+            fontSize: 11,
+            color: theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.8),
+          ),
+        ),
+        trailing: Switch.adaptive(
+          key: switchKey,
+          value: isEnabled,
+          onChanged: onChanged,
+          activeTrackColor: theme.colorScheme.primary,
+          activeThumbColor: Colors.white,
+        ),
+      ),
+    );
+  }
+
   Widget _buildQuickActionsSection() {
     final l10n = AppLocalizations.of(context);
-    final actions = [
-      (
-        id: 'reboot',
+    final quickActionsOrder = List<String>.from(_preferences.quickActionsOrder);
+    final actionMeta = <String, ({String title, IconData icon, String desc})>{
+      'reboot': (
         title: l10n?.rdSettingsRebootRouterTitle ?? 'Reboot Router',
         icon: Icons.restart_alt,
         desc:
             l10n?.rdSettingsRebootRouterDesc ??
             'Quick restart trigger with confirmation',
       ),
-      (
-        id: 'flush_dns',
+      'flush_dns': (
         title: l10n?.rdSettingsFlushDns ?? 'Flush DNS Cache',
         icon: Icons.cleaning_services,
         desc:
             l10n?.rdSettingsFlushDnsDesc ??
             'Restart dnsmasq to clear DNS resolver cache',
       ),
-      (
-        id: 'guest_wifi',
+      'guest_wifi': (
         title: l10n?.rdSettingsGuestWifiShortcut ?? 'Guest Wi-Fi Shortcut',
         icon: Icons.wifi_tethering,
         desc:
             l10n?.rdSettingsGuestWifiShortcutDesc ??
             'Jump to guest Wi-Fi management',
       ),
-      (
-        id: 'vpn',
+      'vpn': (
         title: l10n?.rdSettingsVpnShortcut ?? 'VPN Management Shortcut',
         icon: Icons.vpn_key,
         desc:
             l10n?.rdSettingsVpnShortcutDesc ??
             'Jump to VPN configuration & status',
       ),
-      (
-        id: 'refresh',
+      'refresh': (
         title: l10n?.rdSettingsRefreshBtn ?? 'Refresh Data Button',
         icon: Icons.refresh,
         desc:
             l10n?.rdSettingsRefreshBtnDesc ?? 'Force reload dashboard metrics',
       ),
-    ];
+    };
 
     return _buildSection(
       title: l10n?.rdSettingsQuickActions ?? 'Quick Action Shortcuts',
@@ -499,38 +533,78 @@ class _RouterDashboardSettingsScreenState
           'Select shortcut action buttons (Reboot, Flush DNS, Guest Wi-Fi, VPN, Refresh) for your dashboard',
       icon: Icons.flash_on,
       children: [
-        ...actions.map((act) {
-          final isEnabled = _preferences.enabledQuickActions.contains(act.id);
-          return Padding(
-            padding: const EdgeInsets.symmetric(vertical: 2.0),
-            child: CheckboxListTile(
-              title: Text(
-                act.title,
-                style: LuciTextStyles.detailValue(context),
-              ),
-              subtitle: Text(
-                act.desc,
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Expanded(
+              child: Text(
+                l10n?.rdSettingsQuickActionsOrderHint ??
+                    'Drag handle to reorder shortcuts',
                 style: LuciTextStyles.cardSubtitle(context),
               ),
-              secondary: Icon(
-                act.icon,
-                size: 20,
-                color: isEnabled
-                    ? Theme.of(context).colorScheme.primary
-                    : Theme.of(
-                        context,
-                      ).colorScheme.onSurfaceVariant.withValues(alpha: 0.5),
-              ),
-              value: isEnabled,
+            ),
+            TextButton.icon(
+              key: const ValueKey('reset_quick_actions_order_btn'),
+              onPressed: () {
+                setState(() {
+                  _preferences = _preferences.copyWith(
+                    quickActionsOrder: List.from(
+                      DashboardPreferences.defaultQuickActionsOrder,
+                    ),
+                    enabledQuickActions: Set.from(
+                      DashboardPreferences.defaultQuickActions,
+                    ),
+                  );
+                });
+                _onPreferenceChanged();
+              },
+              icon: const Icon(Icons.restore, size: 16),
+              label: Text(l10n?.rdSettingsResetQuickActions ?? 'Reset Order'),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        ReorderableListView.builder(
+          shrinkWrap: true,
+          physics: const NeverScrollableScrollPhysics(),
+          buildDefaultDragHandles: false,
+          itemCount: quickActionsOrder.length,
+          onReorderItem: (oldIndex, newIndex) {
+            setState(() {
+              final item = quickActionsOrder.removeAt(oldIndex);
+              quickActionsOrder.insert(newIndex, item);
+              _preferences = _preferences.copyWith(
+                quickActionsOrder: quickActionsOrder,
+              );
+            });
+            _onPreferenceChanged();
+          },
+          itemBuilder: (context, index) {
+            final actId = quickActionsOrder[index];
+            final meta =
+                actionMeta[actId] ??
+                (title: actId, icon: Icons.flash_on, desc: actId);
+            final isEnabled = _preferences.enabledQuickActions.contains(actId);
+
+            return _buildReorderableToggleTile(
+              context,
+              key: ValueKey('quick_action_setting_$actId'),
+              dragHandleKey: ValueKey('quick_action_drag_$actId'),
+              switchKey: ValueKey('quick_action_toggle_$actId'),
+              index: index,
+              icon: meta.icon,
+              title: meta.title,
+              subtitle: meta.desc,
+              isEnabled: isEnabled,
               onChanged: (val) {
                 setState(() {
                   final newSet = Set<String>.from(
                     _preferences.enabledQuickActions,
                   );
-                  if (val ?? false) {
-                    newSet.add(act.id);
+                  if (val) {
+                    newSet.add(actId);
                   } else {
-                    newSet.remove(act.id);
+                    newSet.remove(actId);
                   }
                   _preferences = _preferences.copyWith(
                     enabledQuickActions: newSet,
@@ -538,12 +612,9 @@ class _RouterDashboardSettingsScreenState
                 });
                 _onPreferenceChanged();
               },
-              activeColor: Theme.of(context).colorScheme.primary,
-              controlAffinity: ListTileControlAffinity.leading,
-              dense: true,
-            ),
-          );
-        }),
+            );
+          },
+        ),
       ],
     );
   }

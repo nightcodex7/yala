@@ -4,7 +4,7 @@
 
 import 'dart:async';
 import 'package:flutter/material.dart';
-import 'package:google_fonts/google_fonts.dart';
+import 'package:yet_another_luci_app/design/luci_design_system.dart';
 import 'package:yet_another_luci_app/l10n/app_localizations.dart';
 import 'package:yet_another_luci_app/state/app_state.dart';
 import 'package:yet_another_luci_app/utils/os_platform_integration.dart';
@@ -646,7 +646,7 @@ class _PreservedBackupFilesSheetState extends State<PreservedBackupFilesSheet>
                           Expanded(
                             child: Text(
                               path,
-                              style: GoogleFonts.geistMono(
+                              style: LuciTypography.monoStyle(
                                 fontSize: 12,
                                 fontWeight: FontWeight.w500,
                               ),
@@ -834,7 +834,7 @@ class _PreservedBackupFilesSheetState extends State<PreservedBackupFilesSheet>
                     controller: _confTextController,
                     maxLines: null,
                     expands: true,
-                    style: GoogleFonts.geistMono(fontSize: 12),
+                    style: LuciTypography.monoStyle(fontSize: 12),
                     decoration: const InputDecoration(
                       hintText:
                           '# Add files or directories to preserve across sysupgrade\n/etc/config/custom_app\n/etc/ssl/certs',
@@ -904,7 +904,7 @@ class _PreservedBackupFilesSheetState extends State<PreservedBackupFilesSheet>
                           Expanded(
                             child: Text(
                               path,
-                              style: GoogleFonts.geistMono(
+                              style: LuciTypography.monoStyle(
                                 fontSize: 12,
                                 fontWeight: FontWeight.bold,
                               ),

@@ -63,24 +63,41 @@ class _WifiAccessControlScreenState
 
   // ... (keeping internal state methods)
 
-  void _detectPhoneMac(List<Client> clients, [Set<String>? localAddresses]) {
-    if (localAddresses == null || localAddresses.isEmpty) return;
+  void _detectPhoneMac(
+    List<Client> clients, [
+    Set<String>? localAddresses,
+    Set<String>? resolvedSelfMacs,
+  ]) {
+    final hasIps = localAddresses != null && localAddresses.isNotEmpty;
+    final hasResolvedMacs =
+        resolvedSelfMacs != null && resolvedSelfMacs.isNotEmpty;
+    if (!hasIps && !hasResolvedMacs) return;
 
     for (final c in clients) {
       final normMac = _normalizeMac(c.macAddress);
       final normIp = c.ipAddress.toLowerCase().trim();
       final hasMatchingIp =
+          hasIps &&
           normIp.isNotEmpty &&
           normIp != 'n/a' &&
           localAddresses.contains(normIp);
       final hasMatchingIpv6 =
-          c.ipv6Addresses?.any(
-            (ip6) => localAddresses.contains(ip6.toLowerCase().trim()),
-          ) ??
-          false;
-      final hasMatchingMac = localAddresses.any(
-        (a) => SelfDeviceGuard.normalizeMac(a) == normMac,
-      );
+          hasIps &&
+          (c.ipv6Addresses?.any(
+                (ip6) => localAddresses.contains(
+                  ip6.split('%').first.toLowerCase().trim(),
+                ),
+              ) ??
+              false);
+      final hasMatchingMac =
+          (hasResolvedMacs && resolvedSelfMacs.contains(normMac)) ||
+          (hasIps &&
+              localAddresses.any(
+                (a) =>
+                    !a.contains('.') &&
+                    !a.contains('::') &&
+                    SelfDeviceGuard.normalizeMac(a) == normMac,
+              ));
 
       if (hasMatchingIp || hasMatchingIpv6 || hasMatchingMac) {
         _phoneClient = c;
@@ -116,6 +133,9 @@ class _WifiAccessControlScreenState
     final appState = ref.read(appStateProvider);
     try {
       final localAddressesFuture = SelfDeviceGuard.getLocalDeviceAddresses();
+      final resolvedSelfMacsFuture = SelfDeviceGuard.getResolvedSelfMacs(
+        appState.selectedRouter?.id,
+      );
       final clientsFuture = appState.fetchAggregatedClients(
         onIncrementalUpdate: (incremental) {
           if (!mounted) return;
@@ -136,10 +156,15 @@ class _WifiAccessControlScreenState
           }
         },
       );
-      final results = await Future.wait([localAddressesFuture, clientsFuture]);
+      final results = await Future.wait([
+        localAddressesFuture,
+        clientsFuture,
+        resolvedSelfMacsFuture,
+      ]);
       if (!mounted) return;
       final localAddresses = results[0] as Set<String>;
       final clients = results[1] as List<Client>;
+      final resolvedSelfMacs = results[2] as Set<String>;
       final effectiveClients = clients.isNotEmpty ? clients : _availableClients;
       setState(() {
         if (effectiveClients.isNotEmpty) {
@@ -155,7 +180,7 @@ class _WifiAccessControlScreenState
           }
         }
         _isLoadingClients = false;
-        _detectPhoneMac(_availableClients, localAddresses);
+        _detectPhoneMac(_availableClients, localAddresses, resolvedSelfMacs);
       });
     } catch (_) {
       if (!mounted) return;

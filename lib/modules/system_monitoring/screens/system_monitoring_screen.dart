@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:yet_another_luci_app/design/luci_design_system.dart';
 import 'package:yet_another_luci_app/main.dart';
+import 'package:yet_another_luci_app/widgets/luci_refresh_components.dart';
 import '../models/router_temperature.dart';
 import '../models/system_metrics.dart';
 import '../widgets/add_rpc_handler_dialog.dart';
@@ -50,7 +51,7 @@ class SystemMonitoringScreen extends ConsumerWidget {
           ],
         ),
       ),
-      body: RefreshIndicator(
+      body: LuciPullToRefresh(
         onRefresh: () async {
           await appState.fetchDashboardData();
         },
@@ -64,7 +65,9 @@ class SystemMonitoringScreen extends ConsumerWidget {
               color: Colors.orange,
               children: [
                 _buildInfoRow(
-                  l10n?.sysMonEstimatedUsage ?? 'Estimated Usage',
+                  metrics.isCpuEstimated
+                      ? (l10n?.sysMonEstimatedUsage ?? 'Estimated Usage')
+                      : (l10n?.cpuUsage ?? 'CPU Usage'),
                   '${metrics.cpuUsagePercent.toStringAsFixed(1)}%',
                 ),
                 _buildInfoRow(
@@ -547,7 +550,10 @@ class SystemMonitoringScreen extends ConsumerWidget {
     if (bytes <= 0) return '0 B';
     if (bytes < 1024) return '$bytes B';
     if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
-    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+    if (bytes < 1024 * 1024 * 1024) {
+      return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+    }
+    return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
   }
 
   void _showAddRpcHandlerDialog(BuildContext context, WidgetRef ref) {

@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:yet_another_luci_app/l10n/app_localizations.dart';
 import 'package:yet_another_luci_app/main.dart';
 import 'package:yet_another_luci_app/state/app_state.dart';
+import 'package:yet_another_luci_app/widgets/biometric_gate_helper.dart';
 import 'package:yet_another_luci_app/widgets/luci_toast.dart';
 import 'package:yet_another_luci_app/widgets/luci_guardrail.dart';
 import 'package:yet_another_luci_app/widgets/password_strength_meter.dart';
@@ -30,7 +31,8 @@ class EditSsidDialog extends ConsumerStatefulWidget {
   ConsumerState<EditSsidDialog> createState() => _EditSsidDialogState();
 }
 
-class _EditSsidDialogState extends ConsumerState<EditSsidDialog> {
+class _EditSsidDialogState extends ConsumerState<EditSsidDialog>
+    with WidgetsBindingObserver {
   final _formKey = GlobalKey<FormState>();
   late TextEditingController _ssidController;
   late TextEditingController _passphraseController;
@@ -82,9 +84,16 @@ class _EditSsidDialogState extends ConsumerState<EditSsidDialog> {
   List<Map<String, String>> _dynamicCiphers = [];
 
   bool _showPassphrase = false;
+  bool _isPassphraseLocked = false;
   bool _isSubmitting = false;
   bool _isPrefetching = false;
   bool _showAdvanced = false;
+
+  /// Effective passphrase respecting locked-until-verified state.
+  String get _effectivePassphrase =>
+      (_isPassphraseLocked && _passphraseController.text.isEmpty)
+      ? _initialPassphrase
+      : _passphraseController.text;
 
   /// Whether the selected encryption is 'none' (open) or 'owe' (Enhanced Open - no passphrase needed)
   bool get isNone =>
@@ -93,10 +102,17 @@ class _EditSsidDialogState extends ConsumerState<EditSsidDialog> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     final iface = widget.interface;
+    final appState = ref.read(appStateProvider);
     _ssidController = TextEditingController(text: iface.ssid);
     _initialPassphrase = iface.key ?? '';
-    _passphraseController = TextEditingController(text: _initialPassphrase);
+    _isPassphraseLocked =
+        appState.biometricPreferences.requireForWifiPasswords &&
+        _initialPassphrase.isNotEmpty;
+    _passphraseController = TextEditingController(
+      text: _isPassphraseLocked ? '' : _initialPassphrase,
+    );
 
     _mobilityDomainController = TextEditingController(
       text: iface.mobilityDomain ?? '4f4b',
@@ -142,7 +158,7 @@ class _EditSsidDialogState extends ConsumerState<EditSsidDialog> {
   void _captureBaseline() {
     _initialBaseline = {
       'ssid': _ssidController.text.trim(),
-      'passphrase': _passphraseController.text,
+      'passphrase': _effectivePassphrase,
       'encryption': _selectedEncryption,
       'cipher': _selectedCipher,
       'pmf': _selectedPmf,
@@ -212,7 +228,35 @@ class _EditSsidDialogState extends ConsumerState<EditSsidDialog> {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    super.didChangeAppLifecycleState(state);
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
+      final appState = ref.read(appStateProvider);
+      if (BiometricGateHelper.isAuthenticating(appState)) return;
+      if (appState.biometricPreferences.requireForWifiPasswords &&
+          (_showPassphrase ||
+              (!_isPassphraseLocked &&
+                  _initialPassphrase.isNotEmpty &&
+                  _passphraseController.text == _initialPassphrase))) {
+        _passphraseController.clear();
+        setState(() {
+          _showPassphrase = false;
+          _isPassphraseLocked = _initialPassphrase.isNotEmpty;
+        });
+      } else if (_showPassphrase) {
+        setState(() => _showPassphrase = false);
+      }
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _passphraseController.clear();
+    _showPassphrase = false;
+    _initialPassphrase = '';
     _ssidController.dispose();
     _passphraseController.dispose();
     _mobilityDomainController.dispose();
@@ -297,12 +341,31 @@ class _EditSsidDialogState extends ConsumerState<EditSsidDialog> {
           final liveMacFilter = values['macfilter']?.toString();
           final liveMacList = values['maclist'];
 
+          final requiresBio = ref
+              .read(appStateProvider)
+              .biometricPreferences
+              .requireForWifiPasswords;
+
           setState(() {
             if (liveKey != null && liveKey.isNotEmpty) {
-              if (_passphraseController.text.isEmpty ||
-                  _passphraseController.text == _initialPassphrase) {
+              if (_passphraseController.text.isEmpty &&
+                  _initialPassphrase.isEmpty) {
+                _initialPassphrase = liveKey;
+                _initialBaseline['passphrase'] = liveKey;
+                if (requiresBio) {
+                  _isPassphraseLocked = true;
+                } else {
+                  _passphraseController.text = liveKey;
+                }
+              } else if (_passphraseController.text == _initialPassphrase &&
+                  !requiresBio) {
                 _passphraseController.text = liveKey;
                 _initialPassphrase = liveKey;
+                _initialBaseline['passphrase'] = liveKey;
+              } else if (_isPassphraseLocked &&
+                  _passphraseController.text.isEmpty) {
+                _initialPassphrase = liveKey;
+                _initialBaseline['passphrase'] = liveKey;
               }
             }
             if (liveSsid != null &&
@@ -435,8 +498,7 @@ class _EditSsidDialogState extends ConsumerState<EditSsidDialog> {
 
     final isSsidNameChanged =
         _ssidController.text.trim() != widget.interface.ssid;
-    final isPassphraseChanged =
-        _passphraseController.text != _initialPassphrase;
+    final isPassphraseChanged = _effectivePassphrase != _initialPassphrase;
     final isEncryptionChanged =
         _selectedEncryption !=
         _mapEncryptionToUci(
@@ -552,7 +614,7 @@ class _EditSsidDialogState extends ConsumerState<EditSsidDialog> {
     }
 
     if (_selectedEncryption != 'none') {
-      final enteredPass = _passphraseController.text.trim();
+      final enteredPass = _effectivePassphrase.trim();
       if (enteredPass.isNotEmpty) {
         newValues['key'] = enteredPass;
       } else if (_initialPassphrase.isNotEmpty) {
@@ -666,7 +728,7 @@ class _EditSsidDialogState extends ConsumerState<EditSsidDialog> {
   bool _hasChanges() {
     if (_initialBaseline.isEmpty) return false;
     if (_ssidController.text.trim() != _initialBaseline['ssid']) return true;
-    if (_passphraseController.text != _initialBaseline['passphrase']) {
+    if (_effectivePassphrase != _initialBaseline['passphrase']) {
       return true;
     }
     if (_selectedEncryption != _initialBaseline['encryption']) return true;
@@ -733,7 +795,7 @@ class _EditSsidDialogState extends ConsumerState<EditSsidDialog> {
     if (utf8.encode(ssid).length > 32) return false;
 
     if (!isNone) {
-      final pass = _passphraseController.text;
+      final pass = _effectivePassphrase;
       if (pass.isNotEmpty) {
         if (pass.length < 8 || pass.length > 64) return false;
       } else {
@@ -769,6 +831,50 @@ class _EditSsidDialogState extends ConsumerState<EditSsidDialog> {
     }
 
     return true;
+  }
+
+  Future<void> _togglePassphraseVisibility() async {
+    final appState = ref.read(appStateProvider);
+    final requiresBio = appState.biometricPreferences.requireForWifiPasswords;
+    final l10n = AppLocalizations.of(context);
+
+    if (!_showPassphrase) {
+      if (requiresBio &&
+          _initialPassphrase.isNotEmpty &&
+          (_isPassphraseLocked ||
+              _passphraseController.text == _initialPassphrase)) {
+        final gate = await BiometricGateHelper.verify(
+          context,
+          appState: appState,
+          localizedReason:
+              l10n?.biometricPromptReasonWifiPassword ??
+              'Authenticate to view Wi-Fi password and QR code',
+        );
+        if (!mounted) return;
+        if (gate.wasWiped) {
+          Navigator.pop(context);
+          return;
+        }
+        if (!gate.isVerified) return;
+        setState(() {
+          _isPassphraseLocked = false;
+          _passphraseController.text = _initialPassphrase;
+          _showPassphrase = true;
+        });
+        return;
+      }
+      setState(() => _showPassphrase = true);
+    } else {
+      setState(() {
+        _showPassphrase = false;
+        if (requiresBio &&
+            _initialPassphrase.isNotEmpty &&
+            _passphraseController.text == _initialPassphrase) {
+          _passphraseController.clear();
+          _isPassphraseLocked = true;
+        }
+      });
+    }
   }
 
   bool _isSecurityDowngrade() {
@@ -994,31 +1100,48 @@ class _EditSsidDialogState extends ConsumerState<EditSsidDialog> {
                           // Passphrase Field
                           if (!isNone) ...[
                             TextFormField(
+                              key: const ValueKey('edit_ssid_pass_field'),
                               controller: _passphraseController,
                               obscureText: !_showPassphrase,
-                              onChanged: (_) => setState(() {}),
+                              onChanged: (val) => setState(() {
+                                if (_isPassphraseLocked && val.isNotEmpty) {
+                                  _isPassphraseLocked = false;
+                                }
+                              }),
                               decoration: InputDecoration(
                                 labelText:
                                     l10n?.passphraseKeyLabel ??
                                     'Passphrase / Key',
-                                helperText: _initialPassphrase.isEmpty
-                                    ? (l10n?.passphraseLeaveBlankRetain ??
-                                          'Leave blank to retain existing router passphrase')
-                                    : (l10n?.passphraseLengthHelper ??
-                                          '8–63 characters or 64 hex characters'),
+                                hintText:
+                                    (_isPassphraseLocked &&
+                                        _passphraseController.text.isEmpty)
+                                    ? (l10n?.biometricSavedPasswordProtectedHint ??
+                                          'Saved password hidden until verified')
+                                    : null,
+                                helperText:
+                                    (_isPassphraseLocked &&
+                                        _passphraseController.text.isEmpty)
+                                    ? (l10n?.biometricLoginLockedHelper ??
+                                          'Saved profile password is locked behind biometrics')
+                                    : (_initialPassphrase.isEmpty
+                                          ? (l10n?.passphraseLeaveBlankRetain ??
+                                                'Leave blank to retain existing router passphrase')
+                                          : (l10n?.passphraseLengthHelper ??
+                                                '8–63 characters or 64 hex characters')),
                                 prefixIcon: const Icon(
                                   Icons.key_rounded,
                                   size: 20,
                                 ),
                                 suffixIcon: IconButton(
+                                  key: const ValueKey(
+                                    'edit_ssid_pass_visibility_btn',
+                                  ),
                                   icon: Icon(
                                     _showPassphrase
-                                        ? Icons.visibility_off
-                                        : Icons.visibility,
+                                        ? Icons.visibility
+                                        : Icons.visibility_off,
                                   ),
-                                  onPressed: () => setState(
-                                    () => _showPassphrase = !_showPassphrase,
-                                  ),
+                                  onPressed: _togglePassphraseVisibility,
                                 ),
                                 border: const OutlineInputBorder(),
                               ),
@@ -1034,7 +1157,7 @@ class _EditSsidDialogState extends ConsumerState<EditSsidDialog> {
                               },
                             ),
                             PasswordStrengthMeter(
-                              password: _passphraseController.text,
+                              password: _effectivePassphrase,
                             ),
                             const SizedBox(height: 14),
                           ],

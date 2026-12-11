@@ -5,13 +5,17 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:google_fonts/google_fonts.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:yet_another_luci_app/l10n/app_localizations.dart';
 import 'package:yet_another_luci_app/main.dart';
 import 'package:yet_another_luci_app/design/luci_design_system.dart';
+import 'package:yet_another_luci_app/models/rpc_result.dart';
+import 'package:yet_another_luci_app/state/app_state.dart';
+import 'package:yet_another_luci_app/widgets/biometric_gate_helper.dart';
 import 'package:yet_another_luci_app/widgets/luci_toast.dart';
+import 'package:yet_another_luci_app/widgets/luci_refresh_components.dart';
 import 'package:yet_another_luci_app/widgets/luci_collapsible_card.dart';
+import 'package:yet_another_luci_app/widgets/package_install_dialog.dart';
 import '../models/services_system_info.dart';
 import '../models/ddns_info.dart';
 
@@ -288,9 +292,9 @@ class _ServicesSystemScreenState extends ConsumerState<ServicesSystemScreen> {
               ),
           ],
         ),
-        body: RefreshIndicator(
+        body: LuciPullToRefresh(
           onRefresh: () async {
-            await ref.read(appStateProvider).fetchDashboardData();
+            await ref.read(appStateProvider).fetchDashboardData(force: true);
           },
           child: ListView(
             padding: const EdgeInsets.all(16.0),
@@ -485,7 +489,10 @@ class _ServicesSystemScreenState extends ConsumerState<ServicesSystemScreen> {
                 ),
                 TextSpan(
                   text: targetJob.command,
-                  style: GoogleFonts.geistMono(fontWeight: FontWeight.bold),
+                  style: LuciTypography.monoStyle(
+                    fontSize: null,
+                    fontWeight: FontWeight.bold,
+                  ),
                 ),
                 TextSpan(text: '\nSchedule: ${targetJob.expression}'),
               ],
@@ -648,7 +655,7 @@ class _ServicesSystemScreenState extends ConsumerState<ServicesSystemScreen> {
                             ),
                             child: Text(
                               cron.expression,
-                              style: GoogleFonts.geistMono(
+                              style: LuciTypography.monoStyle(
                                 fontWeight: FontWeight.bold,
                                 fontSize: 11,
                                 color: theme.colorScheme.primary,
@@ -755,7 +762,7 @@ class _ServicesSystemScreenState extends ConsumerState<ServicesSystemScreen> {
                       Expanded(
                         child: Text(
                           cron.command,
-                          style: GoogleFonts.geistMono(
+                          style: LuciTypography.monoStyle(
                             fontSize: 12,
                             height: 1.35,
                             fontWeight: FontWeight.w600,
@@ -1313,9 +1320,12 @@ class _ServicesSystemScreenState extends ConsumerState<ServicesSystemScreen> {
               children: [
                 const Icon(Icons.download, size: 18),
                 const SizedBox(width: 8),
-                Text(
-                  l10n?.servicesSysDdnsInstallAction ??
-                      'Install DDNS Core Package',
+                Expanded(
+                  child: Text(
+                    l10n?.servicesSysDdnsInstallAction ??
+                        'Install DDNS Core Package',
+                    overflow: TextOverflow.ellipsis,
+                  ),
                 ),
               ],
             ),
@@ -1331,10 +1341,15 @@ class _ServicesSystemScreenState extends ConsumerState<ServicesSystemScreen> {
                   size: 18,
                 ),
                 const SizedBox(width: 8),
-                Text(
-                  l10n?.servicesSysDdnsUninstallAction ??
-                      'Uninstall DDNS Package',
-                  style: TextStyle(color: Theme.of(context).colorScheme.error),
+                Expanded(
+                  child: Text(
+                    l10n?.servicesSysDdnsUninstallAction ??
+                        'Uninstall DDNS Package',
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: Theme.of(context).colorScheme.error,
+                    ),
+                  ),
                 ),
               ],
             ),
@@ -1345,7 +1360,12 @@ class _ServicesSystemScreenState extends ConsumerState<ServicesSystemScreen> {
               children: [
                 const Icon(Icons.refresh, size: 18),
                 const SizedBox(width: 8),
-                Text(l10n?.servicesSysDdnsRefreshAction ?? 'Refresh Status'),
+                Expanded(
+                  child: Text(
+                    l10n?.servicesSysDdnsRefreshAction ?? 'Refresh Status',
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
               ],
             ),
           ),
@@ -2008,120 +2028,151 @@ class _ServicesSystemScreenState extends ConsumerState<ServicesSystemScreen> {
     );
   }
 
-  Future<void> _installDdnsPackage(BuildContext context) async {
+  Future<bool> _verifyBiometricForPackageChange(AppState appState) async {
+    if (!appState.biometricPreferences.requireForPackageChanges) {
+      return true;
+    }
     final l10n = AppLocalizations.of(context);
-    final appState = ref.read(appStateProvider);
-    final freeBytes = await appState.getFreeDiskSpace();
-    final isLowStorage = freeBytes != null && freeBytes < 400 * 1024;
+    final gate = await BiometricGateHelper.verify(
+      context,
+      appState: appState,
+      localizedReason:
+          l10n?.biometricPromptReasonPackageChanges ??
+          'Authenticate to install or uninstall router packages',
+    );
+    return mounted && gate.isVerified;
+  }
 
-    if (!context.mounted) return;
+  Future<void> _installDdnsPackage(BuildContext dialogContext) async {
+    final l10n = AppLocalizations.of(dialogContext);
+    final appState = ref.read(appStateProvider);
 
     final confirm = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        actionsOverflowButtonSpacing: 8,
-        actionsOverflowDirection: VerticalDirection.down,
-        title: Text(
-          l10n?.servicesSysInstallDdnsTitle ?? 'Install DDNS Scripts Package',
-        ),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                'This will install the official OpenWrt ddns-scripts core package and dynamic DNS provider scripts.\n\nDo you want to proceed?',
-              ),
-              if (isLowStorage) ...[
-                const SizedBox(height: 12),
-                Container(
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: LuciStatusColors.warning.withValues(alpha: 0.12),
-                    borderRadius: BorderRadius.circular(8),
-                    border: Border.all(
-                      color: LuciStatusColors.warning.withValues(alpha: 0.4),
-                    ),
-                  ),
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Icon(
-                        Icons.warning_amber_rounded,
-                        color: LuciStatusColors.warning,
-                        size: 20,
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          'Low Storage Warning: Only ${(freeBytes / 1024).toStringAsFixed(0)} KB available on router overlay storage. ddns-scripts requires ~350 KB. Installation may fail due to insufficient space.',
-                          style: const TextStyle(
-                            fontSize: 12,
-                            color: LuciStatusColors.warning,
-                            fontWeight: FontWeight.w500,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: Text(l10n?.actionCancel ?? 'Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: Text(l10n?.actionInstallNow ?? 'Install Now'),
-          ),
-        ],
+      context: dialogContext,
+      builder: (_) => PackageInstallDialog(
+        title:
+            l10n?.servicesSysInstallDdnsTitle ?? 'Install DDNS Scripts Package',
+        packageName: 'ddns-scripts',
+        estimatedSizeLabel: '~350 KB',
+        minRecommendedBytes: 400 * 1024,
+        permissionActionName: 'DDNS Package Installation',
+        icon: Icons.dns_outlined,
+        fallbackSubtitle: l10n?.servicesSysDdnsHeader ?? 'Dynamic DNS (DDNS)',
+        packageDescription:
+            'This will install the official OpenWrt ddns-scripts core package and dynamic DNS provider scripts.\n\nRequires active router internet access and free /overlay storage.',
       ),
     );
 
     if (confirm != true || !mounted) return;
+    if (!await _verifyBiometricForPackageChange(appState) || !mounted) return;
 
     const actionKey = 'install_ddns_scripts';
-    if (context.mounted) {
-      context.showToastLoading(
-        'Installing ddns-scripts package...',
-        actionKey: actionKey,
-      );
-    }
-
-    final res = await appState.managePackageResult(
-      packageName: 'ddns-scripts',
-      action: 'install',
+    context.showToastLoading(
+      'Installing ddns-scripts package...',
+      actionKey: actionKey,
+      timeout: const Duration(seconds: 120),
     );
 
-    if (mounted && context.mounted) {
+    late RpcResult<String> res;
+    try {
+      res = await appState.managePackageResult(
+        packageName: 'ddns-scripts',
+        action: 'install',
+      );
+
+      if (!res.isSuccess && res.isMissingPackageIndex) {
+        LuciToastManager.safeShowLoading(
+          mounted ? context : null,
+          'Updating package lists...',
+          actionKey: actionKey,
+          timeout: const Duration(seconds: 120),
+        );
+        final updateRes = await appState.updatePackageLists();
+        if (updateRes.isSuccess) {
+          LuciToastManager.safeShowLoading(
+            mounted ? context : null,
+            'Installing ddns-scripts package...',
+            actionKey: actionKey,
+            timeout: const Duration(seconds: 120),
+          );
+          res = await appState.managePackageResult(
+            packageName: 'ddns-scripts',
+            action: 'install',
+          );
+        } else {
+          res = RpcResult.failed(
+            'Package lists update failed before installing ddns-scripts:\n'
+            '${updateRes.errorMessage ?? updateRes.userFriendlyPackageError}',
+            code: updateRes.errorCode,
+          );
+        }
+      }
+    } catch (e) {
+      LuciToastManager.dismissAllLoading();
+      LuciToastManager.safeShowError(
+        mounted ? context : null,
+        'Failed to install ddns-scripts package.',
+        subtitle: LuciToastManager.parseErrorReason(e),
+        actionKey: actionKey,
+      );
+      return;
+    }
+
+    if (!mounted) {
+      LuciToastManager.dismissAllLoading();
       if (res.isSuccess) {
-        context.showToastSuccess(
+        LuciToastManager.safeShowSuccess(
+          null,
           'ddns-scripts package installed successfully!',
           actionKey: actionKey,
         );
       } else {
-        final errorSubtitle = res.isInsufficientStorage
-            ? 'Insufficient storage space on router (No space left on device).'
-            : res.userFriendlyPackageError;
-        context.showToastError(
+        LuciToastManager.safeShowError(
+          null,
           'Failed to install ddns-scripts package.',
-          subtitle: errorSubtitle,
+          subtitle: res.isInsufficientStorage
+              ? 'Insufficient storage space on router (No space left on device).'
+              : res.userFriendlyPackageError,
           actionKey: actionKey,
         );
       }
-      await appState.fetchDashboardData();
+      return;
+    }
+
+    if (res.isSuccess) {
+      LuciToastManager.safeShowSuccess(
+        context,
+        'ddns-scripts package installed successfully!',
+        actionKey: actionKey,
+      );
+      await appState.redetectCapabilities();
+      await appState.fetchDashboardData(force: true);
+    } else {
+      final errorSubtitle = res.isInsufficientStorage
+          ? 'Insufficient storage space on router (No space left on device).'
+          : res.userFriendlyPackageError;
+      LuciToastManager.safeShowError(
+        context,
+        'Failed to install ddns-scripts package.',
+        subtitle: errorSubtitle,
+        actionKey: actionKey,
+      );
+      await PackageInstallDialog.showErrorOutputDialog(
+        context,
+        packageName: 'ddns-scripts',
+        result: res,
+      );
+      if (mounted) {
+        await appState.fetchDashboardData(force: true);
+      }
     }
   }
 
-  Future<void> _confirmUninstallDdnsPackage(BuildContext context) async {
-    final l10n = AppLocalizations.of(context);
+  Future<void> _confirmUninstallDdnsPackage(BuildContext dialogContext) async {
+    final l10n = AppLocalizations.of(dialogContext);
     final appState = ref.read(appStateProvider);
     final confirm = await showDialog<bool>(
-      context: context,
+      context: dialogContext,
       builder: (ctx) => AlertDialog(
         actionsOverflowButtonSpacing: 8,
         actionsOverflowDirection: VerticalDirection.down,
@@ -2164,24 +2215,77 @@ class _ServicesSystemScreenState extends ConsumerState<ServicesSystemScreen> {
     );
 
     if (confirm != true || !mounted) return;
+    if (!await _verifyBiometricForPackageChange(appState) || !mounted) return;
 
-    final res = await appState.managePackageResult(
-      packageName: 'ddns-scripts',
-      action: 'remove',
+    const actionKey = 'uninstall_ddns_scripts';
+    final l10nPost = AppLocalizations.of(context);
+    context.showToastLoading(
+      'Uninstalling ddns-scripts package...',
+      actionKey: actionKey,
+      timeout: const Duration(seconds: 120),
     );
-    if (mounted && context.mounted) {
+
+    late RpcResult<String> res;
+    try {
+      res = await appState.managePackageResult(
+        packageName: 'ddns-scripts',
+        action: 'remove',
+      );
+    } catch (e) {
+      LuciToastManager.dismissAllLoading();
+      LuciToastManager.safeShowError(
+        mounted ? context : null,
+        l10nPost?.servicesSysDdnsUninstallFailedToast ??
+            'Failed to uninstall DDNS package.',
+        subtitle: LuciToastManager.parseErrorReason(e),
+        actionKey: actionKey,
+      );
+      return;
+    }
+
+    if (!mounted) {
+      LuciToastManager.dismissAllLoading();
       if (res.isSuccess) {
-        context.showToastSuccess(
-          l10n?.servicesSysDdnsUninstalledToast ?? 'DDNS package uninstalled.',
+        LuciToastManager.safeShowSuccess(
+          null,
+          l10nPost?.servicesSysDdnsUninstalledToast ??
+              'DDNS package uninstalled.',
+          actionKey: actionKey,
         );
       } else {
-        context.showToastError(
-          l10n?.servicesSysDdnsUninstallFailedToast ??
+        LuciToastManager.safeShowError(
+          null,
+          l10nPost?.servicesSysDdnsUninstallFailedToast ??
               'Failed to uninstall DDNS package.',
           subtitle: res.userFriendlyPackageError,
+          actionKey: actionKey,
         );
       }
-      await appState.fetchDashboardData();
+      return;
+    }
+
+    if (res.isSuccess) {
+      LuciToastManager.safeShowSuccess(
+        context,
+        l10nPost?.servicesSysDdnsUninstalledToast ??
+            'DDNS package uninstalled.',
+        actionKey: actionKey,
+      );
+      await appState.redetectCapabilities();
+      await appState.fetchDashboardData(force: true);
+    } else {
+      LuciToastManager.safeShowError(
+        context,
+        l10nPost?.servicesSysDdnsUninstallFailedToast ??
+            'Failed to uninstall DDNS package.',
+        subtitle: res.userFriendlyPackageError,
+        actionKey: actionKey,
+      );
+      await PackageInstallDialog.showErrorOutputDialog(
+        context,
+        packageName: 'ddns-scripts',
+        result: res,
+      );
     }
   }
 
@@ -2323,7 +2427,7 @@ class _ServicesSystemScreenState extends ConsumerState<ServicesSystemScreen> {
                     ),
                     child: Text(
                       res.testOutput!,
-                      style: GoogleFonts.geistMono(
+                      style: LuciTypography.monoStyle(
                         fontSize: 11,
                         color: Colors.greenAccent,
                       ),
@@ -2351,7 +2455,7 @@ class _ServicesSystemScreenState extends ConsumerState<ServicesSystemScreen> {
     final l10n = AppLocalizations.of(context);
     showDialog(
       context: context,
-      builder: (ctx) => _DdnsEditDialog(
+      builder: (ctx) => DdnsEditDialog(
         existingInstance: existingInstance,
         onSave: (instance) async {
           final appState = ref.read(appStateProvider);
@@ -2751,7 +2855,7 @@ class _CronJobEditDialogState extends State<_CronJobEditDialog> {
                   border: const OutlineInputBorder(),
                   prefixIcon: const Icon(Icons.timelapse),
                 ),
-                style: GoogleFonts.geistMono(fontSize: 13),
+                style: LuciTypography.monoStyle(fontSize: 13),
                 validator: (value) =>
                     CronValidator.validateExpression(value ?? ''),
                 onChanged: (val) {
@@ -2820,7 +2924,7 @@ class _CronJobEditDialogState extends State<_CronJobEditDialog> {
                   border: const OutlineInputBorder(),
                   prefixIcon: const Icon(Icons.terminal),
                 ),
-                style: GoogleFonts.geistMono(fontSize: 13),
+                style: LuciTypography.monoStyle(fontSize: 13),
                 validator: (value) =>
                     CronValidator.validateCommand(value ?? ''),
                 onChanged: (_) => setState(() {}),
@@ -2954,22 +3058,25 @@ class _CronJobEditDialogState extends State<_CronJobEditDialog> {
   }
 }
 
-class _DdnsEditDialog extends StatefulWidget {
+/// Dialog for creating or editing a DDNS service configuration.
+class DdnsEditDialog extends ConsumerStatefulWidget {
   final DdnsInstance? existingInstance;
   final Future<bool> Function(DdnsInstance instance) onSave;
   final Future<DdnsValidationResult> Function(DdnsInstance instance) onTest;
 
-  const _DdnsEditDialog({
+  const DdnsEditDialog({
+    super.key,
     this.existingInstance,
     required this.onSave,
     required this.onTest,
   });
 
   @override
-  State<_DdnsEditDialog> createState() => _DdnsEditDialogState();
+  ConsumerState<DdnsEditDialog> createState() => _DdnsEditDialogState();
 }
 
-class _DdnsEditDialogState extends State<_DdnsEditDialog> {
+class _DdnsEditDialogState extends ConsumerState<DdnsEditDialog>
+    with WidgetsBindingObserver {
   final _formKey = GlobalKey<FormState>();
   late TextEditingController _nameController;
   late TextEditingController _lookupHostController;
@@ -2989,21 +3096,37 @@ class _DdnsEditDialogState extends State<_DdnsEditDialog> {
   late bool _enabled;
   late bool _useHttps;
   bool _obscurePassword = true;
+  bool _passwordLocked = false;
   bool _isSaving = false;
   bool _isTesting = false;
   DdnsValidationResult? _testResult;
 
+  String get _effectivePassword {
+    final existing = widget.existingInstance?.password ?? '';
+    return (_passwordLocked && _passwordController.text.isEmpty)
+        ? existing
+        : _passwordController.text;
+  }
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     final inst = widget.existingInstance;
+    final appState = ref.read(appStateProvider);
     _selectedServiceName =
         inst?.serviceName ?? kDdnsProviderPresets.first.serviceName;
     _nameController = TextEditingController(text: inst?.name ?? 'myddns_ipv4');
     _lookupHostController = TextEditingController(text: inst?.lookupHost ?? '');
     _domainController = TextEditingController(text: inst?.domain ?? '');
     _usernameController = TextEditingController(text: inst?.username ?? '');
-    _passwordController = TextEditingController(text: inst?.password ?? '');
+    _passwordLocked =
+        appState.biometricPreferences.requireForServicePasswords &&
+        inst != null &&
+        inst.password.isNotEmpty;
+    _passwordController = TextEditingController(
+      text: _passwordLocked ? '' : (inst?.password ?? ''),
+    );
     _updateUrlController = TextEditingController(text: inst?.updateUrl ?? '');
     _ipUrlController = TextEditingController(
       text: (inst?.ipUrl != null && inst!.ipUrl.isNotEmpty)
@@ -3032,7 +3155,7 @@ class _DdnsEditDialogState extends State<_DdnsEditDialog> {
         _lookupHostController.text.trim() != inst.lookupHost ||
         _domainController.text.trim() != inst.domain ||
         _usernameController.text.trim() != inst.username ||
-        _passwordController.text.trim() != inst.password ||
+        _effectivePassword.trim() != inst.password ||
         _selectedServiceName != inst.serviceName ||
         _interface != inst.interface ||
         _ipSource != inst.ipSource ||
@@ -3044,8 +3167,85 @@ class _DdnsEditDialogState extends State<_DdnsEditDialog> {
         _useHttps != inst.useHttps;
   }
 
+  void _relockPasswordIfProtected() {
+    if (!mounted) return;
+    final appState = ref.read(appStateProvider);
+    if (BiometricGateHelper.isAuthenticating(appState)) return;
+    final existing = widget.existingInstance?.password ?? '';
+    if (appState.biometricPreferences.requireForServicePasswords &&
+        existing.isNotEmpty &&
+        (!_obscurePassword ||
+            (!_passwordLocked && _passwordController.text == existing))) {
+      _passwordController.clear();
+      setState(() {
+        _obscurePassword = true;
+        _passwordLocked = true;
+      });
+    } else if (!_obscurePassword) {
+      setState(() => _obscurePassword = true);
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    super.didChangeAppLifecycleState(state);
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
+      _relockPasswordIfProtected();
+    }
+  }
+
+  Future<void> _togglePasswordVisibility() async {
+    final appState = ref.read(appStateProvider);
+    final requiresBio =
+        appState.biometricPreferences.requireForServicePasswords;
+    final existing = widget.existingInstance?.password ?? '';
+    final l10n = AppLocalizations.of(context);
+
+    if (_obscurePassword) {
+      if (requiresBio &&
+          existing.isNotEmpty &&
+          (_passwordLocked || _passwordController.text == existing)) {
+        final gate = await BiometricGateHelper.verify(
+          context,
+          appState: appState,
+          localizedReason:
+              l10n?.biometricPromptReasonServicePassword ??
+              'Authenticate to reveal saved service password or token',
+        );
+        if (!mounted) return;
+        if (gate.wasWiped) {
+          Navigator.pop(context);
+          return;
+        }
+        if (!gate.isVerified) return;
+        setState(() {
+          _passwordLocked = false;
+          _passwordController.text = existing;
+          _obscurePassword = false;
+        });
+        return;
+      }
+      setState(() => _obscurePassword = false);
+    } else {
+      setState(() {
+        _obscurePassword = true;
+        if (requiresBio &&
+            existing.isNotEmpty &&
+            _passwordController.text == existing) {
+          _passwordController.clear();
+          _passwordLocked = true;
+        }
+      });
+    }
+  }
+
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _obscurePassword = true;
+    _passwordController.clear();
     _nameController.dispose();
     _lookupHostController.dispose();
     _domainController.dispose();
@@ -3071,7 +3271,7 @@ class _DdnsEditDialogState extends State<_DdnsEditDialog> {
       lookupHost: _lookupHostController.text.trim(),
       domain: _domainController.text.trim(),
       username: _usernameController.text.trim(),
-      password: _passwordController.text.trim(),
+      password: _effectivePassword.trim(),
       interface: _interface,
       ipSource: _ipSource,
       ipUrl: _ipUrlController.text.trim(),
@@ -3314,23 +3514,38 @@ class _DdnsEditDialogState extends State<_DdnsEditDialog> {
                 ),
                 const SizedBox(height: 12),
                 TextFormField(
+                  key: const ValueKey('ddns_pass_field'),
                   controller: _passwordController,
                   obscureText: _obscurePassword,
                   decoration: InputDecoration(
                     labelText: 'Password / API Token',
-                    hintText: preset.passwordHint,
+                    hintText:
+                        (_passwordLocked && _passwordController.text.isEmpty)
+                        ? (l10n?.biometricSavedPasswordProtectedHint ??
+                              'Saved password hidden until verified')
+                        : preset.passwordHint,
+                    helperText:
+                        (_passwordLocked && _passwordController.text.isEmpty)
+                        ? (l10n?.biometricLoginLockedHelper ??
+                              'Saved profile password is locked behind biometrics')
+                        : null,
+                    helperMaxLines: 2,
                     prefixIcon: const Icon(Icons.lock_outline),
                     suffixIcon: IconButton(
+                      key: const ValueKey('ddns_pass_visibility_btn'),
                       icon: Icon(
                         _obscurePassword
-                            ? Icons.visibility_outlined
-                            : Icons.visibility_off_outlined,
+                            ? Icons.visibility_off_outlined
+                            : Icons.visibility_outlined,
                       ),
-                      onPressed: () =>
-                          setState(() => _obscurePassword = !_obscurePassword),
+                      onPressed: _togglePasswordVisibility,
                     ),
                   ),
-                  onChanged: (_) => setState(() {}),
+                  onChanged: (val) => setState(() {
+                    if (_passwordLocked && val.isNotEmpty) {
+                      _passwordLocked = false;
+                    }
+                  }),
                 ),
                 const SizedBox(height: 12),
 
@@ -3652,7 +3867,7 @@ class _DdnsEditDialogState extends State<_DdnsEditDialog> {
                             ),
                             child: Text(
                               _testResult!.testOutput!,
-                              style: GoogleFonts.geistMono(
+                              style: LuciTypography.monoStyle(
                                 fontSize: 10,
                                 color: Colors.greenAccent,
                               ),

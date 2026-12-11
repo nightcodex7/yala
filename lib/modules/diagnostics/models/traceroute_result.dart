@@ -77,6 +77,12 @@ class TracerouteResult {
     timestamp: DateTime.now(),
   );
 
+  static final RegExp _hopLineRegex = RegExp(r'^\s*(\d+)\s+(.+)$');
+  static final RegExp _rttRegex = RegExp(r'([0-9.]+)\s*ms');
+  static final RegExp _hostIpRegex = RegExp(r'^([^\s(]+)\s+\(([^)]+)\)');
+  static final RegExp _whitespaceRegex = RegExp(r'\s+');
+  static final RegExp _ipLiteralRegex = RegExp(r'^[0-9a-fA-F.:]+$');
+
   /// Parses OpenWrt BusyBox or standard traceroute output.
   factory TracerouteResult.parse(
     String target,
@@ -102,12 +108,9 @@ class TracerouteResult {
     // " 2  router.lan (192.168.1.1)  1.234 ms  1.100 ms"
     // " 3  *"
     // " 4  202.88.156.197  3.468 ms"
-    final hopRegex = RegExp(r'^\s*(\d+)\s+(.+)$');
-    final rttRegex = RegExp(r'([0-9.]+)\s*ms');
-
     for (final line in lines) {
       final trimmed = line.trim();
-      final match = hopRegex.firstMatch(trimmed);
+      final match = _hopLineRegex.firstMatch(trimmed);
       if (match == null) continue;
 
       final hopNum = int.tryParse(match.group(1) ?? '');
@@ -121,7 +124,7 @@ class TracerouteResult {
 
       // Extract all RTT values
       final rtts = <double>[];
-      for (final rttMatch in rttRegex.allMatches(rest)) {
+      for (final rttMatch in _rttRegex.allMatches(rest)) {
         final val = double.tryParse(rttMatch.group(1) ?? '');
         if (val != null) rtts.add(val);
       }
@@ -131,15 +134,14 @@ class TracerouteResult {
       String? ip;
 
       // Pattern: hostname (IP) ...
-      final hostIpRegex = RegExp(r'^([^\s(]+)\s+\(([^)]+)\)');
-      final hostIpMatch = hostIpRegex.firstMatch(rest);
+      final hostIpMatch = _hostIpRegex.firstMatch(rest);
       if (hostIpMatch != null) {
         host = hostIpMatch.group(1);
         ip = hostIpMatch.group(2);
       } else {
         // Pattern: IP or host without parens
-        final firstWord = rest.split(RegExp(r'\s+')).first;
-        if (RegExp(r'^[0-9a-fA-F.:]+$').hasMatch(firstWord)) {
+        final firstWord = rest.split(_whitespaceRegex).first;
+        if (_ipLiteralRegex.hasMatch(firstWord)) {
           ip = firstWord;
         } else {
           host = firstWord;

@@ -3,40 +3,53 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import 'dart:async';
-import 'dart:io';
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform, kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:local_auth/local_auth.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher_string.dart';
 import 'package:yet_another_luci_app/config/app_config.dart';
+import 'package:yet_another_luci_app/design/luci_theme.dart';
 import 'package:yet_another_luci_app/services/local_network_permission_service.dart';
 import 'package:yet_another_luci_app/main.dart';
 import 'package:yet_another_luci_app/utils/gateway_utils.dart';
+import 'package:yet_another_luci_app/utils/http_client_manager.dart';
+import 'package:yet_another_luci_app/utils/router_address_formatter.dart';
 import 'package:yet_another_luci_app/utils/url_parser.dart';
 import 'package:yet_another_luci_app/widgets/luci_toast.dart';
+import 'package:yet_another_luci_app/widgets/router_address_field.dart';
 import 'package:yet_another_luci_app/widgets/router_discovery_sheet.dart';
 import 'package:yet_another_luci_app/widgets/theme_router_logo.dart';
 import 'package:yet_another_luci_app/widgets/luci_smooth_spinner.dart';
 import 'package:yet_another_luci_app/screens/main_screen.dart';
 import 'package:yet_another_luci_app/screens/manage_routers_screen.dart';
 import 'package:yet_another_luci_app/models/router.dart' as model;
+import 'package:yet_another_luci_app/services/interfaces/api_service_interface.dart';
 import 'package:yet_another_luci_app/services/router_service.dart';
+import 'package:yet_another_luci_app/state/app_state.dart';
 import 'package:yet_another_luci_app/utils/os_platform_integration.dart';
 import 'package:yet_another_luci_app/l10n/app_localizations.dart';
+import 'package:yet_another_luci_app/services/interfaces/biometric_auth_service_interface.dart';
+import 'package:yet_another_luci_app/widgets/biometric_gate_helper.dart';
 import 'package:yet_another_luci_app/widgets/language_picker_dialog.dart';
+import 'package:yet_another_luci_app/widgets/uhttpd_ubus_setup_dialog.dart';
 
 class LoginScreen extends ConsumerStatefulWidget {
   final String? initialIp;
   final String? initialUsername;
   final String? initialPassword;
+  final bool autoPromptBiometrics;
 
   const LoginScreen({
     super.key,
     this.initialIp,
     this.initialUsername,
     this.initialPassword,
+    this.autoPromptBiometrics = false,
   });
 
   @override
@@ -44,7 +57,7 @@ class LoginScreen extends ConsumerStatefulWidget {
 }
 
 class _LoginScreenState extends ConsumerState<LoginScreen>
-    with TickerProviderStateMixin {
+    with TickerProviderStateMixin, WidgetsBindingObserver {
   final _formKey = GlobalKey<FormState>();
   final _ipController = TextEditingController();
   final _profileNameController = TextEditingController();
@@ -60,10 +73,19 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
   String? _selectedProfileId;
   bool _isNewRouterMode = false;
   bool _isProfileNameExpanded = false;
+  bool _useHttps = false;
+  bool _isHttpsExpanded = false;
+  bool _isProgrammaticIpUpdate = false;
+  bool _savedPasswordLocked = false;
+  bool _useManualPassword = false;
+  bool _didRunAutoPrompt = false;
+  bool _isProgrammaticPasswordUpdate = false;
+  bool _iosUsesFaceId = false;
 
   bool _isConnecting = false;
   bool _passwordVisible = false;
   bool _detectingGatewayIp = false;
+  bool _suppressFocusActivity = false;
   late AnimationController _logoAnimController;
   late AnimationController _progressAnimController;
   bool _isActivatingReviewerMode = false;
@@ -102,46 +124,9 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
     bool isMobileData = false;
 
     try {
-      final interfaces = await NetworkInterface.list(
-        type: InternetAddressType.IPv4,
-        includeLinkLocal: false,
-      );
-
-      NetworkInterface? wifiOrEthInterface;
-
-      // 1. Check for active Wi-Fi or Ethernet interfaces (wlan, wifi, wl, eth, en, lan)
-      for (final interface in interfaces) {
-        if (GatewayUtils.isWifiOrEthernetInterface(interface.name) &&
-            interface.addresses.any(
-              (a) => !a.isLoopback && a.type == InternetAddressType.IPv4,
-            )) {
-          wifiOrEthInterface = interface;
-          break;
-        }
-      }
-
-      // 2. Check if mobile data / cellular interface is active and NO Wi-Fi/Ethernet interface is found
-      if (wifiOrEthInterface == null) {
-        final hasMobileInterface = interfaces.any(
-          (interface) => GatewayUtils.isMobileDataInterface(interface.name),
-        );
-
-        if (hasMobileInterface) {
-          isMobileData = true;
-        }
-      }
-
-      if (wifiOrEthInterface != null) {
-        for (final addr in wifiOrEthInterface.addresses) {
-          if (!addr.isLoopback && addr.type == InternetAddressType.IPv4) {
-            final parts = addr.address.split('.');
-            if (parts.length == 4) {
-              foundGateway = '${parts[0]}.${parts[1]}.${parts[2]}.1';
-              break;
-            }
-          }
-        }
-      }
+      final detected = await GatewayUtils.detectNetworkInfo();
+      foundGateway = detected.gatewayIp;
+      isMobileData = detected.isCellularActive && detected.localIp == null;
 
       if (mounted) {
         final l10n = AppLocalizations.of(context);
@@ -158,10 +143,19 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
             );
           }
         } else if (foundGateway != null) {
-          _autoFilledIp = foundGateway;
+          final parsedGateway = RouterAddressFormatter.parseInitialAddress(
+            foundGateway,
+          );
+          final cleanGateway = parsedGateway.cleanAddress;
+          _autoFilledIp = cleanGateway;
           // When triggered manually (!isOnInit) or if field is empty, update the input field
           if (!isOnInit || _ipController.text.trim().isEmpty) {
-            _ipController.text = foundGateway;
+            _setIpTextProgrammatically(cleanGateway);
+            if (parsedGateway.explicitUseHttps != null || !isOnInit) {
+              setState(() {
+                _useHttps = parsedGateway.explicitUseHttps ?? false;
+              });
+            }
           }
           if (!_hasDismissedAutoFillHint) {
             nextShowHint = true;
@@ -173,7 +167,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
           if (!isOnInit) {
             context.showToastSuccess(
               l10n?.loginGatewayDetected ?? 'Gateway IP Detected',
-              subtitle: foundGateway,
+              subtitle: cleanGateway,
               showProgressBar: false,
             );
           }
@@ -209,11 +203,63 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
 
   void _onOtherFieldActivity() {
     final appState = ref.read(appStateProvider);
-    if (appState.errorMessage != null) {
-      appState.setError(null);
+    if (appState.errorMessage != null || appState.lastAuthStatus != null) {
+      appState.clearLoginError();
     }
     if (_showAutoFillHint && _autoFillHintTimer == null) {
       _startHintTimeout();
+    }
+  }
+
+  void _clearActiveLoginError() {
+    final appState = ref.read(appStateProvider);
+    appState.clearLoginError();
+    LuciToastManager.dismissAll();
+  }
+
+  void _onPasswordTextChanged() {
+    if (_isProgrammaticPasswordUpdate) return;
+    if (_savedPasswordLocked && _passwordController.text.isNotEmpty) {
+      setState(() {
+        _savedPasswordLocked = false;
+        _useManualPassword = true;
+      });
+    }
+  }
+
+  void _setIpTextProgrammatically(String value) {
+    _isProgrammaticIpUpdate = true;
+    try {
+      _ipController.text = value;
+    } finally {
+      _isProgrammaticIpUpdate = false;
+    }
+  }
+
+  void _clearIpProgrammatically() {
+    _isProgrammaticIpUpdate = true;
+    try {
+      _ipController.clear();
+    } finally {
+      _isProgrammaticIpUpdate = false;
+    }
+  }
+
+  void _setPasswordTextProgrammatically(String value) {
+    _isProgrammaticPasswordUpdate = true;
+    try {
+      _passwordController.text = value;
+    } finally {
+      _isProgrammaticPasswordUpdate = false;
+    }
+  }
+
+  void _clearPasswordProgrammatically() {
+    _isProgrammaticPasswordUpdate = true;
+    try {
+      _passwordController.clear();
+    } finally {
+      _isProgrammaticPasswordUpdate = false;
     }
   }
 
@@ -227,6 +273,17 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
   }
 
   Future<void> _initializeLoginScreenState() async {
+    final appState = ref.read(appStateProvider);
+    if (!appState.isBiometricPreferencesHydrated) {
+      try {
+        await appState.initializationFuture;
+      } catch (_) {
+        // Proceed fail-closed with default checks below.
+      }
+      if (!mounted) return;
+      _syncLockStateAfterHydration();
+    }
+
     try {
       final prefs = await SharedPreferences.getInstance();
       final hintDismissed =
@@ -241,17 +298,206 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
     } catch (_) {
       // Guardrail: ignore storage failure
     }
+
+    if (!mounted) return;
+    await _syncOsSecurityAvailabilityOnLogin();
+    if (!mounted) return;
+    _maybeTriggerAutoBiometricPrompt();
+  }
+
+  Future<void> _syncOsSecurityAvailabilityOnLogin() async {
+    if (!mounted) return;
+    final appState = ref.read(appStateProvider);
+    final service = appState.biometricAuthService;
+    if (service == null) return;
+    final availability = await service.checkAvailability();
+    if (!mounted) return;
+    final iosFaceId =
+        !kIsWeb &&
+        defaultTargetPlatform == TargetPlatform.iOS &&
+        availability.availableBiometrics.contains(BiometricType.face) &&
+        !availability.availableBiometrics.contains(BiometricType.fingerprint);
+    if (_iosUsesFaceId != iosFaceId) {
+      setState(() {
+        _iosUsesFaceId = iosFaceId;
+      });
+    }
+    final hasOsSecurity = availability.canAuthenticate(biometricOnly: false);
+    if (appState.biometricPreferences.anyEnabled && !hasOsSecurity) {
+      appState.setOsSecurityUnavailableForSession(true);
+      _syncLockStateAfterHydration();
+    } else if (appState.osSecurityUnavailableForSession && hasOsSecurity) {
+      appState.setOsSecurityUnavailableForSession(false);
+      _syncLockStateAfterHydration();
+    }
+  }
+
+  model.Router? _resolveSelectedRouter(AppState appState) {
+    final profileId = _selectedProfileId;
+    if (profileId == null || profileId.isEmpty) return null;
+    return appState.routers
+        .where((r) => !RouterService.isMockRouter(r) && r.id == profileId)
+        .firstOrNull;
+  }
+
+  String? _resolveCandidateSavedPassword(AppState appState) {
+    if (_isNewRouterMode) return null;
+    final selected = _resolveSelectedRouter(appState);
+    if (selected != null && selected.password.isNotEmpty) {
+      return selected.password;
+    }
+    if (widget.initialPassword != null && widget.initialPassword!.isNotEmpty) {
+      return widget.initialPassword;
+    }
+    return null;
+  }
+
+  void _syncLockStateAfterHydration() {
+    final appState = ref.read(appStateProvider);
+    final prefs = appState.biometricPreferences;
+    final candidatePassword = _resolveCandidateSavedPassword(appState);
+    final hasSaved = candidatePassword != null && candidatePassword.isNotEmpty;
+    final isSessionLocked = appState.isBiometricOrDeviceLockBlockedForSession;
+
+    setState(() {
+      if (isSessionLocked && hasSaved) {
+        _useManualPassword = true;
+        _savedPasswordLocked = false;
+        _passwordVisible = false;
+        _clearPasswordProgrammatically();
+      } else if (!appState.isBiometricPreferencesHydrated ||
+          prefs.protectsLoginScreenSavedCredentials) {
+        _savedPasswordLocked = hasSaved && !_useManualPassword;
+        if (!_useManualPassword) {
+          _clearPasswordProgrammatically();
+          _passwordVisible = false;
+        }
+      } else {
+        _savedPasswordLocked = false;
+        if (!_useManualPassword &&
+            _passwordController.text.isEmpty &&
+            hasSaved) {
+          _setPasswordTextProgrammatically(candidatePassword);
+        }
+      }
+    });
+  }
+
+  void _maybeTriggerAutoBiometricPrompt() {
+    if (_didRunAutoPrompt || _isConnecting) return;
+    final appState = ref.read(appStateProvider);
+    final prefs = appState.biometricPreferences;
+    if (!appState.isBiometricPreferencesHydrated) return;
+    if (appState.isBiometricOrDeviceLockBlockedForSession) return;
+    if (!widget.autoPromptBiometrics ||
+        !prefs.requireForProfileLogin ||
+        !prefs.autoPromptOnLaunch) {
+      return;
+    }
+    if (_isNewRouterMode || _useManualPassword || _selectedProfileId == null) {
+      return;
+    }
+    final candidatePassword = _resolveCandidateSavedPassword(appState);
+    if (candidatePassword == null || candidatePassword.isEmpty) return;
+
+    _didRunAutoPrompt = true;
+    unawaited(_connect());
+  }
+
+  void _enterManualPasswordMode() {
+    if (!mounted) return;
+    setState(() {
+      _useManualPassword = true;
+      _savedPasswordLocked = false;
+      _passwordVisible = false;
+      _clearPasswordProgrammatically();
+    });
+    _passwordFocusNode.requestFocus();
+  }
+
+  void _enterBiometricLoginMode() {
+    if (!mounted) return;
+    final appState = ref.read(appStateProvider);
+    if (appState.isBiometricOrDeviceLockBlockedForSession ||
+        !appState.biometricPreferences.requireForProfileLogin ||
+        _isNewRouterMode) {
+      return;
+    }
+    final candidatePassword = _resolveCandidateSavedPassword(appState);
+    if (candidatePassword == null || candidatePassword.isEmpty) return;
+
+    _passwordFocusNode.unfocus();
+    setState(() {
+      _useManualPassword = false;
+      _savedPasswordLocked = true;
+      _passwordVisible = false;
+      _clearPasswordProgrammatically();
+    });
+  }
+
+  void _relockSavedPasswordIfProtected() {
+    if (!mounted) return;
+    final appState = ref.read(appStateProvider);
+    if (BiometricGateHelper.isAuthenticating(appState)) return;
+    appState.biometricAuthService?.clearScopedGrants();
+
+    if (appState.isBiometricOrDeviceLockBlockedForSession) {
+      if (!_useManualPassword || _savedPasswordLocked) {
+        setState(() {
+          _useManualPassword = true;
+          _savedPasswordLocked = false;
+          _passwordVisible = false;
+          _clearPasswordProgrammatically();
+        });
+      }
+      return;
+    }
+
+    final prefs = appState.biometricPreferences;
+    final candidatePassword = _resolveCandidateSavedPassword(appState);
+    final hasSaved = candidatePassword != null && candidatePassword.isNotEmpty;
+
+    if (prefs.protectsLoginScreenSavedCredentials &&
+        hasSaved &&
+        !_useManualPassword) {
+      setState(() {
+        _passwordVisible = false;
+        _savedPasswordLocked = true;
+        _clearPasswordProgrammatically();
+      });
+    } else if (_passwordVisible && prefs.requireForRouterPasswords) {
+      setState(() {
+        _passwordVisible = false;
+        if (!_useManualPassword && hasSaved) {
+          _savedPasswordLocked = true;
+          _clearPasswordProgrammatically();
+        }
+      });
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    super.didChangeAppLifecycleState(state);
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
+      _relockSavedPasswordIfProtected();
+    } else if (state == AppLifecycleState.resumed) {
+      unawaited(_syncOsSecurityAvailabilityOnLogin());
+    }
   }
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
 
     // 1. Pre-fill form fields synchronously from constructor arguments or selectedRouter BEFORE adding listeners
-    final rawRouter = ref.read(appStateProvider).selectedRouter;
+    final appState = ref.read(appStateProvider);
+    final rawRouter = appState.selectedRouter;
     final isMock =
-        RouterService.isMockRouter(rawRouter) ||
-        ref.read(appStateProvider).reviewerModeEnabled;
+        RouterService.isMockRouter(rawRouter) || appState.reviewerModeEnabled;
     final currentRouter = isMock ? null : rawRouter;
     _selectedProfileId = currentRouter?.id;
     if (currentRouter?.name != null && currentRouter!.name!.isNotEmpty) {
@@ -261,31 +507,27 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
     final user = widget.initialUsername ?? currentRouter?.username;
     final pass = widget.initialPassword ?? currentRouter?.password;
 
-    if (ip != null && ip.isNotEmpty) {
-      _ipController.text =
-          (currentRouter != null &&
-              currentRouter.useHttps &&
-              !ip.startsWith('https://'))
-          ? 'https://$ip'
-          : ip;
+    final initialAddressParsed = (ip != null && ip.isNotEmpty)
+        ? RouterAddressFormatter.parseInitialAddress(ip)
+        : null;
+    if (initialAddressParsed != null) {
+      _setIpTextProgrammatically(initialAddressParsed.cleanAddress);
     }
     if (user != null && user.isNotEmpty) {
       _usernameController.text = user;
     } else {
       _usernameController.text = 'root';
     }
-    if (pass != null && pass.isNotEmpty) {
-      _passwordController.text = pass;
-    }
 
     // Resolve profile ID from allRouters if not already matched
+    model.Router? matchedInitialRouter = currentRouter;
     if (_selectedProfileId == null && ip != null) {
-      final cleanIp = ip
-          .replaceFirst('https://', '')
-          .replaceFirst('http://', '')
-          .replaceAll('/', '')
-          .trim();
-      final allRouters = ref.read(appStateProvider).routers;
+      final cleanIp =
+          (initialAddressParsed?.cleanAddress ??
+                  RouterAddressFormatter.stripSchemeKeepPort(ip))
+              .replaceAll('/', '')
+              .trim();
+      final allRouters = appState.routers;
       final match = allRouters
           .where(
             (r) =>
@@ -294,6 +536,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
           )
           .firstOrNull;
       if (match != null) {
+        matchedInitialRouter = match;
         _selectedProfileId = match.id;
         if (_profileNameController.text.isEmpty && match.name != null) {
           _profileNameController.text = match.name!;
@@ -301,8 +544,37 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
       }
     }
 
+    _useHttps =
+        initialAddressParsed?.explicitUseHttps ??
+        matchedInitialRouter?.useHttps ??
+        false;
+
     _isNewRouterMode = _selectedProfileId == null;
     _isProfileNameExpanded = _isNewRouterMode;
+
+    // Never populate saved/initial passwords before BiometricPreferences hydrate
+    // or while login/password protection is active.
+    final resolvedPass = !_isNewRouterMode
+        ? (_resolveSelectedRouter(appState)?.password ?? pass)
+        : pass;
+    final hasSavedPass = resolvedPass != null && resolvedPass.isNotEmpty;
+    final shouldMask =
+        !appState.isBiometricPreferencesHydrated ||
+        appState.biometricPreferences.protectsLoginScreenSavedCredentials;
+
+    if (appState.isBiometricOrDeviceLockBlockedForSession &&
+        !_isNewRouterMode &&
+        hasSavedPass) {
+      _useManualPassword = true;
+      _savedPasswordLocked = false;
+      _clearPasswordProgrammatically();
+    } else if (shouldMask) {
+      _savedPasswordLocked = !_isNewRouterMode && hasSavedPass;
+      _clearPasswordProgrammatically();
+    } else if (hasSavedPass) {
+      _savedPasswordLocked = false;
+      _setPasswordTextProgrammatically(resolvedPass);
+    }
 
     // 2. Attach focus & controller listeners after initial controller text assignment
     _ipController.addListener(_onIpChanged);
@@ -311,6 +583,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
     _passwordFocusNode.addListener(() => _handleFieldFocus(_passwordFocusNode));
     _usernameController.addListener(_onOtherFieldActivity);
     _passwordController.addListener(_onOtherFieldActivity);
+    _passwordController.addListener(_onPasswordTextChanged);
 
     _logoAnimController = AnimationController(
       vsync: this,
@@ -328,35 +601,76 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
     });
   }
 
-  void _selectProfile(model.Router router) {
+  void _applySelectedProfile(model.Router router) {
     if (RouterService.isMockRouter(router)) return;
+    _clearActiveLoginError();
+    final appState = ref.read(appStateProvider);
+    final isSessionLocked = appState.isBiometricOrDeviceLockBlockedForSession;
+    final shouldMask =
+        !appState.isBiometricPreferencesHydrated ||
+        appState.biometricPreferences.protectsLoginScreenSavedCredentials;
+
     setState(() {
       _isNewRouterMode = false;
       _isProfileNameExpanded = false;
+      _isHttpsExpanded = false;
+      _useManualPassword = isSessionLocked && router.password.isNotEmpty;
+      _passwordVisible = false;
       _selectedProfileId = router.id;
+      _useHttps = router.useHttps;
       _profileNameController.text = router.name ?? '';
-      _ipController.text =
-          (router.useHttps && !router.ipAddress.startsWith('https://'))
-          ? 'https://${router.ipAddress}'
-          : router.ipAddress;
+      _setIpTextProgrammatically(
+        RouterAddressFormatter.stripSchemeKeepPort(router.ipAddress),
+      );
       _usernameController.text = router.username;
-      _passwordController.text = router.password;
+      if (isSessionLocked && router.password.isNotEmpty) {
+        _savedPasswordLocked = false;
+        _clearPasswordProgrammatically();
+      } else if (shouldMask && router.password.isNotEmpty) {
+        _savedPasswordLocked = true;
+        _clearPasswordProgrammatically();
+      } else {
+        _savedPasswordLocked = false;
+        _setPasswordTextProgrammatically(router.password);
+      }
     });
-    ref.read(appStateProvider).routerService?.selectRouter(router.id);
+    appState.routerService?.selectRouter(router.id);
+  }
+
+  void _onProfileChipSelected(model.Router router) {
+    if (RouterService.isMockRouter(router) || _isConnecting) {
+      return;
+    }
+    _clearActiveLoginError();
+    if (!_isNewRouterMode && _selectedProfileId == router.id) {
+      return;
+    }
+
+    _applySelectedProfile(router);
   }
 
   void _setupNewRouterProfile() {
+    _clearActiveLoginError();
     setState(() {
       _isNewRouterMode = true;
       _isProfileNameExpanded = true;
+      _isHttpsExpanded = false;
       _selectedProfileId = null;
+      _savedPasswordLocked = false;
+      _useManualPassword = false;
+      _passwordVisible = false;
       _profileNameController.clear();
-      _passwordController.clear();
+      _clearPasswordProgrammatically();
       _usernameController.text = 'root';
       if (_autoFilledIp != null && _autoFilledIp!.isNotEmpty) {
-        _ipController.text = _autoFilledIp!;
+        final parsedAuto = RouterAddressFormatter.parseInitialAddress(
+          _autoFilledIp!,
+        );
+        _useHttps = parsedAuto.explicitUseHttps ?? false;
+        _setIpTextProgrammatically(parsedAuto.cleanAddress);
       } else {
-        _ipController.clear();
+        _useHttps = false;
+        _clearIpProgrammatically();
       }
     });
     _detectGatewayIp();
@@ -388,47 +702,104 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
               .where((r) => !RouterService.isMockRouter(r))
               .firstOrNull;
     if (activeRouter != null) {
-      _selectProfile(activeRouter);
+      _applySelectedProfile(activeRouter);
     } else {
       _setupNewRouterProfile();
     }
   }
 
   void _onIpChanged() {
-    if (mounted) {
-      final appState = ref.read(appStateProvider);
-      if (appState.errorMessage != null) {
-        appState.setError(null);
-      }
-      if (_isNewRouterMode) {
-        return;
-      }
-      final input = _ipController.text.trim();
-      final cleanInput = input
-          .replaceFirst('https://', '')
-          .replaceFirst('http://', '')
-          .replaceAll('/', '')
-          .trim();
-      final matchingRouter = appState.routers
-          .where(
-            (r) =>
-                !RouterService.isMockRouter(r) &&
-                (r.ipAddress == input || r.ipAddress == cleanInput),
-          )
-          .firstOrNull;
-      if (matchingRouter != null) {
-        if (_selectedProfileId != matchingRouter.id) {
-          setState(() {
-            _selectedProfileId = matchingRouter.id;
-            _profileNameController.text = matchingRouter.name ?? '';
-            _isProfileNameExpanded = false;
-          });
+    if (_isProgrammaticIpUpdate || !mounted) return;
+
+    bool? extractedHttps;
+    _isProgrammaticIpUpdate = true;
+    try {
+      extractedHttps = RouterAddressField.syncControllerScheme(_ipController);
+    } finally {
+      _isProgrammaticIpUpdate = false;
+    }
+    if (extractedHttps != null &&
+        (_useHttps != extractedHttps || extractedHttps)) {
+      setState(() {
+        _useHttps = extractedHttps!;
+        if (extractedHttps) {
+          _isHttpsExpanded = true;
         }
-      } else if (_selectedProfileId != null) {
+      });
+    }
+
+    final appState = ref.read(appStateProvider);
+    if (appState.errorMessage != null || appState.lastAuthStatus != null) {
+      appState.clearLoginError();
+    }
+    if (_isNewRouterMode) {
+      return;
+    }
+    final input = _ipController.text.trim();
+    final cleanInput = RouterAddressFormatter.stripSchemeKeepPort(
+      input,
+    ).replaceAll('/', '').trim();
+    final matchingCandidates = appState.routers
+        .where(
+          (r) =>
+              !RouterService.isMockRouter(r) &&
+              (r.ipAddress == input || r.ipAddress == cleanInput),
+        )
+        .toList();
+    final matchingRouter =
+        matchingCandidates
+            .where((r) => r.id == _selectedProfileId || r.useHttps == _useHttps)
+            .firstOrNull ??
+        (matchingCandidates.length == 1 ? matchingCandidates.single : null);
+    if (matchingRouter != null) {
+      final allowIpProfileAutoSelect =
+          _selectedProfileId == matchingRouter.id ||
+          !appState.biometricPreferences.requireForProfileSwitch;
+      if (allowIpProfileAutoSelect && _selectedProfileId != matchingRouter.id) {
+        final isSessionLocked =
+            appState.isBiometricOrDeviceLockBlockedForSession;
+        final shouldMask =
+            !appState.isBiometricPreferencesHydrated ||
+            appState.biometricPreferences.protectsLoginScreenSavedCredentials;
+        setState(() {
+          _selectedProfileId = matchingRouter.id;
+          if (extractedHttps == null) {
+            _useHttps = matchingRouter.useHttps;
+            _isHttpsExpanded = false;
+          }
+          _profileNameController.text = matchingRouter.name ?? '';
+          _isProfileNameExpanded = false;
+          _useManualPassword =
+              isSessionLocked && matchingRouter.password.isNotEmpty;
+          _passwordVisible = false;
+          if (isSessionLocked && matchingRouter.password.isNotEmpty) {
+            _savedPasswordLocked = false;
+            _clearPasswordProgrammatically();
+          } else if (shouldMask && matchingRouter.password.isNotEmpty) {
+            _savedPasswordLocked = true;
+            _clearPasswordProgrammatically();
+          } else {
+            _savedPasswordLocked = false;
+            _setPasswordTextProgrammatically(matchingRouter.password);
+          }
+        });
+      } else if (!allowIpProfileAutoSelect && _selectedProfileId != null) {
         setState(() {
           _selectedProfileId = null;
+          _savedPasswordLocked = false;
+          _useManualPassword = false;
+          _passwordVisible = false;
+          _clearPasswordProgrammatically();
         });
       }
+    } else if (_selectedProfileId != null) {
+      setState(() {
+        _selectedProfileId = null;
+        _savedPasswordLocked = false;
+        _useManualPassword = false;
+        _passwordVisible = false;
+        _clearPasswordProgrammatically();
+      });
     }
   }
 
@@ -550,7 +921,9 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
 
   void _handleFieldFocus(FocusNode focusNode) {
     if (focusNode.hasFocus) {
-      _onOtherFieldActivity();
+      if (!_suppressFocusActivity) {
+        _onOtherFieldActivity();
+      }
       final targetContext = focusNode.context;
       if (targetContext == null) return;
       Future.delayed(const Duration(milliseconds: 180), () {
@@ -567,10 +940,14 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _autoFillHintTimer?.cancel();
     _usernameController.removeListener(_onOtherFieldActivity);
     _passwordController.removeListener(_onOtherFieldActivity);
+    _passwordController.removeListener(_onPasswordTextChanged);
     _ipController.removeListener(_onIpChanged);
+    _passwordVisible = false;
+    _clearPasswordProgrammatically();
     _ipController.dispose();
     _profileNameController.dispose();
     _usernameController.dispose();
@@ -590,13 +967,17 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
     if (selected == null || !mounted) return;
     _autoFillHintTimer?.cancel();
     _autoFillHintTimer = null;
-    if (_showAutoFillHint) {
-      setState(() {
+    setState(() {
+      if (_showAutoFillHint) {
         _showAutoFillHint = false;
-      });
-    }
-    _ipController.text = selected.formattedAddress;
-    ref.read(appStateProvider).setError(null);
+      }
+      _useHttps = selected.useHttps;
+      _isHttpsExpanded = selected.useHttps;
+    });
+    _setIpTextProgrammatically(
+      RouterAddressFormatter.stripSchemeKeepPort(selected.formattedAddress),
+    );
+    _clearActiveLoginError();
     if (_passwordController.text.isEmpty) {
       _passwordFocusNode.requestFocus();
     }
@@ -604,10 +985,93 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
 
   Future<void> _connect() async {
     if (_formKey.currentState!.validate()) {
-      final hasPermission =
-          await LocalNetworkPermissionService.requestWithRationale(context);
-      if (!hasPermission) {
+      final rawInput = _ipController.text.trim();
+      final preflightEndpoint = RouterAddressFormatter.resolveEndpoint(
+        rawInput,
+        useHttps: _useHttps,
+      );
+      if (!preflightEndpoint.isValid) {
+        ref
+            .read(appStateProvider)
+            .setError(preflightEndpoint.error ?? 'Invalid address format');
         return;
+      }
+
+      final access =
+          await LocalNetworkPermissionService.ensureForegroundAccessForTarget(
+            host: preflightEndpoint.host,
+            context: context,
+            allowPrompt: true,
+          );
+      if (!mounted) return;
+      if (!access.isAllowed) {
+        final l10nBlocked = AppLocalizations.of(context);
+        if (access.permissionOutcome.isBridgeError) {
+          context.showToastError(
+            l10nBlocked?.loginConnectionFailed ?? 'Connection Blocked',
+            subtitle:
+                'Could not verify Android Local Network permission state. Please retry.',
+          );
+        }
+        return;
+      }
+
+      final appState = ref.read(appStateProvider);
+      if (!appState.isBiometricPreferencesHydrated) {
+        try {
+          await appState.initializationFuture;
+        } catch (_) {
+          // Proceed fail-closed below.
+        }
+        if (!mounted) return;
+      }
+
+      final prefs = appState.biometricPreferences;
+      final selectedRouter = _resolveSelectedRouter(appState);
+      final savedPassword = _resolveCandidateSavedPassword(appState);
+      final bool usingSavedLockedPassword =
+          _passwordController.text.isEmpty &&
+          _savedPasswordLocked &&
+          !_useManualPassword &&
+          savedPassword != null &&
+          savedPassword.isNotEmpty;
+      final bool usingSavedRevealedPassword =
+          !usingSavedLockedPassword &&
+          !_useManualPassword &&
+          selectedRouter != null &&
+          selectedRouter.password.isNotEmpty &&
+          _passwordController.text == selectedRouter.password;
+
+      final l10n = AppLocalizations.of(context);
+      if ((usingSavedLockedPassword || usingSavedRevealedPassword) &&
+          prefs.requireForProfileLogin) {
+        if (appState.isBiometricOrDeviceLockBlockedForSession) {
+          _enterManualPasswordMode();
+          return;
+        }
+        final gate = await BiometricGateHelper.verify(
+          context,
+          appState: appState,
+          localizedReason:
+              l10n?.biometricPromptReasonLogin ??
+              'Authenticate to log into saved router profile',
+          allowManualPasswordFallback: true,
+          trackProfileLoginAttempts: true,
+          scopedRouterId: selectedRouter?.id ?? _selectedProfileId,
+          scopedOperation: BiometricScopedOperation.profileLogin,
+        );
+        if (!mounted) return;
+        if (gate.isManualFallback) {
+          _enterManualPasswordMode();
+          return;
+        }
+        if (gate.wasWiped) {
+          _setupNewRouterProfile();
+          return;
+        }
+        if (!gate.isVerified) {
+          return;
+        }
       }
 
       if (mounted) {
@@ -615,16 +1079,20 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
           _isConnecting = true;
         });
       }
-      final appState = ref.read(appStateProvider);
       final input = _ipController.text.trim();
       final user = _usernameController.text.trim();
-      final pass = _passwordController.text;
+      final pass = usingSavedLockedPassword
+          ? savedPassword
+          : _passwordController.text;
 
-      // Parse the input to extract host, port, and protocol
-      final parsedUrl = UrlParser.parse(input);
+      // Resolve host, port, and explicit HTTPS toggle state
+      final endpoint = RouterAddressFormatter.resolveEndpoint(
+        input,
+        useHttps: _useHttps,
+      );
 
-      if (!parsedUrl.isValid) {
-        appState.setError(parsedUrl.error ?? 'Invalid address format');
+      if (!endpoint.isValid) {
+        appState.setError(endpoint.error ?? 'Invalid address format');
         if (mounted) {
           setState(() {
             _isConnecting = false;
@@ -636,13 +1104,12 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
       if (!mounted) return;
       FocusScope.of(context).unfocus();
 
-      final l10n = AppLocalizations.of(context);
       const actionKey = 'login_connecting';
       context.showToastLoading(
         l10n?.loginConnecting ?? 'Connecting',
         subtitle:
-            l10n?.loginConnectingSubtitle(parsedUrl.displayUrl) ??
-            'Attempting connection to ${parsedUrl.displayUrl}...',
+            l10n?.loginConnectingSubtitle(endpoint.displayUrl) ??
+            'Attempting connection to ${endpoint.displayUrl}...',
         actionKey: actionKey,
       );
 
@@ -651,24 +1118,40 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
             ? null
             : _profileNameController.text.trim();
         final success = await appState.login(
-          parsedUrl.hostWithPort,
+          endpoint.hostWithPort,
           user,
           pass,
-          parsedUrl.useHttps,
+          endpoint.useHttps,
           fromRouter: false,
           routerName: customName,
+          existingRouterId: !_isNewRouterMode ? _selectedProfileId : null,
+          createNewProfile: _isNewRouterMode,
           context: mounted ? context : null,
         );
 
         if (success && mounted) {
           LuciToastManager.dismissAllLoading();
-          TextInput.finishAutofillContext(shouldSave: true);
+          if (!usingSavedLockedPassword) {
+            TextInput.finishAutofillContext(shouldSave: true);
+          }
           _navigateToMainScreen(context);
         } else if (mounted) {
           LuciToastManager.dismissAllLoading();
+          if (appState.lastAuthStatus == AuthStatus.missingUbusEndpoint) {
+            await _showUhttpdModUbusSetupDialog(
+              appState: appState,
+              ipAddress: endpoint.hostWithPort,
+              username: user,
+              password: pass,
+              useHttps:
+                  appState.lastAuthResult?.actualUseHttps ?? endpoint.useHttps,
+              routerName: customName,
+            );
+            return;
+          }
           final errorMsg =
               appState.errorMessage ??
-              'Connection failed to ${parsedUrl.displayUrl}. Please check host reachability, username, and password.';
+              'Connection failed to ${endpoint.displayUrl}. Please check host reachability, username, and password.';
           context.showToastError(
             l10n?.loginConnectionFailed ?? 'Connection Failed',
             subtitle: errorMsg,
@@ -679,7 +1162,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
           LuciToastManager.dismissAllLoading();
           context.showToastError(
             l10n?.loginConnectionError ?? 'Connection Error',
-            subtitle: err.toString(),
+            subtitle: LuciToastManager.parseErrorReason(err),
           );
         }
       } finally {
@@ -691,6 +1174,240 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
         // Guarantee loading toast cleanup even if context was unmounted during route push
         LuciToastManager.dismissAllLoading();
       }
+    }
+  }
+
+  Future<void> _showUhttpdModUbusSetupDialog({
+    required AppState appState,
+    required String ipAddress,
+    required String username,
+    required String password,
+    required bool useHttps,
+    String? routerName,
+  }) async {
+    await UhttpdModUbusSetupDialog.show(
+      context,
+      appState: appState,
+      ipAddress: ipAddress,
+      username: username,
+      password: password,
+      useHttps: useHttps,
+      routerName: routerName,
+      onConnected: () {
+        if (!mounted) return;
+        TextInput.finishAutofillContext(shouldSave: true);
+        _navigateToMainScreen(context);
+      },
+    );
+  }
+
+  bool _canOfferSwitchToHttp(AuthResult? lastAuthResult) {
+    if (!_useHttps) return false;
+    final status = lastAuthResult?.status;
+    final bool isHttpsFailure =
+        status == AuthStatus.tlsError ||
+        (status == AuthStatus.unreachable &&
+            lastAuthResult?.failureCause != AuthFailureCause.httpsRequired &&
+            lastAuthResult?.failureCause != AuthFailureCause.unsafeRedirect);
+    if (!isHttpsFailure) return false;
+
+    final endpoint = RouterAddressFormatter.resolveEndpoint(
+      _ipController.text.trim(),
+      useHttps: true,
+    );
+    return endpoint.isValid &&
+        HttpClientManager.isLocalOrPrivateHost(endpoint.host);
+  }
+
+  Future<void> _promptSwitchToHttp(
+    AppState appState,
+    AppLocalizations? l10n,
+  ) async {
+    final endpoint = RouterAddressFormatter.resolveEndpoint(
+      _ipController.text.trim(),
+      useHttps: true,
+    );
+    if (!endpoint.isValid ||
+        !HttpClientManager.isLocalOrPrivateHost(endpoint.host)) {
+      return;
+    }
+
+    FocusScope.of(context).unfocus();
+    _suppressFocusActivity = true;
+    final bool? confirmed;
+    try {
+      confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) {
+          final dialogL10n = AppLocalizations.of(dialogContext) ?? l10n;
+          return AlertDialog(
+            key: const ValueKey('switch_to_http_confirm_dialog'),
+            icon: Icon(
+              Icons.warning_amber_rounded,
+              color: Theme.of(dialogContext).colorScheme.error,
+            ),
+            title: Text(
+              dialogL10n?.loginSwitchToHttpDialogTitle ?? 'Switch to HTTP?',
+            ),
+            content: Text(
+              dialogL10n?.loginSwitchToHttpDialogMessage ??
+                  'Switching to HTTP sends your router username and password unencrypted over the network. Only continue on a trusted local network.',
+            ),
+            actions: [
+              TextButton(
+                key: const ValueKey('switch_to_http_cancel_btn'),
+                onPressed: () => Navigator.of(dialogContext).pop(false),
+                child: Text(dialogL10n?.actionCancel ?? 'Cancel'),
+              ),
+              FilledButton(
+                key: const ValueKey('switch_to_http_confirm_btn'),
+                onPressed: () => Navigator.of(dialogContext).pop(true),
+                child: Text(
+                  dialogL10n?.loginSwitchToHttpBtn ?? 'Switch to HTTP',
+                ),
+              ),
+            ],
+          );
+        },
+      );
+    } finally {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _suppressFocusActivity = false;
+      });
+    }
+
+    if (confirmed == true && mounted) {
+      setState(() {
+        _useHttps = false;
+        _isHttpsExpanded = true;
+      });
+      appState.clearLoginError();
+    }
+  }
+
+  Future<void> _openUhttpdSetupFromErrorBanner(AppState appState) async {
+    final endpoint = RouterAddressFormatter.resolveEndpoint(
+      _ipController.text.trim(),
+      useHttps: _useHttps,
+    );
+    if (!endpoint.isValid) {
+      final errL10n = AppLocalizations.of(context);
+      context.showToastError(
+        errL10n?.loginInvalidAddressTitle ?? 'Invalid Router Address',
+        subtitle:
+            endpoint.error ??
+            errL10n?.loginInvalidAddressSubtitle ??
+            'Enter a valid router IP or hostname.',
+      );
+      return;
+    }
+    final savedPassword = _resolveCandidateSavedPassword(appState);
+    final bool usingSavedLocked =
+        _passwordController.text.isEmpty &&
+        _savedPasswordLocked &&
+        !_useManualPassword &&
+        savedPassword != null &&
+        savedPassword.isNotEmpty;
+    if (usingSavedLocked &&
+        appState.biometricPreferences.requireForProfileLogin) {
+      if (appState.isBiometricOrDeviceLockBlockedForSession) {
+        _enterManualPasswordMode();
+        return;
+      }
+      final l10n = AppLocalizations.of(context);
+      final gate = await BiometricGateHelper.verify(
+        context,
+        appState: appState,
+        localizedReason:
+            l10n?.biometricPromptReasonLogin ??
+            'Authenticate to log into saved router profile',
+        allowManualPasswordFallback: true,
+        trackProfileLoginAttempts: true,
+        scopedRouterId: _selectedProfileId,
+        scopedOperation: BiometricScopedOperation.profileLogin,
+      );
+      if (!mounted) return;
+      if (gate.isManualFallback) {
+        _enterManualPasswordMode();
+        return;
+      }
+      if (gate.wasWiped) {
+        _setupNewRouterProfile();
+        return;
+      }
+      if (!gate.isVerified) return;
+    }
+    final effectivePassword = usingSavedLocked
+        ? savedPassword
+        : _passwordController.text;
+    final customName = _profileNameController.text.trim().isEmpty
+        ? null
+        : _profileNameController.text.trim();
+    unawaited(
+      _showUhttpdModUbusSetupDialog(
+        appState: appState,
+        ipAddress: endpoint.hostWithPort,
+        username: _usernameController.text.trim(),
+        password: effectivePassword,
+        useHttps: appState.lastAuthResult?.actualUseHttps ?? endpoint.useHttps,
+        routerName: customName,
+      ),
+    );
+  }
+
+  Future<void> _togglePasswordVisibility() async {
+    final appState = ref.read(appStateProvider);
+    final prefs = appState.biometricPreferences;
+    final l10n = AppLocalizations.of(context);
+    final savedPassword = _resolveCandidateSavedPassword(appState);
+    final hasSavedPassword =
+        !_isNewRouterMode && savedPassword != null && savedPassword.isNotEmpty;
+
+    if (!_passwordVisible) {
+      if (prefs.requireForRouterPasswords &&
+          hasSavedPassword &&
+          !_useManualPassword &&
+          (_savedPasswordLocked || _passwordController.text == savedPassword)) {
+        final gate = await BiometricGateHelper.verify(
+          context,
+          appState: appState,
+          localizedReason:
+              l10n?.biometricPromptReasonRouterPassword ??
+              'Authenticate to reveal saved router password',
+          allowManualPasswordFallback: true,
+        );
+        if (!mounted) return;
+        if (gate.isManualFallback) {
+          _enterManualPasswordMode();
+          return;
+        }
+        if (gate.wasWiped) {
+          _setupNewRouterProfile();
+          return;
+        }
+        if (!gate.isVerified) {
+          return;
+        }
+        setState(() {
+          _savedPasswordLocked = false;
+          _setPasswordTextProgrammatically(savedPassword);
+          _passwordVisible = true;
+        });
+        return;
+      }
+
+      setState(() => _passwordVisible = true);
+    } else {
+      setState(() {
+        _passwordVisible = false;
+        if (prefs.protectsLoginScreenSavedCredentials &&
+            hasSavedPassword &&
+            !_useManualPassword &&
+            _passwordController.text == savedPassword) {
+          _savedPasswordLocked = true;
+          _clearPasswordProgrammatically();
+        }
+      });
     }
   }
 
@@ -780,6 +1497,14 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
                 description:
                     l10n?.loginHelpStep4Desc ??
                     'If your router uses HTTPS with self-signed SSL certificates, open Advanced Options and toggle "Use HTTPS".',
+              ),
+              const SizedBox(height: 12),
+              _buildHelpItem(
+                context,
+                icon: Icons.extension_rounded,
+                title: 'OpenWrt 19.07 & Missing /ubus Package',
+                description:
+                    'OpenWrt 19.07 and minimal builds require uhttpd-mod-ubus (plus rpcd-mod-luci). When detected during login, YALA offers a one-click SSH installer — or run: opkg update && opkg install uhttpd-mod-ubus && /etc/init.d/uhttpd restart',
               ),
               const SizedBox(height: 20),
               LayoutBuilder(
@@ -945,135 +1670,138 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
 
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
+    final tokens = theme.extension<LuciAppearanceTokens>();
+    final isAmoled = tokens?.isAmoled ?? false;
+    final scaffoldBg = theme.scaffoldBackgroundColor;
 
     final meshColor = isDark
         ? Colors.white.withValues(alpha: 0.05)
         : Colors.black.withValues(alpha: 0.04);
 
-    return PopScope(
-      canPop: false,
-      onPopInvokedWithResult: (didPop, result) async {
-        if (didPop) return;
-        final shouldExit = await _showExitConfirmationDialog(context);
-        if (shouldExit == true && context.mounted) {
-          await OsPlatformIntegration.exitApp(context: context);
-        }
-      },
-      child: Scaffold(
-        backgroundColor: theme.scaffoldBackgroundColor,
-        body: GestureDetector(
-          onTap: () => FocusScope.of(context).unfocus(),
-          behavior: HitTestBehavior.translucent,
-          child: Stack(
-            children: [
-              // Elegant Matte Network Topology Mesh Background Graphic
-              Positioned.fill(
-                child: RepaintBoundary(
-                  child: CustomPaint(
-                    painter: _NetworkTopologyMeshPainter(meshColor: meshColor),
-                  ),
+    final overlayStyle = LuciTheme.overlayStyleForBackground(
+      topBackground: scaffoldBg,
+      bottomBackground: scaffoldBg,
+    );
+
+    final meshLayer = RepaintBoundary(
+      child: CustomPaint(
+        painter: _NetworkTopologyMeshPainter(meshColor: meshColor),
+      ),
+    );
+
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: overlayStyle,
+      child: PopScope(
+        canPop: false,
+        onPopInvokedWithResult: (didPop, result) async {
+          if (didPop) return;
+          final shouldExit = await _showExitConfirmationDialog(context);
+          if (shouldExit == true && context.mounted) {
+            await OsPlatformIntegration.exitApp(context: context);
+          }
+        },
+        child: Scaffold(
+          backgroundColor: scaffoldBg,
+          body: GestureDetector(
+            onTap: () => FocusScope.of(context).unfocus(),
+            behavior: HitTestBehavior.translucent,
+            child: Stack(
+              children: [
+                // Bounded inside SafeArea on AMOLED so top/bottom inset bars remain #000000
+                Positioned.fill(
+                  child: isAmoled ? SafeArea(child: meshLayer) : meshLayer,
                 ),
-              ),
 
-              SafeArea(
-                child: LayoutBuilder(
-                  builder: (context, constraints) {
-                    final isWide =
-                        constraints.maxWidth >= 768 &&
-                        constraints.maxHeight >= 480;
+                SafeArea(
+                  child: LayoutBuilder(
+                    builder: (context, constraints) {
+                      final isWide =
+                          constraints.maxWidth >= 768 &&
+                          constraints.maxHeight >= 480;
 
-                    return SingleChildScrollView(
-                      controller: _scrollController,
-                      physics: const AlwaysScrollableScrollPhysics(
-                        parent: ClampingScrollPhysics(),
-                      ),
-                      keyboardDismissBehavior:
-                          ScrollViewKeyboardDismissBehavior.onDrag,
-                      padding: EdgeInsets.symmetric(
-                        horizontal: isWide ? 32 : 20,
-                        vertical: 18,
-                      ),
-                      child: Align(
-                        alignment: isWide
-                            ? Alignment.center
-                            : Alignment.topCenter,
-                        child: ConstrainedBox(
-                          constraints: BoxConstraints(
-                            minHeight: (constraints.maxHeight - 36).clamp(
-                              0.0,
-                              double.infinity,
-                            ),
-                            maxWidth: isWide ? 920 : 460,
-                          ),
-                          child: Column(
-                            children: [
-                              // Integrated top-right language selector (part of the screen content, not floating)
-                              const Align(
-                                alignment: AlignmentDirectional.topEnd,
-                                child: LanguageSelectorBadge(),
+                      return SingleChildScrollView(
+                        controller: _scrollController,
+                        physics: const AlwaysScrollableScrollPhysics(),
+                        keyboardDismissBehavior:
+                            ScrollViewKeyboardDismissBehavior.onDrag,
+                        padding: EdgeInsets.symmetric(
+                          horizontal: isWide ? 32 : 20,
+                          vertical: 18,
+                        ),
+                        child: Align(
+                          alignment: isWide
+                              ? Alignment.center
+                              : Alignment.topCenter,
+                          child: ConstrainedBox(
+                            constraints: BoxConstraints(
+                              minHeight: (constraints.maxHeight - 36).clamp(
+                                0.0,
+                                double.infinity,
                               ),
-                              const SizedBox(height: 8),
-                              isWide
-                                  ? Row(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.center,
-                                      children: [
-                                        // Left Pane: Hero Brand, LAN Security & Footers
-                                        Expanded(
-                                          flex: 5,
-                                          child: Column(
-                                            mainAxisAlignment:
-                                                MainAxisAlignment.center,
-                                            crossAxisAlignment:
-                                                CrossAxisAlignment.center,
-                                            children: [
-                                              _buildHeaderLockup(
-                                                context,
-                                                isWide: true,
-                                              ),
-                                              const SizedBox(height: 24),
-                                              _buildSecurityAssurance(context),
-                                              const SizedBox(height: 20),
-                                              _buildFooterLinks(context),
-                                            ],
-                                          ),
-                                        ),
-                                        const SizedBox(width: 32),
-                                        // Right Pane: Router Endpoint Console Form
-                                        Expanded(
-                                          flex: 6,
-                                          child: Center(
-                                            child: _buildFormCard(
-                                              context,
-                                              showSecurityInCard: false,
+                              maxWidth: isWide ? 920 : 460,
+                            ),
+                            child: Column(
+                              children: [
+                                // Integrated top-right language selector (part of the screen content, not floating)
+                                const Align(
+                                  alignment: AlignmentDirectional.topEnd,
+                                  child: LanguageSelectorBadge(),
+                                ),
+                                const SizedBox(height: 8),
+                                isWide
+                                    ? Row(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.center,
+                                        children: [
+                                          // Left Pane: Hero Brand & Footers
+                                          Expanded(
+                                            flex: 5,
+                                            child: Column(
+                                              mainAxisAlignment:
+                                                  MainAxisAlignment.center,
+                                              crossAxisAlignment:
+                                                  CrossAxisAlignment.center,
+                                              children: [
+                                                _buildHeaderLockup(
+                                                  context,
+                                                  isWide: true,
+                                                ),
+                                                const SizedBox(height: 20),
+                                                _buildFooterLinks(context),
+                                              ],
                                             ),
                                           ),
-                                        ),
-                                      ],
-                                    )
-                                  : Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.center,
-                                      children: [
-                                        _buildHeaderLockup(context),
-                                        const SizedBox(height: 18),
-                                        _buildFormCard(
-                                          context,
-                                          showSecurityInCard: true,
-                                        ),
-                                        const SizedBox(height: 20),
-                                        _buildFooterLinks(context),
-                                      ],
-                                    ),
-                            ],
+                                          const SizedBox(width: 32),
+                                          // Right Pane: Router Endpoint Console Form
+                                          Expanded(
+                                            flex: 6,
+                                            child: Center(
+                                              child: _buildFormCard(context),
+                                            ),
+                                          ),
+                                        ],
+                                      )
+                                    : Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.center,
+                                        children: [
+                                          _buildHeaderLockup(context),
+                                          const SizedBox(height: 18),
+                                          _buildFormCard(context),
+                                          const SizedBox(height: 20),
+                                          _buildFooterLinks(context),
+                                        ],
+                                      ),
+                              ],
+                            ),
                           ),
                         ),
-                      ),
-                    );
-                  },
+                      );
+                    },
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
@@ -1133,44 +1861,6 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
             ),
             textAlign: TextAlign.center,
           ),
-          const SizedBox(height: 10),
-          // Console Technical Tag
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-            decoration: BoxDecoration(
-              color: colorScheme.surfaceContainerHighest.withValues(alpha: 0.5),
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(
-                color: colorScheme.outlineVariant.withValues(alpha: 0.5),
-                width: 1,
-              ),
-            ),
-            child: FittedBox(
-              fit: BoxFit.scaleDown,
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Container(
-                    width: 6,
-                    height: 6,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: primaryColor,
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  Text(
-                    l10n?.loginDirectLanBadge ?? 'DIRECT LAN CONNECTION',
-                    style: theme.textTheme.labelSmall?.copyWith(
-                      color: primaryColor,
-                      fontWeight: FontWeight.w700,
-                      letterSpacing: 0.6,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
           AnimatedSwitcher(
             duration: const Duration(milliseconds: 200),
             child: _isActivatingReviewerMode
@@ -1229,13 +1919,19 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
     );
   }
 
-  Widget _buildFormCard(
-    BuildContext context, {
-    required bool showSecurityInCard,
-  }) {
+  Color _resolvedLoginFieldOutline(ThemeData theme) {
+    final tokens = theme.extension<LuciAppearanceTokens>();
+    if (tokens != null && tokens.isEnhancedPath) {
+      return tokens.controlOutline;
+    }
+    return LuciTheme.withVerifiedControlOutlines(theme).colorScheme.outline;
+  }
+
+  Widget _buildFormCard(BuildContext context) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
     final primaryColor = colorScheme.primary;
+    final fieldOutlineColor = _resolvedLoginFieldOutline(theme);
     final l10n = AppLocalizations.of(context);
 
     return Container(
@@ -1404,6 +2100,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
                     child: TextFormField(
                       key: const ValueKey('login_profile_name_field'),
                       controller: _profileNameController,
+                      style: TextStyle(color: colorScheme.onSurface),
                       textInputAction: TextInputAction.next,
                       onChanged: (_) => setState(() {}),
                       decoration: InputDecoration(
@@ -1423,19 +2120,11 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
                             .withValues(alpha: 0.35),
                         border: OutlineInputBorder(
                           borderRadius: BorderRadius.circular(14),
-                          borderSide: BorderSide(
-                            color: colorScheme.outlineVariant.withValues(
-                              alpha: 0.6,
-                            ),
-                          ),
+                          borderSide: BorderSide(color: fieldOutlineColor),
                         ),
                         enabledBorder: OutlineInputBorder(
                           borderRadius: BorderRadius.circular(14),
-                          borderSide: BorderSide(
-                            color: colorScheme.outlineVariant.withValues(
-                              alpha: 0.5,
-                            ),
-                          ),
+                          borderSide: BorderSide(color: fieldOutlineColor),
                         ),
                         focusedBorder: OutlineInputBorder(
                           borderRadius: BorderRadius.circular(14),
@@ -1481,92 +2170,70 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
               ),
               const SizedBox(height: 16),
 
-              // Router Address Field
-              Tooltip(
-                message:
+              // Router Address Field + Collapsible Attached HTTPS Toggle
+              RouterAddressField(
+                fieldKey: const ValueKey('login_ip_field'),
+                toggleRowKey: const ValueKey('login_https_toggle_row'),
+                expandToggleKey: const ValueKey('login_https_expand_toggle'),
+                collapseToggleKey: const ValueKey('login_https_collapse_btn'),
+                toggleKey: const ValueKey('login_https_toggle'),
+                controller: _ipController,
+                focusNode: _ipFocusNode,
+                useHttps: _useHttps,
+                isExpanded: _isHttpsExpanded,
+                onExpandedChanged: (expanded) {
+                  setState(() {
+                    _isHttpsExpanded = expanded;
+                  });
+                },
+                enabled: !_isConnecting,
+                fitLabelToWidth: true,
+                tooltipMessage:
                     l10n?.loginRouterAddressTooltip ??
                     'Enter the IP address, hostname, or full URL of your router',
-                child: TextFormField(
-                  key: const ValueKey('login_ip_field'),
-                  controller: _ipController,
-                  focusNode: _ipFocusNode,
-                  keyboardType: TextInputType.url,
-                  scrollPadding: const EdgeInsets.only(
-                    bottom: 100.0,
-                    top: 20.0,
-                  ),
-                  autofillHints: const [AutofillHints.url],
-                  decoration: InputDecoration(
-                    label: FittedBox(
-                      fit: BoxFit.scaleDown,
-                      alignment: AlignmentDirectional.centerStart,
-                      child: Text(l10n?.routerAddressLabel ?? 'Router Address'),
-                    ),
-                    filled: true,
-                    fillColor: colorScheme.surfaceContainerHighest.withValues(
-                      alpha: 0.35,
-                    ),
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(14),
-                      borderSide: BorderSide(
-                        color: colorScheme.outlineVariant.withValues(
-                          alpha: 0.6,
-                        ),
-                      ),
-                    ),
-                    enabledBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(14),
-                      borderSide: BorderSide(
-                        color: colorScheme.outlineVariant.withValues(
-                          alpha: 0.5,
-                        ),
-                      ),
-                    ),
-                    focusedBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(14),
-                      borderSide: BorderSide(color: primaryColor, width: 1.5),
-                    ),
-                    prefixIcon: Icon(
-                      Icons.router_outlined,
-                      color: primaryColor,
-                    ),
-                    suffixIcon: IconButton(
-                      icon: _detectingGatewayIp
-                          ? LuciSmoothSpinner(
-                              size: 18,
-                              strokeWidth: 2,
-                              color: primaryColor,
-                            )
-                          : Icon(
-                              Icons.my_location_rounded,
-                              color: primaryColor,
-                            ),
-                      tooltip:
-                          l10n?.loginAutoDetectGatewayTooltip ??
-                          'Auto-detect Wi-Fi Gateway IP',
-                      onPressed: () => _detectGatewayIp(),
-                    ),
-                    helperText:
-                        l10n?.loginRouterAddressHelper ??
-                        'e.g. 192.168.1.1, router.local:8080',
-                    helperMaxLines: 3,
-                    errorMaxLines: 2,
-                  ),
-                  textInputAction: TextInputAction.next,
-                  validator: (value) {
-                    if (value == null || value.isEmpty) {
-                      return l10n?.loginRequiredField ??
-                          'This field is required';
-                    }
-                    final parsed = UrlParser.parse(value);
-                    if (!parsed.isValid) {
-                      return parsed.error ??
-                          l10n?.loginInvalidAddress ??
-                          'Invalid address format';
-                    }
-                    return null;
-                  },
+                labelText: l10n?.routerAddressLabel ?? 'Router Address',
+                helperText:
+                    l10n?.loginRouterAddressHelper ??
+                    'e.g. 192.168.1.1, router.local:8080',
+                fillColor: colorScheme.surfaceContainerHighest.withValues(
+                  alpha: 0.35,
                 ),
+                borderColor: fieldOutlineColor,
+                focusedBorderColor: primaryColor,
+                activeAccentColor: primaryColor,
+                scrollPadding: const EdgeInsets.only(bottom: 100.0, top: 20.0),
+                textInputAction: TextInputAction.next,
+                suffixIcon: IconButton(
+                  icon: _detectingGatewayIp
+                      ? LuciSmoothSpinner(
+                          size: 18,
+                          strokeWidth: 2,
+                          color: primaryColor,
+                        )
+                      : Icon(Icons.my_location_rounded, color: primaryColor),
+                  tooltip:
+                      l10n?.loginAutoDetectGatewayTooltip ??
+                      'Auto-detect Wi-Fi Gateway IP',
+                  onPressed: () => _detectGatewayIp(),
+                ),
+                onHttpsChanged: (value) {
+                  setState(() {
+                    _useHttps = value;
+                  });
+                  _clearActiveLoginError();
+                },
+                validator: (value) {
+                  if (value == null || value.isEmpty) {
+                    return l10n?.loginRequiredField ?? 'This field is required';
+                  }
+                  final parsed = UrlParser.parse(value);
+                  if (!parsed.isValid) {
+                    return parsed.error ??
+                        l10n?.loginInvalidAddress ??
+                        'Invalid address format';
+                  }
+                  return null;
+                },
               ),
 
               // Auto-fill hint banner
@@ -1646,6 +2313,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
                   key: const ValueKey('login_user_field'),
                   controller: _usernameController,
                   focusNode: _usernameFocusNode,
+                  style: TextStyle(color: colorScheme.onSurface),
                   keyboardType: TextInputType.text,
                   scrollPadding: const EdgeInsets.only(
                     bottom: 100.0,
@@ -1667,19 +2335,11 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
                     ),
                     border: OutlineInputBorder(
                       borderRadius: BorderRadius.circular(14),
-                      borderSide: BorderSide(
-                        color: colorScheme.outlineVariant.withValues(
-                          alpha: 0.6,
-                        ),
-                      ),
+                      borderSide: BorderSide(color: fieldOutlineColor),
                     ),
                     enabledBorder: OutlineInputBorder(
                       borderRadius: BorderRadius.circular(14),
-                      borderSide: BorderSide(
-                        color: colorScheme.outlineVariant.withValues(
-                          alpha: 0.5,
-                        ),
-                      ),
+                      borderSide: BorderSide(color: fieldOutlineColor),
                     ),
                     focusedBorder: OutlineInputBorder(
                       borderRadius: BorderRadius.circular(14),
@@ -1715,13 +2375,16 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
                   key: const ValueKey('login_pass_field'),
                   controller: _passwordController,
                   focusNode: _passwordFocusNode,
+                  style: TextStyle(color: colorScheme.onSurface),
                   obscureText: !_passwordVisible,
                   keyboardType: TextInputType.visiblePassword,
                   scrollPadding: const EdgeInsets.only(
                     bottom: 100.0,
                     top: 20.0,
                   ),
-                  autofillHints: const [AutofillHints.password],
+                  autofillHints: (_savedPasswordLocked && !_useManualPassword)
+                      ? null
+                      : const [AutofillHints.password],
                   decoration: InputDecoration(
                     label: FittedBox(
                       fit: BoxFit.scaleDown,
@@ -1734,38 +2397,54 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
                     ),
                     border: OutlineInputBorder(
                       borderRadius: BorderRadius.circular(14),
-                      borderSide: BorderSide(
-                        color: colorScheme.outlineVariant.withValues(
-                          alpha: 0.6,
-                        ),
-                      ),
+                      borderSide: BorderSide(color: fieldOutlineColor),
                     ),
                     enabledBorder: OutlineInputBorder(
                       borderRadius: BorderRadius.circular(14),
-                      borderSide: BorderSide(
-                        color: colorScheme.outlineVariant.withValues(
-                          alpha: 0.5,
-                        ),
-                      ),
+                      borderSide: BorderSide(color: fieldOutlineColor),
                     ),
                     focusedBorder: OutlineInputBorder(
                       borderRadius: BorderRadius.circular(14),
                       borderSide: BorderSide(color: primaryColor, width: 1.5),
                     ),
                     prefixIcon: Icon(Icons.lock_outlined, color: primaryColor),
-                    helperText:
-                        l10n?.loginPasswordHelper ?? 'Your router password',
+                    floatingLabelBehavior:
+                        (_savedPasswordLocked && !_useManualPassword)
+                        ? FloatingLabelBehavior.always
+                        : null,
+                    hintText: (_savedPasswordLocked && !_useManualPassword)
+                        ? '**************'
+                        : null,
+                    hintStyle: (_savedPasswordLocked && !_useManualPassword)
+                        ? TextStyle(
+                            color: colorScheme.onSurfaceVariant,
+                            fontWeight: FontWeight.w600,
+                            letterSpacing: 1.0,
+                          )
+                        : null,
+                    helperText: (_savedPasswordLocked && !_useManualPassword)
+                        ? (l10n?.biometricLoginLockedHelper ??
+                              'Saved profile password is locked behind biometrics')
+                        : (ref.watch(
+                                appStateProvider.select(
+                                  (s) => s.osSecurityUnavailableForSession,
+                                ),
+                              ) &&
+                              !_isNewRouterMode)
+                        ? (l10n?.biometricOsSecurityDisabledHelper ??
+                              'Device lock disabled • Enter your router password to sign in')
+                        : (l10n?.loginPasswordHelper ?? 'Your router password'),
                     helperMaxLines: 3,
                     errorMaxLines: 2,
                     suffixIcon: IconButton(
+                      key: const ValueKey('login_pass_visibility_btn'),
                       icon: Icon(
                         _passwordVisible
                             ? Icons.visibility_outlined
                             : Icons.visibility_off_outlined,
                         color: colorScheme.onSurfaceVariant,
                       ),
-                      onPressed: () =>
-                          setState(() => _passwordVisible = !_passwordVisible),
+                      onPressed: _togglePasswordVisibility,
                       tooltip: _passwordVisible
                           ? (l10n?.loginHidePassword ?? 'Hide password')
                           : (l10n?.loginShowPassword ?? 'Show password'),
@@ -1781,6 +2460,15 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
                   final errorMessage = ref.watch(
                     appStateProvider.select((s) => s.errorMessage),
                   );
+                  final isMissingUbus = ref.watch(
+                    appStateProvider.select(
+                      (s) => s.lastAuthStatus == AuthStatus.missingUbusEndpoint,
+                    ),
+                  );
+                  final lastAuthResult = ref.watch(
+                    appStateProvider.select((s) => s.lastAuthResult),
+                  );
+                  final canSwitchToHttp = _canOfferSwitchToHttp(lastAuthResult);
                   final hasError =
                       errorMessage != null && errorMessage.trim().isNotEmpty;
                   return AnimatedSwitcher(
@@ -1800,23 +2488,75 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
                                   ),
                                 ),
                               ),
-                              child: Row(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                mainAxisSize: MainAxisSize.min,
                                 children: [
-                                  Icon(
-                                    Icons.error_outline_rounded,
-                                    color: colorScheme.onErrorContainer,
-                                  ),
-                                  const SizedBox(width: 10),
-                                  Expanded(
-                                    child: Text(
-                                      _localizeErrorMessage(errorMessage, l10n),
-                                      style: theme.textTheme.bodyMedium
-                                          ?.copyWith(
-                                            color: colorScheme.onErrorContainer,
-                                            fontWeight: FontWeight.w600,
+                                  Row(
+                                    children: [
+                                      Icon(
+                                        Icons.error_outline_rounded,
+                                        color: colorScheme.onErrorContainer,
+                                      ),
+                                      const SizedBox(width: 10),
+                                      Expanded(
+                                        child: Text(
+                                          _localizeErrorMessage(
+                                            errorMessage,
+                                            l10n,
                                           ),
-                                    ),
+                                          style: theme.textTheme.bodyMedium
+                                              ?.copyWith(
+                                                color: colorScheme
+                                                    .onErrorContainer,
+                                                fontWeight: FontWeight.w600,
+                                              ),
+                                        ),
+                                      ),
+                                    ],
                                   ),
+                                  if (isMissingUbus) ...[
+                                    const SizedBox(height: 8),
+                                    Align(
+                                      alignment: Alignment.centerRight,
+                                      child: FilledButton.tonalIcon(
+                                        onPressed: () =>
+                                            _openUhttpdSetupFromErrorBanner(
+                                              ref.read(appStateProvider),
+                                            ),
+                                        icon: const Icon(
+                                          Icons.download_for_offline_rounded,
+                                          size: 16,
+                                        ),
+                                        label: const Text(
+                                          'Install uhttpd-mod-ubus',
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                  if (canSwitchToHttp) ...[
+                                    const SizedBox(height: 8),
+                                    Align(
+                                      alignment: Alignment.centerRight,
+                                      child: FilledButton.tonalIcon(
+                                        key: const ValueKey(
+                                          'login_switch_to_http_btn',
+                                        ),
+                                        onPressed: () => _promptSwitchToHttp(
+                                          ref.read(appStateProvider),
+                                          l10n,
+                                        ),
+                                        icon: const Icon(
+                                          Icons.lock_open_rounded,
+                                          size: 16,
+                                        ),
+                                        label: Text(
+                                          l10n?.loginSwitchToHttpBtn ??
+                                              'Switch to HTTP',
+                                        ),
+                                      ),
+                                    ),
+                                  ],
                                 ],
                               ),
                             ),
@@ -1834,59 +2574,189 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
                   final isLoading = ref.watch(
                     appStateProvider.select((s) => s.isLoading),
                   );
+                  final requireBiometricLogin = ref.watch(
+                    appStateProvider.select(
+                      (s) => s.biometricPreferences.requireForProfileLogin,
+                    ),
+                  );
+                  final isBiometricSessionLocked = ref.watch(
+                    appStateProvider.select(
+                      (s) => s.isBiometricOrDeviceLockBlockedForSession,
+                    ),
+                  );
+                  final showBiometricOverlay =
+                      requireBiometricLogin &&
+                      !isBiometricSessionLocked &&
+                      _savedPasswordLocked &&
+                      !_useManualPassword;
+
                   return TweenAnimationBuilder<double>(
                     duration: const Duration(milliseconds: 100),
                     tween: Tween<double>(begin: 1, end: isLoading ? 0.98 : 1),
                     builder: (context, scale, child) {
                       return Transform.scale(scale: scale, child: child);
                     },
-                    child: FilledButton(
-                      onPressed: (isLoading || _isConnecting) ? null : _connect,
-                      style: FilledButton.styleFrom(
-                        padding: const EdgeInsets.symmetric(vertical: 16),
-                        backgroundColor: primaryColor,
-                        foregroundColor: colorScheme.onPrimary,
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(14),
-                        ),
-                        elevation: 0,
-                      ),
-                      child: isLoading
-                          ? LuciSmoothSpinner(
-                              size: 22,
-                              strokeWidth: 2.5,
-                              color: colorScheme.onPrimary,
-                            )
-                          : FittedBox(
-                              fit: BoxFit.scaleDown,
-                              child: Row(
-                                mainAxisAlignment: MainAxisAlignment.center,
-                                children: [
-                                  const Icon(
-                                    Icons.arrow_forward_rounded,
-                                    size: 18,
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(14),
+                      child: Stack(
+                        alignment: Alignment.center,
+                        children: [
+                          SizedBox(
+                            width: double.infinity,
+                            child: Semantics(
+                              hint: showBiometricOverlay
+                                  ? (l10n?.biometricUnlockAndConnectBtn ??
+                                        'Unlock & Connect with Biometrics')
+                                  : null,
+                              child: FilledButton(
+                                key: const ValueKey('login_connect_btn'),
+                                onPressed: (isLoading || _isConnecting)
+                                    ? null
+                                    : _connect,
+                                style: FilledButton.styleFrom(
+                                  padding: EdgeInsets.symmetric(
+                                    vertical: 16,
+                                    horizontal: showBiometricOverlay ? 52 : 16,
                                   ),
-                                  const SizedBox(width: 8),
-                                  Text(
-                                    (l10n?.loginButton ?? 'CONNECT TO ROUTER')
-                                        .toUpperCase(),
-                                    style: const TextStyle(
-                                      fontSize: 15,
-                                      fontWeight: FontWeight.bold,
-                                      letterSpacing: 0.6,
-                                    ),
+                                  backgroundColor: primaryColor,
+                                  foregroundColor: colorScheme.onPrimary,
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(14),
                                   ),
-                                ],
+                                  elevation: 0,
+                                ),
+                                child: isLoading
+                                    ? LuciSmoothSpinner(
+                                        size: 22,
+                                        strokeWidth: 2.5,
+                                        color: colorScheme.onPrimary,
+                                      )
+                                    : FittedBox(
+                                        fit: BoxFit.scaleDown,
+                                        child: Row(
+                                          mainAxisAlignment:
+                                              MainAxisAlignment.center,
+                                          children: [
+                                            const Icon(
+                                              Icons.arrow_forward_rounded,
+                                              size: 18,
+                                            ),
+                                            const SizedBox(width: 8),
+                                            Text(
+                                              (l10n?.loginButton ??
+                                                      'CONNECT TO ROUTER')
+                                                  .toUpperCase(),
+                                              style: const TextStyle(
+                                                fontSize: 15,
+                                                fontWeight: FontWeight.bold,
+                                                letterSpacing: 0.6,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
                               ),
                             ),
+                          ),
+                          if (showBiometricOverlay && !isLoading)
+                            Positioned.fill(
+                              child: IgnorePointer(
+                                child: Container(
+                                  key: const ValueKey(
+                                    'login_biometric_overlay',
+                                  ),
+                                  alignment: AlignmentDirectional.centerEnd,
+                                  padding: const EdgeInsetsDirectional.only(
+                                    end: 14,
+                                  ),
+                                  child: Container(
+                                    padding: const EdgeInsets.all(6),
+                                    decoration: BoxDecoration(
+                                      color: colorScheme.onPrimary.withValues(
+                                        alpha: _isConnecting ? 0.08 : 0.14,
+                                      ),
+                                      shape: BoxShape.circle,
+                                    ),
+                                    child: Icon(
+                                      _iosUsesFaceId
+                                          ? Icons.face_rounded
+                                          : Icons.fingerprint_rounded,
+                                      size: 22,
+                                      color: colorScheme.onPrimary.withValues(
+                                        alpha: _isConnecting ? 0.38 : 1.0,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
                     ),
                   );
                 },
               ),
 
-              if (showSecurityInCard) ...[
-                const SizedBox(height: 14),
-                _buildSecurityAssurance(context),
+              if (_savedPasswordLocked && !_useManualPassword) ...[
+                const SizedBox(height: 10),
+                Center(
+                  child: TextButton.icon(
+                    key: const ValueKey('login_manual_password_btn'),
+                    onPressed: _isConnecting ? null : _enterManualPasswordMode,
+                    icon: const Icon(Icons.password_rounded, size: 18),
+                    label: Text(
+                      l10n?.biometricUseManualPasswordBtn ??
+                          'Enter Password Manually',
+                    ),
+                  ),
+                ),
+              ] else if (_useManualPassword && !_isNewRouterMode) ...[
+                Consumer(
+                  builder: (context, ref, _) {
+                    final requireBiometricLogin = ref.watch(
+                      appStateProvider.select(
+                        (s) => s.biometricPreferences.requireForProfileLogin,
+                      ),
+                    );
+                    final isBiometricSessionLocked = ref.watch(
+                      appStateProvider.select(
+                        (s) => s.isBiometricOrDeviceLockBlockedForSession,
+                      ),
+                    );
+                    final savedPassword = _resolveCandidateSavedPassword(
+                      ref.read(appStateProvider),
+                    );
+                    final canReturnToBiometrics =
+                        requireBiometricLogin &&
+                        !isBiometricSessionLocked &&
+                        savedPassword != null &&
+                        savedPassword.isNotEmpty;
+                    if (!canReturnToBiometrics) {
+                      return const SizedBox.shrink();
+                    }
+                    return Padding(
+                      padding: const EdgeInsets.only(top: 10),
+                      child: Center(
+                        child: TextButton.icon(
+                          key: const ValueKey('login_use_biometrics_btn'),
+                          onPressed: _isConnecting
+                              ? null
+                              : _enterBiometricLoginMode,
+                          icon: Icon(
+                            _iosUsesFaceId
+                                ? Icons.face_rounded
+                                : Icons.fingerprint_rounded,
+                            size: 18,
+                          ),
+                          label: Text(
+                            l10n?.biometricUseBiometricsLoginBtn ??
+                                'Login using Biometrics',
+                          ),
+                        ),
+                      ),
+                    );
+                  },
+                ),
               ],
             ],
           ),
@@ -2019,8 +2889,9 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
                       padding: const EdgeInsets.symmetric(horizontal: 4),
                       showCheckmark: false,
                       onSelected: (selected) {
+                        _clearActiveLoginError();
                         if (selected) {
-                          _selectProfile(router);
+                          _onProfileChipSelected(router);
                         }
                       },
                     );
@@ -2113,59 +2984,6 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
           ),
         const SizedBox(height: 14),
       ],
-    );
-  }
-
-  Widget _buildSecurityAssurance(BuildContext context) {
-    final theme = Theme.of(context);
-    final colorScheme = theme.colorScheme;
-    final primaryColor = colorScheme.primary;
-    final l10n = AppLocalizations.of(context);
-
-    return Container(
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-        color: colorScheme.surfaceContainerHighest.withValues(alpha: 0.4),
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(
-          color: colorScheme.outlineVariant.withValues(alpha: 0.4),
-        ),
-      ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Icon(Icons.shield_outlined, size: 18, color: primaryColor),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Text.rich(
-              TextSpan(
-                children: [
-                  TextSpan(
-                    text:
-                        l10n?.loginDirectLocalConnectionTitle ??
-                        'Direct Local Connection: ',
-                    style: TextStyle(
-                      fontWeight: FontWeight.bold,
-                      fontSize: 11,
-                      color: colorScheme.onSurface,
-                    ),
-                  ),
-                  TextSpan(
-                    text:
-                        l10n?.loginDirectLocalConnectionDesc ??
-                        'Communicates exclusively with your local OpenWrt router over LAN/Wi-Fi. Zero analytics or cloud servers.',
-                    style: TextStyle(
-                      fontSize: 11,
-                      color: colorScheme.onSurfaceVariant,
-                      height: 1.3,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ],
-      ),
     );
   }
 

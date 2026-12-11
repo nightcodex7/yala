@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -14,7 +15,58 @@ import 'package:yet_another_luci_app/modules/system_monitoring/models/router_tem
 import 'package:yet_another_luci_app/modules/system_monitoring/screens/system_monitoring_screen.dart';
 import 'package:yet_another_luci_app/modules/system_monitoring/widgets/add_rpc_handler_dialog.dart';
 import 'package:yet_another_luci_app/screens/dashboard_screen.dart';
+import 'package:yet_another_luci_app/services/api_service.dart';
+import 'package:yet_another_luci_app/services/mock_api_service.dart';
+import 'package:yet_another_luci_app/services/mock_auth_service.dart';
+import 'package:yet_another_luci_app/services/mock_ssh_service.dart';
 import 'package:yet_another_luci_app/state/app_state.dart';
+
+class _TempHandlerTestApiService extends MockApiService {
+  bool handlerEnabled = false;
+  int getSensorsCalls = 0;
+
+  @override
+  Future<dynamic> call(
+    String ipAddress,
+    String sysauth,
+    bool useHttps, {
+    required String object,
+    required String method,
+    Map<String, dynamic>? params,
+  }) async {
+    if (object == 'luci.temp-status' && method == 'getSensors') {
+      getSensorsCalls++;
+      if (!handlerEnabled) {
+        return [-32000, 'Object not found'];
+      }
+      return [
+        0,
+        {
+          'sensors': {
+            '0': [
+              {
+                'title': 'cpu-thermal',
+                'item': 'hwmon0',
+                'sources': [
+                  {'item': 'temp1_input', 'label': 'Core 0', 'temp': 48500},
+                ],
+              },
+            ],
+            '1': <dynamic>[],
+          },
+        },
+      ];
+    }
+    return super.call(
+      ipAddress,
+      sysauth,
+      useHttps,
+      object: object,
+      method: method,
+      params: params,
+    );
+  }
+}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -368,6 +420,152 @@ void main() {
 
       expect(find.text('Unsupported Hardware'), findsOneWidget);
       expect(find.text('Sensors Offline'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'AddRpcHandlerDialog fallback displays manual script with trailing newline and copies cleanly',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1080, 2400);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+
+      final api = _TempHandlerTestApiService()
+        ..installNativeTemperatureHandlerReturns = false;
+      final ssh = MockSshService()..shouldSucceed = false;
+      appState.setApiServiceForTesting(api);
+      appState.setAuthServiceForTesting(MockAuthService());
+      appState.setSshServiceForTesting(ssh);
+      addTearDown(appState.cancelThroughputTimer);
+
+      String? copiedClipboardText;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(SystemChannels.platform, (call) async {
+            if (call.method == 'Clipboard.setData') {
+              copiedClipboardText = (call.arguments as Map)['text'] as String?;
+            }
+            return null;
+          });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(SystemChannels.platform, null);
+      });
+
+      await tester.pumpWidget(
+        ProviderScope(
+          child: MaterialApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: Scaffold(
+              body: Builder(
+                builder: (ctx) => ElevatedButton(
+                  onPressed: () => AddRpcHandlerDialog.show(ctx),
+                  child: const Text('Open Handler Dialog'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Open Handler Dialog'));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Install Automatically'));
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('1-line'), findsNothing);
+      final selectable = tester.widget<SelectableText>(
+        find.byType(SelectableText),
+      );
+      expect(
+        selectable.data,
+        equals(ApiService.getNativeTemperatureHandlerScript()),
+      );
+      expect(selectable.data, endsWith('\n'));
+
+      await tester.ensureVisible(find.text('Copy Command'));
+      await tester.tap(find.text('Copy Command'));
+      await tester.pumpAndSettle();
+      expect(
+        copiedClipboardText,
+        equals(ApiService.getNativeTemperatureHandlerScript()),
+      );
+      expect(copiedClipboardText, endsWith('\n'));
+    },
+  );
+
+  testWidgets(
+    'AddRpcHandlerDialog Verify & Refresh forces temperature probe even when showTemperature preference is false',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1080, 2400);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+
+      final api = _TempHandlerTestApiService()
+        ..installNativeTemperatureHandlerReturns = false
+        ..handlerEnabled = false;
+      final ssh = MockSshService()..shouldSucceed = false;
+      appState.setApiServiceForTesting(api);
+      appState.setAuthServiceForTesting(MockAuthService());
+      appState.setSshServiceForTesting(ssh);
+      addTearDown(appState.cancelThroughputTimer);
+
+      appState.setDashboardPreferencesForTesting(
+        DashboardPreferences(
+          showTemperature: false,
+          dismissTemperaturePrompt: false,
+        ),
+      );
+      appState.setDashboardDataForTesting(
+        createDashboardData(
+          temperature: RouterTemperature.unavailable(
+            hasPhysicalSensors: true,
+            isHandlerInstalled: false,
+          ),
+        ),
+      );
+
+      await tester.pumpWidget(
+        ProviderScope(
+          child: MaterialApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: Scaffold(
+              body: Builder(
+                builder: (ctx) => ElevatedButton(
+                  onPressed: () => AddRpcHandlerDialog.show(ctx),
+                  child: const Text('Open Handler Dialog'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Open Handler Dialog'));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Install Automatically'));
+      await tester.pumpAndSettle();
+
+      // Simulate user installing luci.temp-status manually via SSH before clicking Verify & Refresh.
+      api.handlerEnabled = true;
+
+      await tester.ensureVisible(find.text('Verify & Refresh'));
+      await tester.tap(find.text('Verify & Refresh'));
+      await tester.pumpAndSettle();
+
+      expect(api.getSensorsCalls, greaterThan(0));
+      expect(find.byType(AddRpcHandlerDialog), findsNothing);
+      final updatedTemp =
+          appState.dashboardData?['temperature'] as RouterTemperature?;
+      expect(updatedTemp, isNotNull);
+      expect(updatedTemp!.isSupported, isTrue);
+      expect(updatedTemp.mainTemperature, equals(48.5));
+      appState.cancelThroughputTimer();
     },
   );
 }

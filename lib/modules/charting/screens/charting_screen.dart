@@ -72,22 +72,34 @@ class _ChartingScreenState extends ConsumerState<ChartingScreen> {
     final metricsData = ref.watch(metricsChartEngineProvider);
     final engine = ref.read(metricsChartEngineProvider.notifier);
 
-    // Listen for periodic app state telemetry ticks to push samples safely without build-loop recursion
-    ref.listen(appStateProvider, (previous, next) {
-      final sysInfo = next.dashboardData?['sysInfo'] as Map<String, dynamic>?;
-      final boardInfo =
-          next.dashboardData?['boardInfo'] as Map<String, dynamic>?;
-      final systemMetrics = SystemMetrics.fromSysInfo(
-        sysInfo,
-        boardInfo: boardInfo,
-      );
-      engine.addSample(
-        cpuUsage: systemMetrics.cpuUsagePercent,
-        ramUsage: systemMetrics.memoryUsagePercent,
-        rxRate: next.currentRxRate,
-        txRate: next.currentTxRate,
-      );
-    });
+    // Listen strictly for telemetry updates (sysInfo, networkDevices, or throughput rates)
+    // so unrelated AppState notifications (UI scroll, settings sliders) do not inject duplicates.
+    ref.listen<(Map<String, dynamic>?, Map<String, dynamic>?, double, double)>(
+      appStateProvider.select(
+        (s) => (
+          s.dashboardData?['sysInfo'] as Map<String, dynamic>?,
+          s.dashboardData?['networkDevices'] as Map<String, dynamic>?,
+          s.currentRxRate,
+          s.currentTxRate,
+        ),
+      ),
+      (previous, next) {
+        final nextState = ref.read(appStateProvider);
+        final sysInfo = next.$1;
+        final boardInfo =
+            nextState.dashboardData?['boardInfo'] as Map<String, dynamic>?;
+        final systemMetrics = SystemMetrics.fromSysInfo(
+          sysInfo,
+          boardInfo: boardInfo,
+        );
+        engine.addSample(
+          cpuUsage: systemMetrics.cpuUsagePercent,
+          ramUsage: systemMetrics.memoryUsagePercent,
+          rxRate: next.$3,
+          txRate: next.$4,
+        );
+      },
+    );
 
     // Synchronize engine polling interval if changed externally in AppState
     ref.listen<int>(
@@ -106,6 +118,23 @@ class _ChartingScreenState extends ConsumerState<ChartingScreen> {
       ),
     );
 
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final tokens = theme.extension<LuciAppearanceTokens>();
+    final cpuColor = isDark ? const Color(0xFFFB923C) : const Color(0xFFC2410C);
+    final cpuGradEnd = isDark
+        ? const Color(0xFFFDBA74)
+        : const Color(0xFF9A3412);
+    final ramColor = isDark ? const Color(0xFF60A5FA) : const Color(0xFF1D4ED8);
+    final ramGradEnd = isDark
+        ? const Color(0xFF93C5FD)
+        : const Color(0xFF1E40AF);
+    final txColor = LuciColors.accessibleTx(context);
+    final rxColor = LuciColors.accessibleRx(context);
+    final throughputIconColor = tokens?.isEnhancedPath == true
+        ? tokens!.accentForeground
+        : (isDark ? const Color(0xFF2DD4BF) : const Color(0xFF0F766E));
+
     return Scaffold(
       appBar: AppBar(title: Text(l10n?.chartingTitle ?? 'Real-Time Metrics')),
       body: ListView(
@@ -117,7 +146,7 @@ class _ChartingScreenState extends ConsumerState<ChartingScreen> {
             context,
             title: l10n?.chartingCpuUsage ?? 'CPU Usage (%)',
             icon: Icons.memory,
-            color: Colors.orange,
+            color: cpuColor,
             chart: RealtimeLineChart(
               minY: 0,
               maxY: 100,
@@ -126,10 +155,7 @@ class _ChartingScreenState extends ConsumerState<ChartingScreen> {
               series: [
                 ChartSeriesData(
                   spots: metricsData.cpuHistory,
-                  gradientColors: [
-                    Colors.orange.shade700,
-                    Colors.orange.shade300,
-                  ],
+                  gradientColors: [cpuColor, cpuGradEnd],
                   label: l10n?.chartingCpuUsageLabel ?? 'CPU Usage',
                 ),
               ],
@@ -140,7 +166,7 @@ class _ChartingScreenState extends ConsumerState<ChartingScreen> {
             context,
             title: l10n?.chartingRamUsage ?? 'RAM Usage (%)',
             icon: Icons.pie_chart,
-            color: Colors.blue,
+            color: ramColor,
             chart: RealtimeLineChart(
               minY: 0,
               maxY: 100,
@@ -149,7 +175,7 @@ class _ChartingScreenState extends ConsumerState<ChartingScreen> {
               series: [
                 ChartSeriesData(
                   spots: metricsData.ramHistory,
-                  gradientColors: [Colors.blue.shade700, Colors.blue.shade300],
+                  gradientColors: [ramColor, ramGradEnd],
                   label: l10n?.chartingRamUsageLabel ?? 'RAM Usage',
                 ),
               ],
@@ -161,20 +187,21 @@ class _ChartingScreenState extends ConsumerState<ChartingScreen> {
             title:
                 l10n?.chartingNetworkThroughput ?? 'Network RX / TX Throughput',
             icon: Icons.swap_vert,
-            color: Colors.teal,
+            color: throughputIconColor,
             chart: RealtimeLineChart(
               maxPoints: metricsData.maxPoints,
               valueFormatter: _formatSpeed,
               series: [
                 ChartSeriesData(
                   spots: metricsData.txHistory,
-                  gradientColors: [LuciColors.tx, LuciColors.txLight],
+                  gradientColors: [txColor, txColor],
                   label: l10n?.chartingTxUpload ?? 'TX (Upload)',
                 ),
                 ChartSeriesData(
                   spots: metricsData.rxHistory,
-                  gradientColors: [LuciColors.rx, LuciColors.rxLight],
+                  gradientColors: [rxColor, rxColor],
                   label: l10n?.chartingRxDownload ?? 'RX (Download)',
+                  dashArray: const [6, 4],
                 ),
               ],
             ),
@@ -201,8 +228,6 @@ class _ChartingScreenState extends ConsumerState<ChartingScreen> {
     final windowOptions = [30, 60, 120, 300];
 
     return Card(
-      elevation: 2,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
       child: Padding(
         padding: const EdgeInsets.all(14.0),
         child: Column(
@@ -222,9 +247,13 @@ class _ChartingScreenState extends ConsumerState<ChartingScreen> {
                 const SizedBox(width: 8),
                 Text(
                   '${currentInterval}s',
-                  style: const TextStyle(
+                  style: TextStyle(
                     fontWeight: FontWeight.bold,
-                    color: Colors.blue,
+                    color:
+                        theme
+                            .extension<LuciAppearanceTokens>()
+                            ?.accentForeground ??
+                        theme.colorScheme.primary,
                   ),
                 ),
               ],
@@ -293,8 +322,6 @@ class _ChartingScreenState extends ConsumerState<ChartingScreen> {
     required Widget chart,
   }) {
     return Card(
-      elevation: 2,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
       clipBehavior: Clip.antiAlias,
       child: Padding(
         padding: const EdgeInsets.all(16.0),
@@ -359,8 +386,6 @@ class _ChartingScreenState extends ConsumerState<ChartingScreen> {
     final l10n = AppLocalizations.of(context);
 
     return Card(
-      elevation: 2,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
       child: Padding(
         padding: const EdgeInsets.all(16.0),
         child: Column(
@@ -368,10 +393,14 @@ class _ChartingScreenState extends ConsumerState<ChartingScreen> {
           children: [
             Row(
               children: [
-                const Icon(
+                Icon(
                   Icons.table_chart_outlined,
                   size: 20,
-                  color: Colors.teal,
+                  color:
+                      theme
+                          .extension<LuciAppearanceTokens>()
+                          ?.accentForeground ??
+                      theme.colorScheme.primary,
                 ),
                 const SizedBox(width: 8),
                 Expanded(
@@ -457,7 +486,12 @@ class _ChartingScreenState extends ConsumerState<ChartingScreen> {
                         Text(
                           '$errors',
                           style: TextStyle(
-                            color: errors > 0 ? Colors.red : Colors.grey,
+                            color: errors > 0
+                                ? LuciStatusColors.errorText(context)
+                                : theme.colorScheme.onSurfaceVariant,
+                            fontWeight: errors > 0
+                                ? FontWeight.bold
+                                : FontWeight.normal,
                           ),
                         ),
                       ),

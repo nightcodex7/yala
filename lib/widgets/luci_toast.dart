@@ -6,10 +6,9 @@ import 'dart:async';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:fluttertoast/fluttertoast.dart';
 import 'package:yet_another_luci_app/design/luci_design_system.dart';
 import 'package:yet_another_luci_app/l10n/app_localizations.dart';
-import 'package:yet_another_luci_app/state/app_state.dart';
+import 'package:yet_another_luci_app/models/app_appearance.dart';
 import 'package:yet_another_luci_app/utils/os_platform_integration.dart';
 import 'package:yet_another_luci_app/widgets/luci_smooth_spinner.dart';
 
@@ -87,7 +86,55 @@ class ActionRateLimiter {
   LuciToastType type,
   bool isDark, {
   ColorScheme? dynamicColorScheme,
+  LuciAppearanceTokens? tokens,
 }) {
+  if (tokens != null && tokens.isEnhancedPath) {
+    final scheme = dynamicColorScheme;
+    final Color background;
+    final Color accent;
+    final IconData icon;
+    switch (type) {
+      case LuciToastType.success:
+        background = tokens.success.background;
+        accent = tokens.success.accent;
+        icon = Icons.check_circle_rounded;
+        break;
+      case LuciToastType.error:
+        background = tokens.error.background;
+        accent = tokens.error.accent;
+        icon = Icons.error_rounded;
+        break;
+      case LuciToastType.warning:
+        background = tokens.warning.background;
+        accent = tokens.warning.accent;
+        icon = Icons.warning_amber_rounded;
+        break;
+      case LuciToastType.guardrail:
+        background = tokens.warning.background;
+        accent = tokens.warning.accent;
+        icon = Icons.shield_rounded;
+        break;
+      case LuciToastType.rateLimited:
+        background = tokens.error.background;
+        accent = tokens.error.accent;
+        icon = Icons.speed_rounded;
+        break;
+      case LuciToastType.info:
+        background = tokens.info.background;
+        accent = tokens.info.accent;
+        icon = Icons.info_rounded;
+        break;
+      case LuciToastType.loading:
+        background =
+            scheme?.surfaceContainerHigh ??
+            (isDark ? const Color(0xFF1C1C1C) : const Color(0xFFE6EDF4));
+        accent = tokens.accentForeground;
+        icon = Icons.sync_rounded;
+        break;
+    }
+    return (background: background, accent: accent, icon: icon);
+  }
+
   if (dynamicColorScheme != null) {
     Color accent;
     IconData icon;
@@ -196,33 +243,6 @@ class LuciToastManager {
   static final Map<String, _KeyedToastItem> _activeKeyedToasts = {};
   static const Duration _duplicateWindow = Duration(seconds: 2);
 
-  /// Flag to prefer native OS toasts (e.g. Android system Toast) where applicable.
-  static bool preferNativeOsToast = false;
-
-  /// Shows a native OS Toast via Fluttertoast platform channel.
-  static Future<void> showNativeToast({
-    required String message,
-    LuciToastType type = LuciToastType.info,
-    Toast toastLength = Toast.LENGTH_SHORT,
-    ToastGravity gravity = ToastGravity.BOTTOM,
-  }) async {
-    final style = getLuciToastStyle(type, true);
-
-    try {
-      await Fluttertoast.showToast(
-        msg: message,
-        toastLength: toastLength,
-        gravity: gravity,
-        timeInSecForIosWeb: 3,
-        backgroundColor: style.accent,
-        textColor: Colors.white,
-        fontSize: 14.0,
-      );
-    } catch (_) {
-      // Fallback silently if native channel is unavailable
-    }
-  }
-
   /// Converts any caught exception or error object into a clean, safe, user-facing subtitle string.
   ///
   /// This is the **single canonical way** to turn a raw `catch (e)` value into a toast subtitle.
@@ -239,7 +259,11 @@ class LuciToastManager {
   /// 7. Storage full ("no space left")
   /// 8. OOM / killed process
   /// 9. Generic fallback
-  static String parseErrorReason(dynamic e, [BuildContext? context]) {
+  static String parseErrorReason(
+    dynamic e, [
+    BuildContext? context,
+    String? fallback,
+  ]) {
     final ctx = (context != null && context.mounted)
         ? context
         : navigatorKey.currentContext;
@@ -251,6 +275,8 @@ class LuciToastManager {
     if (t.contains('permission denied') ||
         t.contains('access denied') ||
         t.contains('ubus error 6') ||
+        t.contains('ubus rpc error (6)') ||
+        t.contains('ubus code 6') ||
         t.contains('code 6') ||
         t.contains('code: 6') ||
         t.contains('-32002') ||
@@ -279,9 +305,16 @@ class LuciToastManager {
         t.contains('clientexception') ||
         t.contains('failed to reach') ||
         t.contains('connection refused') ||
+        t.contains('connection error') ||
+        t.contains('connection closed') ||
+        t.contains('connection reset') ||
         t.contains('network is unreachable') ||
         t.contains('no route to host') ||
         t.contains('host lookup failed') ||
+        t.contains('handshakeexception') ||
+        t.contains('tlsexception') ||
+        t.contains('bad certificate') ||
+        t.contains('certificate_verify_failed') ||
         t.contains('os error:')) {
       return l10n?.toastErrorRouterUnreachable ??
           'Router unreachable. Check your network connection.';
@@ -292,7 +325,7 @@ class LuciToastManager {
         t.contains('status 404') ||
         t.contains('statuscode: 404')) {
       return l10n?.toastErrorRpcNotFound ??
-          'RPC endpoint not found. Router may need rpcd-mod-luci.';
+          'RPC endpoint not found. Router may need uhttpd-mod-ubus or rpcd-mod-luci.';
     }
 
     // --- Server / gateway error ---
@@ -310,6 +343,8 @@ class LuciToastManager {
     if (t.contains('timed out') ||
         t.contains('timeout') ||
         t.contains('ubus error 7') ||
+        t.contains('ubus rpc error (7)') ||
+        t.contains('ubus code 7') ||
         t.contains('code 7')) {
       return l10n?.toastErrorRequestTimeout ??
           'Request timed out. Router may be busy.';
@@ -342,7 +377,8 @@ class LuciToastManager {
     }
 
     // --- Fallback: generic ---
-    return l10n?.toastErrorUnexpected ??
+    return fallback ??
+        l10n?.toastErrorUnexpected ??
         'An unexpected error occurred. Please try again.';
   }
 
@@ -521,17 +557,42 @@ class LuciToastManager {
 
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
-    bool isDynamic = false;
-    try {
-      isDynamic = AppState.instance.useDynamicTheme;
-    } catch (_) {}
+    final tokens = theme.extension<LuciAppearanceTokens>();
+    final isDynamic =
+        tokens?.palette == AppThemePalette.dynamicTheme &&
+        !(tokens?.isEnhancedPath ?? false);
     final style = getLuciToastStyle(
       type,
       isDark,
-      dynamicColorScheme: isDynamic ? theme.colorScheme : null,
+      dynamicColorScheme: (isDynamic || (tokens?.isEnhancedPath ?? false))
+          ? theme.colorScheme
+          : null,
+      tokens: tokens,
     );
-    final textColor = theme.colorScheme.onSurface;
-    final subtitleColor = theme.colorScheme.onSurfaceVariant;
+    final isEnhanced = tokens?.isEnhancedPath ?? false;
+    final textColor = isEnhanced
+        ? LuciContrast.pickForeground(
+            style.background,
+            candidates: <Color>[theme.colorScheme.onSurface],
+          )
+        : theme.colorScheme.onSurface;
+    final subtitleColor = isEnhanced
+        ? LuciContrast.pickForeground(
+            style.background,
+            candidates: <Color>[
+              theme.colorScheme.onSurfaceVariant,
+              theme.colorScheme.onSurface,
+            ],
+          )
+        : theme.colorScheme.onSurfaceVariant;
+    final iconBgColor = style.accent.withValues(alpha: 0.16);
+    final effectiveIconColor = isEnhanced
+        ? LuciContrast.pickForeground(
+            LuciContrast.compositeOver(iconBgColor, style.background),
+            candidates: <Color>[style.accent, textColor],
+            minRatio: 3.0,
+          )
+        : style.accent;
     final hasNav = _hasBottomNavigationBar(context);
     final extraBottomOffset = hasNav ? 78.0 : 12.0;
 
@@ -562,16 +623,16 @@ class LuciToastManager {
             Container(
               padding: const EdgeInsets.all(8),
               decoration: BoxDecoration(
-                color: style.accent.withValues(alpha: 0.16),
+                color: iconBgColor,
                 shape: BoxShape.circle,
               ),
               child: type == LuciToastType.loading
                   ? LuciSmoothSpinner(
                       size: 20,
                       strokeWidth: 2.2,
-                      color: style.accent,
+                      color: effectiveIconColor,
                     )
-                  : Icon(style.icon, color: style.accent, size: 20),
+                  : Icon(style.icon, color: effectiveIconColor, size: 20),
             ),
             const SizedBox(width: 12),
             Expanded(
@@ -643,7 +704,6 @@ class LuciToastManager {
     String? actionLabel,
     String? actionKey,
     Duration? actionCooldown,
-    bool? useNativeOs,
     bool showProgressBar = true,
     IconData? customIcon,
     Color? customAccentColor,
@@ -700,30 +760,6 @@ class LuciToastManager {
       }
       _recentToastMessages[msgKey] = now;
       _cleanOldMessageCache(now);
-    }
-
-    final shouldUseNative = useNativeOs ?? preferNativeOsToast;
-    final isAndroid12OrHigher = OsPlatformIntegration.isAndroid12OrHigher;
-    final isMultiLineOrCustom =
-        (subtitle != null && subtitle.isNotEmpty) ||
-        title.contains('\n') ||
-        title.length > 40;
-
-    // Android 12 (API level 31+) restricts native text toasts to 2 lines max and prepends the app icon automatically.
-    if (shouldUseNative &&
-        !isAndroid12OrHigher &&
-        onAction == null &&
-        !isMultiLineOrCustom &&
-        type != LuciToastType.loading) {
-      final text = subtitle != null && subtitle.isNotEmpty
-          ? '$title\n$subtitle'
-          : title;
-      try {
-        showNativeToast(message: text, type: type);
-        return;
-      } catch (_) {
-        // Fallback to in-app overlay rendering if platform channel throws
-      }
     }
 
     // 3. Resolve context dynamically with app-wide navigatorKey fallback for 100% context awareness
@@ -845,7 +881,6 @@ class LuciToastManager {
     String? subtitle,
     String? actionKey,
     Duration timeout = const Duration(seconds: 60),
-    bool? useNativeOs,
   }) {
     show(
       context,
@@ -854,7 +889,6 @@ class LuciToastManager {
       type: LuciToastType.loading,
       duration: timeout,
       actionKey: actionKey,
-      useNativeOs: useNativeOs,
     );
   }
 
@@ -865,7 +899,6 @@ class LuciToastManager {
     String? subtitle,
     String? actionKey,
     Duration timeout = const Duration(seconds: 60),
-    bool? useNativeOs,
   }) {
     final ctx = (context != null && context.mounted)
         ? context
@@ -877,7 +910,6 @@ class LuciToastManager {
       subtitle: subtitle,
       actionKey: actionKey,
       timeout: timeout,
-      useNativeOs: useNativeOs,
     );
   }
 
@@ -888,7 +920,6 @@ class LuciToastManager {
     String? subtitle,
     Duration duration = const Duration(seconds: 3),
     String? actionKey,
-    bool? useNativeOs,
     bool showProgressBar = true,
   }) {
     final ctx = (context != null && context.mounted)
@@ -901,7 +932,6 @@ class LuciToastManager {
       subtitle: subtitle,
       duration: duration,
       actionKey: actionKey,
-      useNativeOs: useNativeOs,
       showProgressBar: showProgressBar,
     );
   }
@@ -914,7 +944,6 @@ class LuciToastManager {
     Duration duration = const Duration(seconds: 5),
     VoidCallback? onRetry,
     String? actionKey,
-    bool? useNativeOs,
     bool showProgressBar = true,
   }) {
     final ctx = (context != null && context.mounted)
@@ -928,7 +957,6 @@ class LuciToastManager {
       duration: duration,
       onRetry: onRetry,
       actionKey: actionKey,
-      useNativeOs: useNativeOs,
       showProgressBar: showProgressBar,
     );
   }
@@ -940,7 +968,6 @@ class LuciToastManager {
     String? subtitle,
     Duration duration = const Duration(seconds: 3),
     String? actionKey,
-    bool? useNativeOs,
     bool showProgressBar = true,
   }) {
     show(
@@ -950,7 +977,6 @@ class LuciToastManager {
       type: LuciToastType.success,
       duration: duration,
       actionKey: actionKey,
-      useNativeOs: useNativeOs,
       showProgressBar: showProgressBar,
     );
   }
@@ -963,7 +989,6 @@ class LuciToastManager {
     Duration duration = const Duration(seconds: 5),
     VoidCallback? onRetry,
     String? actionKey,
-    bool? useNativeOs,
     bool showProgressBar = true,
   }) {
     show(
@@ -975,7 +1000,6 @@ class LuciToastManager {
       onAction: onRetry,
       actionLabel: onRetry != null ? 'Retry' : null,
       actionKey: actionKey,
-      useNativeOs: useNativeOs,
       showProgressBar: showProgressBar,
     );
   }
@@ -987,7 +1011,6 @@ class LuciToastManager {
     String? subtitle,
     Duration duration = const Duration(seconds: 4),
     String? actionKey,
-    bool? useNativeOs,
     bool showProgressBar = true,
   }) {
     show(
@@ -997,7 +1020,6 @@ class LuciToastManager {
       type: LuciToastType.warning,
       duration: duration,
       actionKey: actionKey,
-      useNativeOs: useNativeOs,
       showProgressBar: showProgressBar,
     );
   }
@@ -1009,7 +1031,6 @@ class LuciToastManager {
     String? subtitle,
     Duration duration = const Duration(seconds: 3),
     String? actionKey,
-    bool? useNativeOs,
     bool showProgressBar = true,
   }) {
     show(
@@ -1019,7 +1040,6 @@ class LuciToastManager {
       type: LuciToastType.info,
       duration: duration,
       actionKey: actionKey,
-      useNativeOs: useNativeOs,
       showProgressBar: showProgressBar,
     );
   }
@@ -1030,7 +1050,6 @@ class LuciToastManager {
     String title, {
     String? subtitle,
     Duration duration = const Duration(seconds: 5),
-    bool? useNativeOs,
   }) {
     show(
       context,
@@ -1038,7 +1057,6 @@ class LuciToastManager {
       subtitle: subtitle ?? 'Self-device safety guardrail engaged.',
       type: LuciToastType.guardrail,
       duration: duration,
-      useNativeOs: useNativeOs,
     );
   }
 
@@ -1048,7 +1066,6 @@ class LuciToastManager {
     required String actionName,
     required Duration remaining,
     int suppressedCount = 1,
-    bool? useNativeOs,
   }) {
     final seconds = (remaining.inMilliseconds / 1000.0).toStringAsFixed(1);
     final countInfo = suppressedCount > 1
@@ -1062,7 +1079,6 @@ class LuciToastManager {
           'Please wait ${seconds}s before triggering "$actionName" again$countInfo.',
       type: LuciToastType.rateLimited,
       duration: const Duration(seconds: 3),
-      useNativeOs: useNativeOs,
     );
   }
 
@@ -1074,6 +1090,8 @@ class LuciToastManager {
       item.dismiss();
     }
     _activeToasts.clear();
+    _recentToastMessages.clear();
+    ActionRateLimiter.reset();
   }
 
   static void _cleanOldMessageCache(DateTime now) {
@@ -1247,14 +1265,17 @@ class _LuciToastWidgetState extends State<_LuciToastWidget>
   ) {
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
-    bool isDynamic = false;
-    try {
-      isDynamic = AppState.instance.useDynamicTheme;
-    } catch (_) {}
+    final tokens = theme.extension<LuciAppearanceTokens>();
+    final isDynamic =
+        tokens?.palette == AppThemePalette.dynamicTheme &&
+        !(tokens?.isEnhancedPath ?? false);
     final base = getLuciToastStyle(
       widget.type,
       isDark,
-      dynamicColorScheme: isDynamic ? theme.colorScheme : null,
+      dynamicColorScheme: (isDynamic || (tokens?.isEnhancedPath ?? false))
+          ? theme.colorScheme
+          : null,
+      tokens: tokens,
     );
     return (
       background: base.background,
@@ -1267,6 +1288,8 @@ class _LuciToastWidgetState extends State<_LuciToastWidget>
   Widget build(BuildContext context) {
     final style = _getTypeStyle(context);
     final theme = Theme.of(context);
+    final tokens = theme.extension<LuciAppearanceTokens>();
+    final isEnhanced = tokens?.isEnhancedPath ?? false;
     final isDark = theme.brightness == Brightness.dark;
     final topPadding = OsPlatformIntegration.getSafeAreaTopPadding(context);
     final bottomPadding = OsPlatformIntegration.getSafeAreaBottomPadding(
@@ -1286,8 +1309,29 @@ class _LuciToastWidgetState extends State<_LuciToastWidget>
             right: 16.0,
           );
 
-    final textColor = theme.colorScheme.onSurface;
-    final subtitleColor = theme.colorScheme.onSurfaceVariant;
+    final textColor = isEnhanced
+        ? LuciContrast.pickForeground(
+            style.background,
+            candidates: <Color>[theme.colorScheme.onSurface],
+          )
+        : theme.colorScheme.onSurface;
+    final subtitleColor = isEnhanced
+        ? LuciContrast.pickForeground(
+            style.background,
+            candidates: <Color>[
+              theme.colorScheme.onSurfaceVariant,
+              theme.colorScheme.onSurface,
+            ],
+          )
+        : theme.colorScheme.onSurfaceVariant;
+    final iconBgColor = style.accent.withValues(alpha: 0.14);
+    final effectiveIconColor = isEnhanced
+        ? LuciContrast.pickForeground(
+            LuciContrast.compositeOver(iconBgColor, style.background),
+            candidates: <Color>[style.accent, textColor],
+            minRatio: 3.0,
+          )
+        : style.accent;
 
     return Align(
       alignment: widget.alignment,
@@ -1358,9 +1402,7 @@ class _LuciToastWidgetState extends State<_LuciToastWidget>
                                         Container(
                                           padding: const EdgeInsets.all(6),
                                           decoration: BoxDecoration(
-                                            color: style.accent.withValues(
-                                              alpha: 0.14,
-                                            ),
+                                            color: iconBgColor,
                                             shape: BoxShape.circle,
                                           ),
                                           child:
@@ -1369,11 +1411,11 @@ class _LuciToastWidgetState extends State<_LuciToastWidget>
                                               ? LuciSmoothSpinner(
                                                   size: 16,
                                                   strokeWidth: 2.0,
-                                                  color: style.accent,
+                                                  color: effectiveIconColor,
                                                 )
                                               : Icon(
                                                   style.icon,
-                                                  color: style.accent,
+                                                  color: effectiveIconColor,
                                                   size: 16,
                                                 ),
                                         ),
@@ -1502,7 +1544,6 @@ extension LuciToastExtension on BuildContext {
     String? subtitle,
     String? actionKey,
     Duration? timeout,
-    bool? useNativeOs,
   }) {
     LuciToastManager.showLoading(
       this,
@@ -1510,7 +1551,6 @@ extension LuciToastExtension on BuildContext {
       subtitle: subtitle,
       actionKey: actionKey,
       timeout: timeout ?? const Duration(seconds: 60),
-      useNativeOs: useNativeOs,
     );
   }
 
@@ -1519,7 +1559,6 @@ extension LuciToastExtension on BuildContext {
     String? subtitle,
     Duration? duration,
     String? actionKey,
-    bool? useNativeOs,
     bool showProgressBar = true,
     IconData? customIcon,
     Color? customAccentColor,
@@ -1531,7 +1570,6 @@ extension LuciToastExtension on BuildContext {
       type: LuciToastType.success,
       duration: duration ?? const Duration(seconds: 3),
       actionKey: actionKey,
-      useNativeOs: useNativeOs,
       showProgressBar: showProgressBar,
       customIcon: customIcon,
       customAccentColor: customAccentColor,
@@ -1544,7 +1582,6 @@ extension LuciToastExtension on BuildContext {
     Duration? duration,
     VoidCallback? onRetry,
     String? actionKey,
-    bool? useNativeOs,
     bool showProgressBar = true,
     IconData? customIcon,
     Color? customAccentColor,
@@ -1558,7 +1595,6 @@ extension LuciToastExtension on BuildContext {
       onAction: onRetry,
       actionLabel: onRetry != null ? 'Retry' : null,
       actionKey: actionKey,
-      useNativeOs: useNativeOs,
       showProgressBar: showProgressBar,
       customIcon: customIcon,
       customAccentColor: customAccentColor,
@@ -1570,7 +1606,6 @@ extension LuciToastExtension on BuildContext {
     String? subtitle,
     Duration? duration,
     String? actionKey,
-    bool? useNativeOs,
     bool showProgressBar = true,
     IconData? customIcon,
     Color? customAccentColor,
@@ -1582,7 +1617,6 @@ extension LuciToastExtension on BuildContext {
       type: LuciToastType.warning,
       duration: duration ?? const Duration(seconds: 4),
       actionKey: actionKey,
-      useNativeOs: useNativeOs,
       showProgressBar: showProgressBar,
       customIcon: customIcon,
       customAccentColor: customAccentColor,
@@ -1594,7 +1628,6 @@ extension LuciToastExtension on BuildContext {
     String? subtitle,
     Duration? duration,
     String? actionKey,
-    bool? useNativeOs,
     bool showProgressBar = true,
     IconData? customIcon,
     Color? customAccentColor,
@@ -1606,7 +1639,6 @@ extension LuciToastExtension on BuildContext {
       type: LuciToastType.info,
       duration: duration ?? const Duration(seconds: 3),
       actionKey: actionKey,
-      useNativeOs: useNativeOs,
       showProgressBar: showProgressBar,
       customIcon: customIcon,
       customAccentColor: customAccentColor,
@@ -1617,7 +1649,6 @@ extension LuciToastExtension on BuildContext {
     String title, {
     String? subtitle,
     Duration? duration,
-    bool? useNativeOs,
     IconData? customIcon,
     Color? customAccentColor,
   }) {
@@ -1627,29 +1658,16 @@ extension LuciToastExtension on BuildContext {
       subtitle: subtitle ?? 'Self-device safety guardrail engaged.',
       type: LuciToastType.guardrail,
       duration: duration ?? const Duration(seconds: 5),
-      useNativeOs: useNativeOs,
       customIcon: customIcon,
       customAccentColor: customAccentColor,
     );
   }
 
-  void showToastRateLimited(
-    String actionName,
-    Duration remaining, {
-    bool? useNativeOs,
-  }) {
+  void showToastRateLimited(String actionName, Duration remaining) {
     LuciToastManager.showRateLimited(
       this,
       actionName: actionName,
       remaining: remaining,
-      useNativeOs: useNativeOs,
     );
-  }
-
-  void showNativeOsToast(
-    String message, {
-    LuciToastType type = LuciToastType.info,
-  }) {
-    LuciToastManager.showNativeToast(message: message, type: type);
   }
 }

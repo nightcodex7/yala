@@ -18,6 +18,7 @@ import 'package:yet_another_luci_app/models/rpc_result.dart';
 import 'package:yet_another_luci_app/modules/package_manager/models/package_info.dart';
 import 'package:yet_another_luci_app/modules/package_manager/screens/package_manager_screen.dart';
 import 'package:yet_another_luci_app/services/api_service.dart';
+import 'package:yet_another_luci_app/services/interfaces/api_service_interface.dart';
 import 'package:yet_another_luci_app/services/interfaces/auth_service_interface.dart';
 import 'package:yet_another_luci_app/services/mock_api_service.dart';
 import 'package:yet_another_luci_app/services/mock_ssh_service.dart';
@@ -1467,6 +1468,296 @@ Description: Command line transfer tool
       },
     );
   });
+
+  group('PackageController Helper Parsing & Profile Switch Resilience Tests', () {
+    PackageController createController(
+      IApiService api, {
+      VoidCallback? clearOptionalUciCache,
+      PackageManagerEngine engine = PackageManagerEngine.apk,
+    }) {
+      final routerService = RouterService()
+        ..updateRouterInMemory(
+          model.Router(
+            id: 'r1',
+            ipAddress: '192.168.1.1',
+            username: 'root',
+            password: 'pw',
+            useHttps: false,
+          ),
+        );
+      return PackageController(
+        apiServiceRef: () => api,
+        authServiceRef: () => _PackageStubAuthService(),
+        routerServiceRef: () => routerService,
+        capabilitiesRef: () => _completeCaps(engine),
+        reviewerModeRef: () => false,
+        refreshDashboard: () async {},
+        redetectCapabilities: () async {},
+        clearOptionalUciCache: clearOptionalUciCache,
+      );
+    }
+
+    test(
+      'execDirectCgi preamble warnings before trailing failure JSON are never misclassified as success',
+      () async {
+        final api = _CustomHelperOutputApiService(
+          cgiResponse:
+              'WARNING: opening /var/cache/apk: No such file or directory\n'
+              '${jsonEncode({'code': 1, 'pkmcmd': 'apk add ddns-scripts', 'stdout': '', 'stderr': 'ERROR: unable to select packages: ddns-scripts (no such package)'})}',
+        );
+        var clearedUciCache = 0;
+        final controller = createController(
+          api,
+          clearOptionalUciCache: () => clearedUciCache++,
+        );
+
+        final res = await controller.managePackageResult(
+          packageName: 'ddns-scripts',
+          action: 'install',
+        );
+        expect(res.isSuccess, isFalse);
+        expect(res.errorCode, equals(1));
+        expect(res.isMissingPackageIndex, isTrue);
+        expect(res.errorMessage, contains('unable to select packages'));
+        expect(clearedUciCache, equals(0));
+      },
+    );
+
+    test(
+      'execDirectCgi plain Usage or ERROR text fails instead of returning false success',
+      () async {
+        final api = _CustomHelperOutputApiService(
+          cgiResponse:
+              'Usage: /usr/libexec/package-manager-call {install|upgrade|remove} pkg',
+        );
+        final controller = createController(api);
+
+        final res = await controller.managePackageResult(
+          packageName: 'ddns-scripts',
+          action: 'install',
+        );
+        expect(res.isSuccess, isFalse);
+        expect(res.errorMessage, contains('Usage:'));
+      },
+    );
+
+    test(
+      'execDirectCgi helper not-found falls back to direct binary and clears optional UCI cache on success',
+      () async {
+        final api = _CustomHelperOutputApiService(
+          cgiResponse: '/bin/sh: /usr/libexec/package-manager-call: not found',
+          helperExecResponse: [
+            0,
+            {
+              'code': 127,
+              'stdout': '',
+              'stderr': '/usr/libexec/package-manager-call: not found',
+            },
+          ],
+          directExecResponse: [
+            0,
+            {
+              'code': 0,
+              'stdout': '(1/1) Installing ddns-scripts',
+              'stderr': '',
+            },
+          ],
+        );
+        var clearedUciCache = 0;
+        final controller = createController(
+          api,
+          clearOptionalUciCache: () => clearedUciCache++,
+        );
+
+        final res = await controller.managePackageResult(
+          packageName: 'ddns-scripts',
+          action: 'install',
+        );
+        expect(res.isSuccess, isTrue);
+        expect(api.directCommandCalls, equals(['apk']));
+        expect(clearedUciCache, equals(1));
+      },
+    );
+  });
+
+  group('APK vs OPKG Accuracy & Edge Cases', () {
+    test(
+      'parseApkNameAndVersion accurately splits NVR tokens with digits in name',
+      () {
+        expect(
+          PackageManagerOverview.parseApkNameAndVersion(
+            'kmod-6lowpan-6.12.112-r1',
+          ),
+          equals((name: 'kmod-6lowpan', version: '6.12.112-r1')),
+        );
+        expect(
+          PackageManagerOverview.parseApkNameAndVersion('464xlat-13'),
+          equals((name: '464xlat', version: '13')),
+        );
+        expect(
+          PackageManagerOverview.parseApkNameAndVersion('kmod-6to4-29'),
+          equals((name: 'kmod-6to4', version: '29')),
+        );
+        expect(
+          PackageManagerOverview.parseApkNameAndVersion('adguardhome-1.0.0-r1'),
+          equals((name: 'adguardhome', version: '1.0.0-r1')),
+        );
+      },
+    );
+
+    test(
+      'fromDashboardData parses apk list arch cleanly and handles duplicate [installed] + [upgradable] entries in any order',
+      () {
+        final overviewInstalledFirst =
+            PackageManagerOverview.fromDashboardData({
+              'packageManager': 'apk',
+              'installedPackages': '''
+kmod-6lowpan-6.12.112-r1 x86_64 {base} (GPL-2.0-only) [installed]
+464xlat-13 x86_64 {base} (GPL-2.0-only) [installed]
+adguardhome-0.107.55-r1 x86_64 {packages} (GPL-3.0-only) [installed]
+''',
+              'availablePackages': '''
+adguardhome-0.107.55-r1 x86_64 {packages} (GPL-3.0-only) [installed]
+adguardhome-0.107.56-r1 x86_64 {packages} (GPL-3.0-only) [upgradable from: adguardhome-0.107.55-r1]
+kmod-6lowpan-6.12.112-r1 x86_64 {base} (GPL-2.0-only) [installed]
+464xlat-13 x86_64 {base} (GPL-2.0-only) [installed]
+''',
+            });
+
+        expect(
+          overviewInstalledFirst.activeManager,
+          equals(PackageManagerType.apk),
+        );
+        final agh1 = overviewInstalledFirst.installedPackages.firstWhere(
+          (p) => p.name == 'adguardhome',
+        );
+        expect(agh1.version, equals('0.107.55-r1'));
+        expect(agh1.architecture, equals('x86_64'));
+        expect(agh1.hasUpdate, isTrue);
+        expect(agh1.newVersion, equals('0.107.56-r1'));
+
+        final kmod = overviewInstalledFirst.installedPackages.firstWhere(
+          (p) => p.name == 'kmod-6lowpan',
+        );
+        expect(kmod.version, equals('6.12.112-r1'));
+        expect(kmod.architecture, equals('x86_64'));
+
+        final overviewUpgradableFirst =
+            PackageManagerOverview.fromDashboardData({
+              'packageManager': 'apk',
+              'installedPackages': '''
+adguardhome-0.107.55-r1 x86_64 {packages} (GPL-3.0-only) [installed]
+''',
+              'availablePackages': '''
+adguardhome-0.107.56-r1 x86_64 {packages} (GPL-3.0-only) [upgradable from: adguardhome-0.107.55-r1]
+adguardhome-0.107.55-r1 x86_64 {packages} (GPL-3.0-only) [installed]
+''',
+            });
+        final agh2 = overviewUpgradableFirst.installedPackages.firstWhere(
+          (p) => p.name == 'adguardhome',
+        );
+        expect(agh2.hasUpdate, isTrue);
+        expect(agh2.newVersion, equals('0.107.56-r1'));
+      },
+    );
+
+    test(
+      'OPKG feeds containing apk-mbedtls do not flip activeManager to apk',
+      () {
+        final overview = PackageManagerOverview.fromDashboardData({
+          'packageManager': 'opkg',
+          'installedPackages': '''
+base-files - 1562-r24106
+''',
+          'availablePackages': '''
+apk-mbedtls - 3.0.0_pre20241008-r1 - Alpine Package Keeper
+apk-openssl - 3.0.0_pre20241008-r1 - Alpine Package Keeper
+curl - 8.10.1-r1 - Client URL tool
+''',
+        });
+
+        expect(overview.activeManager, equals(PackageManagerType.opkg));
+        expect(
+          overview.availablePackages.any((p) => p.name == 'apk-mbedtls'),
+          isTrue,
+        );
+      },
+    );
+
+    test(
+      'CLI aria2 installed does not falsely mark luci-app-aria2 as installed',
+      () {
+        final overview = PackageManagerOverview.fromDashboardData({
+          'packageManager': 'opkg',
+          'installedPackages': '''
+aria2 - 1.37.0-1
+adguardhome - 0.107.55-1
+''',
+          'availablePackages': '''
+luci-app-aria2 - git-24.001 - LuCI support for aria2
+luci-app-adguardhome - 1.8-1 - LuCI support for AdGuard Home
+''',
+        });
+
+        final aria2App = overview.discoveredLuciApps.firstWhere(
+          (a) => a.packageName == 'luci-app-aria2',
+        );
+        final aghApp = overview.discoveredLuciApps.firstWhere(
+          (a) => a.packageName == 'luci-app-adguardhome',
+        );
+        expect(aria2App.isInstalled, isFalse);
+        expect(aghApp.isInstalled, isFalse);
+      },
+    );
+  });
+}
+
+class _CustomHelperOutputApiService extends MockApiService {
+  final String? cgiResponse;
+  final dynamic helperExecResponse;
+  final dynamic directExecResponse;
+  final List<String> directCommandCalls = [];
+
+  _CustomHelperOutputApiService({
+    required this.cgiResponse,
+    this.helperExecResponse,
+    this.directExecResponse,
+  });
+
+  @override
+  Future<String?> execDirectCgi(
+    String ipAddress,
+    String sysauth,
+    bool useHttps, {
+    required String command,
+    List<String>? params,
+    int stderr = 0,
+  }) async {
+    return cgiResponse;
+  }
+
+  @override
+  Future<dynamic> call(
+    String ipAddress,
+    String sysauth,
+    bool useHttps, {
+    required String object,
+    required String method,
+    Map<String, dynamic>? params,
+  }) async {
+    if (object == 'file' && method == 'exec') {
+      final cmd = params?['command']?.toString() ?? '';
+      if (cmd == '/usr/libexec/package-manager-call' &&
+          helperExecResponse != null) {
+        return helperExecResponse;
+      }
+      directCommandCalls.add(cmd);
+      if (directExecResponse != null) {
+        return directExecResponse;
+      }
+    }
+    return [0, <String, dynamic>{}];
+  }
 }
 
 class _PackageStubAuthService implements IAuthService {
@@ -1612,7 +1903,6 @@ Description: Interactive process viewer
     required String command,
     List<String>? params,
     int stderr = 0,
-    BuildContext? context,
   }) async {
     if (command == '/usr/libexec/package-manager-call') {
       final args = params ?? const <String>[];
@@ -1647,7 +1937,6 @@ Description: Interactive process viewer
       command: command,
       params: params,
       stderr: stderr,
-      context: context,
     );
   }
 
@@ -1659,7 +1948,6 @@ Description: Interactive process viewer
     required String object,
     required String method,
     Map<String, dynamic>? params,
-    BuildContext? context,
   }) async {
     if (object == 'luci' && method == 'getMountPoints') {
       return [
@@ -1728,7 +2016,6 @@ Description: Interactive process viewer
           command: '/usr/libexec/package-manager-call',
           params: rawParams,
           stderr: 1,
-          context: context,
         );
         return [
           0,
@@ -1778,7 +2065,6 @@ class _DelayedUpdateMockApiService extends _BatchMockApiService {
     required String command,
     List<String>? params,
     int stderr = 0,
-    BuildContext? context,
   }) async {
     if (command == '/usr/libexec/package-manager-call') {
       final args = params ?? const <String>[];
@@ -1810,7 +2096,6 @@ Description: Command line transfer tool
       command: command,
       params: params,
       stderr: stderr,
-      context: context,
     );
   }
 }
@@ -1829,7 +2114,6 @@ class _PendingUpgradeMockApiService extends _BatchMockApiService {
     required String command,
     List<String>? params,
     int stderr = 0,
-    BuildContext? context,
   }) async {
     if (command == '/usr/libexec/package-manager-call') {
       final args = params ?? const <String>[];
@@ -1849,7 +2133,6 @@ class _PendingUpgradeMockApiService extends _BatchMockApiService {
       command: command,
       params: params,
       stderr: stderr,
-      context: context,
     );
   }
 }

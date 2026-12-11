@@ -2,16 +2,12 @@
 // Copyright (C) 2025-2026 cogwheel0
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// ignore_for_file: use_build_context_synchronously
-
 import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
 import 'package:dio/dio.dart';
-import 'package:http/http.dart' as http;
 import 'package:yet_another_luci_app/modules/parental_controls/models/parental_profile.dart';
 import 'package:yet_another_luci_app/modules/services_system/models/ddns_info.dart';
 import 'package:yet_another_luci_app/modules/sqm/models/sqm_queue.dart';
@@ -37,6 +33,7 @@ import 'package:yet_another_luci_app/services/operation_queue.dart';
 import 'package:yet_another_luci_app/utils/self_device_guard.dart';
 import 'package:yet_another_luci_app/modules/domain_blocking/models/domain_block_rule.dart';
 import 'package:yet_another_luci_app/modules/system_monitoring/models/router_temperature.dart';
+import 'package:yet_another_luci_app/modules/system_monitoring/models/system_metrics.dart';
 import 'package:yet_another_luci_app/services/interfaces/api_service_interface.dart';
 import '../utils/http_client_manager.dart';
 import '../utils/logger.dart';
@@ -61,19 +58,80 @@ Uri _buildUrl(String ipAddress, bool useHttps, String path) {
 
 class _SchemeAuthAttemptResult {
   final AuthResult? authResult;
-  final bool redirectDetected;
-  final bool targetIsHttps;
-  final bool connectionRefusedDetected;
   final bool invalidCredentialsDetected;
+  final bool missingUbusEndpointDetected;
+  final bool missingUbusEndpointHttps;
+  final bool tlsErrorDetected;
+  final AuthFailureCause? tlsFailureCause;
+  final AuthErrorHint tlsErrorHint;
+  final String? tlsTechnicalDetail;
+  final bool unsafeRedirectDetected;
+  final AuthFailureCause? unreachableCause;
+  final AuthErrorHint unreachableHint;
+  final String? unreachableTechnicalDetail;
 
   const _SchemeAuthAttemptResult({
     this.authResult,
-    this.redirectDetected = false,
-    this.targetIsHttps = false,
-    this.connectionRefusedDetected = false,
     this.invalidCredentialsDetected = false,
+    this.missingUbusEndpointDetected = false,
+    this.missingUbusEndpointHttps = false,
+    this.tlsErrorDetected = false,
+    this.tlsFailureCause,
+    this.tlsErrorHint = AuthErrorHint.none,
+    this.tlsTechnicalDetail,
+    this.unsafeRedirectDetected = false,
+    this.unreachableCause,
+    this.unreachableHint = AuthErrorHint.none,
+    this.unreachableTechnicalDetail,
   });
 }
+
+enum _RedirectSafety {
+  none,
+  safeSameScheme,
+  safeUpgradeToHttps,
+  unsafeCrossHost,
+  unsafeDowngradeToHttp,
+  unsafeInvalidScheme,
+}
+
+class _PostRedirectOutcome {
+  final Response? response;
+  final bool upgradeToHttps;
+  final int hopsConsumed;
+  final bool unsafeRedirect;
+  final AuthFailureCause? cause;
+  final AuthErrorHint hint;
+  final String? detail;
+
+  const _PostRedirectOutcome({
+    this.response,
+    this.upgradeToHttps = false,
+    this.hopsConsumed = 0,
+    this.unsafeRedirect = false,
+    this.cause,
+    this.hint = AuthErrorHint.none,
+    this.detail,
+  });
+}
+
+class _ClassifiedAuthException {
+  final bool isTlsError;
+  final bool isConnectionRefused;
+  final AuthFailureCause cause;
+  final AuthErrorHint hint;
+  final String? technicalDetail;
+
+  const _ClassifiedAuthException({
+    required this.isTlsError,
+    required this.isConnectionRefused,
+    required this.cause,
+    required this.hint,
+    required this.technicalDetail,
+  });
+}
+
+enum _TokenVerificationOutcome { valid, missingUbusEndpoint, failed }
 
 enum _ConntrackTransport { fileRead, fileExecParams, fileExecArgs, cgiExec }
 
@@ -98,6 +156,25 @@ class _RpcTransportOutcome {
   });
 }
 
+class _BatchChunkTransportOutcome {
+  final bool needsSessionRenewal;
+  final bool fallbackSequential;
+  final List<RpcBatchItemOutcome>? items;
+
+  const _BatchChunkTransportOutcome({
+    this.needsSessionRenewal = false,
+    this.fallbackSequential = false,
+    this.items,
+  });
+}
+
+typedef RpcBatchItem = ({
+  String object,
+  String method,
+  Map<String, dynamic>? params,
+});
+typedef RpcBatchItemOutcome = ({dynamic data, Object? error});
+
 typedef ApiService = RealApiService;
 
 class RealApiService implements IApiService {
@@ -108,11 +185,22 @@ class RealApiService implements IApiService {
   /// Caps simultaneous RPC requests per router host below OpenWrt 19.07's
   /// `uhttpd max_requests 3` and avoids exhausting GL.iNet `nginx`/`fcgiwrap` workers.
   static const int defaultMaxConcurrentRequestsPerHost = 2;
+
+  /// Hard ceiling on light JSON-RPC micro-batch chunk size to keep router `uhttpd`/`rpcd`
+  /// peak memory tiny and prevent worker stalls on embedded hardware.
+  static const int maxSafeBatchSize = 3;
+
+  /// Routers reporting less than 128 MB RAM skip JSON-RPC batching completely.
+  static const int minSafeBatchRamBytes = 128 * 1024 * 1024;
+  static const Duration _interBatchYield = Duration(milliseconds: 25);
+  static const int _isolateJsonDecodeThresholdBytes = 32 * 1024;
+
   static const String _nfConntrackPath = '/proc/net/nf_conntrack';
   static const String _ipConntrackPath = '/proc/net/ip_conntrack';
   static const int _conntrackTruncationThresholdBytes = 3500;
   static const int _conntrackCacheMaxEntries = 32;
   static const Duration _conntrackCgiTimeout = Duration(seconds: 12);
+  static final RegExp _posixEreEscapeRegex = RegExp(r'[.\\+*?^$()\[\]{}|]');
 
   final HttpClientManager _httpClientManager;
   final Dio Function(bool useHttps, String hostWithPort)? _httpClientFactory;
@@ -120,6 +208,7 @@ class RealApiService implements IApiService {
   final Map<String, _HostConcurrencyState> _hostConcurrency = {};
   final Map<String, String> _preferredUbusEndpoint = {};
   final Map<String, int> _preferredEndpointFailures = {};
+  final Set<String> _hostsDisallowingBatch = {};
   final Map<String, _ConntrackCacheEntry> _conntrackStrategyCache = {};
 
   RealApiService({
@@ -169,7 +258,7 @@ class RealApiService implements IApiService {
   }
 
   String _endpointCacheKey(String ipAddress, bool useHttps) =>
-      '$ipAddress-$useHttps';
+      '${ipAddress.trim().toLowerCase()}-$useHttps';
 
   @visibleForTesting
   String? getPreferredUbusEndpointForTesting(String ipAddress, bool useHttps) =>
@@ -227,6 +316,28 @@ class RealApiService implements IApiService {
     _preferredEndpointFailures.remove(key);
   }
 
+  static const int maxAuthRedirectHops = 3;
+
+  static String _normalizeCompareHost(String raw) {
+    var clean = raw.trim().toLowerCase();
+    if (clean.isEmpty) return '';
+    if (clean.startsWith('[')) {
+      final endBracket = clean.indexOf(']');
+      if (endBracket != -1) {
+        return clean.substring(1, endBracket).trim();
+      }
+    }
+    final colonIdx = clean.lastIndexOf(':');
+    if (colonIdx != -1) {
+      final colonCount = ':'.allMatches(clean).length;
+      if (colonCount == 1 &&
+          int.tryParse(clean.substring(colonIdx + 1)) != null) {
+        clean = clean.substring(0, colonIdx);
+      }
+    }
+    return clean;
+  }
+
   static bool _isConnectionRefused(DioException e) {
     final err = e.error;
     if (err is SocketException) {
@@ -246,8 +357,182 @@ class RealApiService implements IApiService {
     return combined.contains('connection refused');
   }
 
-  static ({bool isRedirect, bool isCrossScheme, bool targetIsHttps})
-  _inspectRedirect(Response response, bool currentUseHttps) {
+  _ClassifiedAuthException _classifyAuthError(
+    Object error,
+    String hostWithPort,
+  ) {
+    final dio = error is DioException ? error : null;
+    final raw = dio?.error ?? error;
+
+    // 1. Exception-type-first classification for TLS failures.
+    if (raw is HandshakeException ||
+        raw is TlsException ||
+        raw is CertificateException ||
+        (dio != null && dio.type == DioExceptionType.badCertificate)) {
+      final pendingUntrusted = _httpClientManager
+          .hasPendingUntrustedCertificate(hostWithPort);
+      if (pendingUntrusted) {
+        return const _ClassifiedAuthException(
+          isTlsError: true,
+          isConnectionRefused: false,
+          cause: AuthFailureCause.tlsCertificateRejected,
+          hint: AuthErrorHint.tlsCertificateUntrusted,
+          technicalDetail: 'TLS_CERT_REJECTED',
+        );
+      }
+      final rawLower = '$raw ${dio?.message ?? ''}'.toLowerCase();
+      AuthErrorHint hint = AuthErrorHint.none;
+      String detail = 'TLS_HANDSHAKE_FAILED';
+      if (rawLower.contains('key_usage') || rawLower.contains('key usage')) {
+        hint = AuthErrorHint.tlsKeyUsage;
+        detail = 'KEY_USAGE_BIT_INCORRECT';
+      } else if (rawLower.contains('handshake') ||
+          rawLower.contains('client_hello') ||
+          rawLower.contains('curve') ||
+          rawLower.contains('cipher') ||
+          rawLower.contains('wrong_version')) {
+        hint = AuthErrorHint.tlsUnsupportedCurve;
+        detail = 'TLS_HANDSHAKE_FAILED';
+      }
+      return _ClassifiedAuthException(
+        isTlsError: true,
+        isConnectionRefused: false,
+        cause: AuthFailureCause.tlsHandshakeFailed,
+        hint: hint,
+        technicalDetail: detail,
+      );
+    }
+
+    // 2. Timeouts always map to AuthStatus.unreachable + timeout (never TLS, never Step 4 replay).
+    if (raw is TimeoutException ||
+        (dio != null &&
+            (dio.type == DioExceptionType.connectionTimeout ||
+                dio.type == DioExceptionType.sendTimeout ||
+                dio.type == DioExceptionType.receiveTimeout))) {
+      return const _ClassifiedAuthException(
+        isTlsError: false,
+        isConnectionRefused: false,
+        cause: AuthFailureCause.timeout,
+        hint: AuthErrorHint.hostTimeout,
+        technicalDetail: 'REQUEST_TIMEOUT',
+      );
+    }
+
+    // 3. HTTP protocol / proxy exceptions.
+    if (raw is HttpException) {
+      final msgLower = raw.message.toLowerCase();
+      if (msgLower.contains('proxy')) {
+        return const _ClassifiedAuthException(
+          isTlsError: false,
+          isConnectionRefused: false,
+          cause: AuthFailureCause.proxyError,
+          hint: AuthErrorHint.proxyGateway,
+          technicalDetail: 'HTTP_PROXY_ERROR',
+        );
+      }
+      return const _ClassifiedAuthException(
+        isTlsError: false,
+        isConnectionRefused: false,
+        cause: AuthFailureCause.hostUnreachable,
+        hint: AuthErrorHint.none,
+        technicalDetail: 'HTTP_PROTOCOL_ERROR',
+      );
+    }
+
+    if (dio != null && dio.type == DioExceptionType.badResponse) {
+      final status = dio.response?.statusCode;
+      if (status != null && status >= 500) {
+        final isProxy = status == 502 || status == 504;
+        return _ClassifiedAuthException(
+          isTlsError: false,
+          isConnectionRefused: false,
+          cause: isProxy
+              ? AuthFailureCause.proxyError
+              : AuthFailureCause.serverError,
+          hint: isProxy ? AuthErrorHint.proxyGateway : AuthErrorHint.none,
+          technicalDetail: 'HTTP_$status',
+        );
+      }
+    }
+
+    // 4. SocketException: default failureCause MUST be hostUnreachable;
+    // errno is used strictly for hint selection.
+    if (raw is SocketException) {
+      final code = raw.osError?.errorCode;
+      final isRefused = _isConnectionRefused(
+        dio ??
+            DioException.connectionError(
+              requestOptions: RequestOptions(path: '/'),
+              reason: 'socket',
+              error: raw,
+            ),
+      );
+      if (isRefused) {
+        return const _ClassifiedAuthException(
+          isTlsError: false,
+          isConnectionRefused: true,
+          cause: AuthFailureCause.hostUnreachable,
+          hint: AuthErrorHint.connectionRefused,
+          technicalDetail: 'ECONNREFUSED',
+        );
+      }
+      if (code == 1 || code == 13) {
+        return _ClassifiedAuthException(
+          isTlsError: false,
+          isConnectionRefused: false,
+          cause: AuthFailureCause.hostUnreachable,
+          hint: AuthErrorHint.permissionBlocked,
+          technicalDetail: code == 1 ? 'EPERM' : 'EACCES',
+        );
+      }
+      return const _ClassifiedAuthException(
+        isTlsError: false,
+        isConnectionRefused: false,
+        cause: AuthFailureCause.hostUnreachable,
+        hint: AuthErrorHint.none,
+        technicalDetail: 'HOST_UNREACHABLE',
+      );
+    }
+
+    final fallbackRefused = dio != null && _isConnectionRefused(dio);
+    return _ClassifiedAuthException(
+      isTlsError: false,
+      isConnectionRefused: fallbackRefused,
+      cause: AuthFailureCause.hostUnreachable,
+      hint: fallbackRefused
+          ? AuthErrorHint.connectionRefused
+          : AuthErrorHint.none,
+      technicalDetail: fallbackRefused ? 'ECONNREFUSED' : 'HOST_UNREACHABLE',
+    );
+  }
+
+  static ({_RedirectSafety safety, Uri? resolvedUri, String? nextHostWithPort})
+  _inspectRedirect(
+    Response response,
+    String expectedIpOrHostWithPort,
+    bool currentUseHttps,
+    Uri currentUri,
+  ) {
+    final expectedHostNorm = _normalizeCompareHost(expectedIpOrHostWithPort);
+    final realHost = response.realUri.host;
+    final realScheme = response.realUri.scheme.toLowerCase();
+    if (realHost.isNotEmpty &&
+        expectedHostNorm.isNotEmpty &&
+        _normalizeCompareHost(realHost) != expectedHostNorm) {
+      return (
+        safety: _RedirectSafety.unsafeCrossHost,
+        resolvedUri: null,
+        nextHostWithPort: null,
+      );
+    }
+    if (currentUseHttps && realScheme == 'http') {
+      return (
+        safety: _RedirectSafety.unsafeDowngradeToHttp,
+        resolvedUri: null,
+        nextHostWithPort: null,
+      );
+    }
+
     final location = (response.headers.value('location') ?? '').trim();
     final status = response.statusCode;
     final isStatusRedirect =
@@ -256,28 +541,105 @@ class RealApiService implements IApiService {
         status == 303 ||
         status == 307 ||
         status == 308;
-    final isRedirect = isStatusRedirect || location.isNotEmpty;
-    if (!isRedirect) {
-      return (isRedirect: false, isCrossScheme: false, targetIsHttps: false);
+    if (!isStatusRedirect && location.isEmpty) {
+      return (
+        safety: _RedirectSafety.none,
+        resolvedUri: null,
+        nextHostWithPort: null,
+      );
     }
 
-    final locLower = location.toLowerCase();
-    final realScheme = response.realUri.scheme.toLowerCase();
-    final explicitHttps =
-        locLower.startsWith('https://') ||
-        (!currentUseHttps && realScheme == 'https');
-    final explicitHttp =
-        locLower.startsWith('http://') ||
-        (currentUseHttps && realScheme == 'http');
-    final isCrossScheme =
-        (!currentUseHttps && explicitHttps) ||
-        (currentUseHttps && explicitHttp);
+    if (location.isEmpty) {
+      return (
+        safety: _RedirectSafety.safeSameScheme,
+        resolvedUri: null,
+        nextHostWithPort: null,
+      );
+    }
+
+    Uri? resolved;
+    try {
+      final base = (currentUri.host.isNotEmpty)
+          ? currentUri
+          : _buildUrl(expectedIpOrHostWithPort, currentUseHttps, '/');
+      resolved = base.resolveUri(Uri.parse(location));
+    } catch (_) {
+      return (
+        safety: _RedirectSafety.unsafeInvalidScheme,
+        resolvedUri: null,
+        nextHostWithPort: null,
+      );
+    }
+
+    final targetScheme = resolved.scheme.toLowerCase();
+    if (targetScheme != 'http' && targetScheme != 'https') {
+      return (
+        safety: _RedirectSafety.unsafeInvalidScheme,
+        resolvedUri: null,
+        nextHostWithPort: null,
+      );
+    }
+
+    final resolvedHostNorm = _normalizeCompareHost(resolved.host);
+    if (expectedHostNorm.isNotEmpty &&
+        (resolvedHostNorm.isEmpty || resolvedHostNorm != expectedHostNorm)) {
+      return (
+        safety: _RedirectSafety.unsafeCrossHost,
+        resolvedUri: null,
+        nextHostWithPort: null,
+      );
+    }
+
+    if (currentUseHttps && targetScheme == 'http') {
+      return (
+        safety: _RedirectSafety.unsafeDowngradeToHttp,
+        resolvedUri: null,
+        nextHostWithPort: null,
+      );
+    }
+
+    final hostFormatted = resolvedHostNorm.contains(':')
+        ? '[$resolvedHostNorm]'
+        : resolvedHostNorm;
+    final bool includePort =
+        resolved.hasPort &&
+        ((targetScheme == 'https' && resolved.port != 443) ||
+            (targetScheme == 'http' && resolved.port != 80));
+    final nextHostWithPort = includePort
+        ? '$hostFormatted:${resolved.port}'
+        : hostFormatted;
+
+    if (!currentUseHttps && targetScheme == 'https') {
+      return (
+        safety: _RedirectSafety.safeUpgradeToHttps,
+        resolvedUri: resolved,
+        nextHostWithPort: nextHostWithPort,
+      );
+    }
 
     return (
-      isRedirect: true,
-      isCrossScheme: isCrossScheme,
-      targetIsHttps: explicitHttps || (isCrossScheme && !currentUseHttps),
+      safety: _RedirectSafety.safeSameScheme,
+      resolvedUri: resolved,
+      nextHostWithPort: nextHostWithPort,
     );
+  }
+
+  static dynamic _decodeJsonIsolate(String raw) => jsonDecode(raw);
+
+  static Future<dynamic> _decodeJsonIfStringAsync(dynamic raw) async {
+    if (raw is! String) return raw;
+    final trimmed = raw.trimLeft();
+    if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) {
+      return raw;
+    }
+    try {
+      if (trimmed.length >= _isolateJsonDecodeThresholdBytes) {
+        return await compute(_decodeJsonIsolate, trimmed);
+      }
+      return jsonDecode(trimmed);
+    } on FormatException {
+      return raw;
+    }
   }
 
   static dynamic _decodeJsonIfString(dynamic raw) {
@@ -300,7 +662,10 @@ class RealApiService implements IApiService {
     if (err is Map) {
       final code = err['code'];
       final msg = err['message']?.toString().toLowerCase() ?? '';
-      if (code == 6 || code == -32002 || msg.contains('access denied')) {
+      if (code == 6 ||
+          code == -32002 ||
+          msg.contains('access denied') ||
+          msg.contains('permission denied')) {
         return true;
       }
     }
@@ -311,23 +676,45 @@ class RealApiService implements IApiService {
     return false;
   }
 
+  static String? _extractUbusRpcSessionFromDecoded(dynamic data) {
+    if (data is! Map) return null;
+    final resList = data['result'];
+    if (resList is List && resList.length > 1 && resList[0] == 0) {
+      final resData = resList[1];
+      if (resData is Map && resData['ubus_rpc_session'] != null) {
+        final sid = resData['ubus_rpc_session'].toString().trim();
+        if (sid.isNotEmpty &&
+            sid.toLowerCase() != 'null' &&
+            sid != '00000000000000000000000000000000') {
+          return sid;
+        }
+      }
+    }
+    return null;
+  }
+
   /// Callback to transparently renew expired sessions without UI disruption.
   Future<String?> Function(String ipAddress, bool useHttps)? onSessionRenew;
-  Future<String?>? _activeRenewalFuture;
+  final Map<String, Future<String?>> _activeRenewals = {};
 
   Future<String?> _performSessionRenewal(String ipAddress, bool useHttps) {
-    if (_activeRenewalFuture != null) {
-      return _activeRenewalFuture!;
+    final key = _endpointCacheKey(ipAddress, useHttps);
+    final existing = _activeRenewals[key];
+    if (existing != null) {
+      return existing;
     }
     final handler = onSessionRenew;
     if (handler == null) {
       return Future.value(null);
     }
-    final future = handler(ipAddress, useHttps);
-    _activeRenewalFuture = future;
-    return future.whenComplete(() {
-      _activeRenewalFuture = null;
+    late final Future<String?> future;
+    future = handler(ipAddress, useHttps).whenComplete(() {
+      if (identical(_activeRenewals[key], future)) {
+        _activeRenewals.remove(key);
+      }
     });
+    _activeRenewals[key] = future;
+    return future;
   }
 
   /// OpenWrt rpcd `file.exec` accepts `params` on newer builds and `args` on older ones.
@@ -349,34 +736,242 @@ class RealApiService implements IApiService {
   @visibleForTesting
   static String shellSingleQuote(String s) => "'${s.replaceAll("'", "'\\''")}'";
 
-  Dio _createHttpClient(
-    bool useHttps,
-    String hostWithPort, {
-    BuildContext? context,
-  }) {
+  static final RegExp _strictMacRegex = RegExp(
+    r'^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$',
+  );
+  static final RegExp _strictDuidRegex = RegExp(r'^[0-9A-Fa-f:-]{4,130}$');
+  static final RegExp _strictIfaceRegex = RegExp(r'^[a-zA-Z0-9_.-]{1,32}$');
+  static final RegExp _strictSafePathRegex = RegExp(
+    r'^/[a-zA-Z0-9_./-]{1,255}$',
+  );
+
+  static String? _normalizeValidMac(String raw) {
+    final normalized = raw.trim().toUpperCase().replaceAll('-', ':');
+    return _strictMacRegex.hasMatch(normalized) ? normalized : null;
+  }
+
+  static bool _isValidIpLiteral(String raw) {
+    var trimmed = raw.trim();
+    if (trimmed.isEmpty) return false;
+    if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+      trimmed = trimmed.substring(1, trimmed.length - 1);
+    }
+    try {
+      Uri.parseIPv4Address(trimmed);
+      return true;
+    } catch (_) {}
+    try {
+      Uri.parseIPv6Address(trimmed);
+      return true;
+    } catch (_) {}
+    return false;
+  }
+
+  static bool _isValidIpv6Literal(String raw) {
+    var trimmed = raw.trim();
+    if (trimmed.isEmpty) return false;
+    if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+      trimmed = trimmed.substring(1, trimmed.length - 1);
+    }
+    try {
+      Uri.parseIPv6Address(trimmed);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static String _escapePosixEreLiteral(String literal) =>
+      literal.replaceAllMapped(_posixEreEscapeRegex, (m) => '\\${m[0]}');
+
+  Dio _createHttpClient(bool useHttps, String hostWithPort) {
     if (_httpClientFactory != null) {
       return _httpClientFactory(useHttps, hostWithPort);
     }
-    return _httpClientManager.getClient(
-      hostWithPort,
-      useHttps,
-      context: context,
-    );
+    return _httpClientManager.getClient(hostWithPort, useHttps);
   }
+
+  Future<_PostRedirectOutcome> _postWithSafeRedirects({
+    required Dio client,
+    required Uri initialUri,
+    required String expectedIpOrHostWithPort,
+    required bool currentUseHttps,
+    required int remainingRedirectHops,
+    required Object? data,
+    required Options options,
+  }) async {
+    Uri currentUri = initialUri;
+    int hopsUsed = 0;
+
+    while (true) {
+      final response = await client.post(
+        currentUri.toString(),
+        data: data,
+        options: options,
+      );
+      final eval = _inspectRedirect(
+        response,
+        expectedIpOrHostWithPort,
+        currentUseHttps,
+        currentUri,
+      );
+
+      switch (eval.safety) {
+        case _RedirectSafety.none:
+          return _PostRedirectOutcome(
+            response: response,
+            hopsConsumed: hopsUsed,
+          );
+        case _RedirectSafety.unsafeCrossHost:
+          return _PostRedirectOutcome(
+            unsafeRedirect: true,
+            cause: AuthFailureCause.unsafeRedirect,
+            hint: AuthErrorHint.unsafeRedirectCrossHost,
+            detail: 'UNSAFE_REDIRECT_CROSS_HOST',
+            hopsConsumed: hopsUsed,
+          );
+        case _RedirectSafety.unsafeDowngradeToHttp:
+        case _RedirectSafety.unsafeInvalidScheme:
+          return _PostRedirectOutcome(
+            unsafeRedirect: true,
+            cause: AuthFailureCause.unsafeRedirect,
+            hint: AuthErrorHint.unsafeRedirectDowngrade,
+            detail: 'HTTPS_DOWNGRADE_REJECTED',
+            hopsConsumed: hopsUsed,
+          );
+        case _RedirectSafety.safeUpgradeToHttps:
+          if (hopsUsed + 1 > remainingRedirectHops) {
+            return _PostRedirectOutcome(
+              unsafeRedirect: true,
+              cause: AuthFailureCause.unsafeRedirect,
+              hint: AuthErrorHint.unsafeRedirectTooManyHops,
+              detail: 'UNSAFE_REDIRECT_MAX_HOPS',
+              hopsConsumed: hopsUsed,
+            );
+          }
+          return _PostRedirectOutcome(
+            upgradeToHttps: true,
+            hopsConsumed: hopsUsed + 1,
+          );
+        case _RedirectSafety.safeSameScheme:
+          // Preserve OpenWrt 19.07 / 18.06 302 login token extraction immediately
+          final hasAuthToken = _extractAuthToken(response) != null;
+          final hasLoginDenied =
+              response.headers.value('x-luci-login-required')?.toLowerCase() ==
+                  'yes' ||
+              _isInvalidUbusLoginResponse(response.data);
+          final nextUri = eval.resolvedUri;
+          if (hasAuthToken ||
+              hasLoginDenied ||
+              nextUri == null ||
+              nextUri.toString() == currentUri.toString()) {
+            return _PostRedirectOutcome(
+              response: response,
+              hopsConsumed: hopsUsed,
+            );
+          }
+          if (hopsUsed + 1 > remainingRedirectHops) {
+            return _PostRedirectOutcome(
+              unsafeRedirect: true,
+              cause: AuthFailureCause.unsafeRedirect,
+              hint: AuthErrorHint.unsafeRedirectTooManyHops,
+              detail: 'UNSAFE_REDIRECT_MAX_HOPS',
+              hopsConsumed: hopsUsed,
+            );
+          }
+          hopsUsed++;
+          currentUri = nextUri;
+      }
+    }
+  }
+
+  static int _causeSeverity(AuthFailureCause cause) => switch (cause) {
+    AuthFailureCause.unsafeRedirect || AuthFailureCause.httpsRequired => 5,
+    AuthFailureCause.proxyError => 4,
+    AuthFailureCause.serverError => 3,
+    AuthFailureCause.timeout => 2,
+    AuthFailureCause.hostUnreachable => 1,
+    _ => 0,
+  };
 
   Future<_SchemeAuthAttemptResult> _authenticateForScheme(
     String ipAddress,
     String username,
     String password,
     bool schemeHttps, {
-    BuildContext? context,
+    int remainingRedirectHops = maxAuthRedirectHops,
   }) async {
-    final client = _createHttpClient(schemeHttps, ipAddress, context: context);
-    bool connectionRefusedDetected = false;
+    final client = _createHttpClient(schemeHttps, ipAddress);
     bool invalidCredentialsDetected = false;
+    bool missingUbusEndpointDetected = false;
+    bool tlsErrorDetected = false;
+    AuthFailureCause? tlsFailureCause;
+    AuthErrorHint tlsErrorHint = AuthErrorHint.none;
+    String? tlsTechnicalDetail;
+    AuthFailureCause? unreachableCause;
+    AuthErrorHint unreachableHint = AuthErrorHint.none;
+    String? unreachableTechnicalDetail;
+    int localHops = remainingRedirectHops;
+
+    void recordError(Object error) {
+      final classified = _classifyAuthError(error, ipAddress);
+      if (classified.isTlsError) {
+        tlsErrorDetected = true;
+        if (tlsFailureCause != AuthFailureCause.tlsCertificateRejected) {
+          tlsFailureCause = classified.cause;
+          tlsErrorHint = classified.hint;
+          tlsTechnicalDetail = classified.technicalDetail;
+        }
+      } else {
+        if (unreachableCause == null ||
+            _causeSeverity(classified.cause) >
+                _causeSeverity(unreachableCause!)) {
+          unreachableCause = classified.cause;
+          unreachableHint = classified.hint;
+          unreachableTechnicalDetail = classified.technicalDetail;
+        }
+      }
+    }
+
+    _SchemeAuthAttemptResult buildAttemptResult({
+      AuthResult? authResult,
+      bool unsafeRedirectDetected = false,
+      AuthFailureCause? explicitUnsafeCause,
+      AuthErrorHint explicitUnsafeHint = AuthErrorHint.none,
+      String? explicitUnsafeDetail,
+    }) => _SchemeAuthAttemptResult(
+      authResult: authResult,
+      invalidCredentialsDetected: invalidCredentialsDetected,
+      missingUbusEndpointDetected: missingUbusEndpointDetected,
+      missingUbusEndpointHttps: missingUbusEndpointDetected && schemeHttps,
+      tlsErrorDetected: tlsErrorDetected,
+      tlsFailureCause: tlsFailureCause,
+      tlsErrorHint: tlsErrorHint,
+      tlsTechnicalDetail: tlsTechnicalDetail,
+      unsafeRedirectDetected: unsafeRedirectDetected,
+      unreachableCause: explicitUnsafeCause ?? unreachableCause,
+      unreachableHint: explicitUnsafeCause != null
+          ? explicitUnsafeHint
+          : unreachableHint,
+      unreachableTechnicalDetail:
+          explicitUnsafeDetail ?? unreachableTechnicalDetail,
+    );
+
+    bool isMissingUbusEndpointError(Object error) {
+      if (error is FormatException &&
+          error.message == 'Unexpected non-JSON RPC response') {
+        return true;
+      }
+      final msg = error.toString();
+      return msg.contains('Failed to call RPC: HTTP 404') ||
+          msg.contains('Failed to call RPC: HTTP 405');
+    }
 
     // Helper to verify candidate token against router system.board
-    Future<bool> verifyToken(String candidateToken, bool protocolHttps) async {
+    Future<_TokenVerificationOutcome> verifyTokenDetailed(
+      String candidateToken,
+      bool protocolHttps,
+    ) async {
       try {
         final res = await _callWithContextInternal(
           ipAddress,
@@ -384,12 +979,17 @@ class RealApiService implements IApiService {
           protocolHttps,
           object: 'system',
           method: 'board',
-          context: context,
           bypassConcurrencyLimit: true,
         );
-        return res != null;
+        if (res is List && res.length > 1 && res[0] == 0 && res[1] != null) {
+          return _TokenVerificationOutcome.valid;
+        }
+        return _TokenVerificationOutcome.failed;
       } catch (e) {
-        return false;
+        if (isMissingUbusEndpointError(e)) {
+          return _TokenVerificationOutcome.missingUbusEndpoint;
+        }
+        return _TokenVerificationOutcome.failed;
       }
     }
 
@@ -410,8 +1010,12 @@ class RealApiService implements IApiService {
             {'username': username, 'password': password},
           ],
         };
-        final response = await client.post(
-          ubusUrl.toString(),
+        final postOutcome = await _postWithSafeRedirects(
+          client: client,
+          initialUri: ubusUrl,
+          expectedIpOrHostWithPort: ipAddress,
+          currentUseHttps: schemeHttps,
+          remainingRedirectHops: localHops,
           data: jsonEncode(ubusPayload),
           options: Options(
             headers: {'Content-Type': 'application/json'},
@@ -421,18 +1025,46 @@ class RealApiService implements IApiService {
             validateStatus: (code) => code != null && code < 500,
           ),
         );
-
-        final redirect = _inspectRedirect(response, schemeHttps);
-        if (redirect.isCrossScheme) {
-          return _SchemeAuthAttemptResult(
-            redirectDetected: true,
-            targetIsHttps: redirect.targetIsHttps,
-            connectionRefusedDetected: connectionRefusedDetected,
-            invalidCredentialsDetected: invalidCredentialsDetected,
+        localHops = (localHops - postOutcome.hopsConsumed).clamp(
+          0,
+          maxAuthRedirectHops,
+        );
+        if (postOutcome.unsafeRedirect) {
+          return buildAttemptResult(
+            unsafeRedirectDetected: true,
+            explicitUnsafeCause: postOutcome.cause,
+            explicitUnsafeHint: postOutcome.hint,
+            explicitUnsafeDetail: postOutcome.detail,
           );
         }
+        if (postOutcome.upgradeToHttps) {
+          return buildAttemptResult(
+            unsafeRedirectDetected: true,
+            explicitUnsafeCause: AuthFailureCause.httpsRequired,
+            explicitUnsafeHint: AuthErrorHint.httpsRedirectRequired,
+            explicitUnsafeDetail: 'HTTPS_REQUIRED_REDIRECT',
+          );
+        }
+        final response = postOutcome.response!;
 
-        final token = _extractAuthToken(response);
+        final decodedUbus = _decodeJsonIfString(response.data);
+        final ubusToken = _extractUbusRpcSessionFromDecoded(decodedUbus);
+        final cookieOrStokToken = ubusToken == null
+            ? _extractAuthToken(response)
+            : null;
+        String? token = ubusToken;
+        if (token == null && cookieOrStokToken != null) {
+          final verification = await verifyTokenDetailed(
+            cookieOrStokToken,
+            schemeHttps,
+          );
+          if (verification == _TokenVerificationOutcome.valid) {
+            token = cookieOrStokToken;
+          } else if (verification ==
+              _TokenVerificationOutcome.missingUbusEndpoint) {
+            missingUbusEndpointDetected = true;
+          }
+        }
         if (token != null) {
           if (endpoint == _defaultUbusEndpoint) {
             _clearPreferredUbusEndpoint(ipAddress, schemeHttps);
@@ -445,7 +1077,7 @@ class RealApiService implements IApiService {
             );
           }
           Logger.info('Step 1 (ubus JSON-RPC $endpoint) succeeded');
-          return _SchemeAuthAttemptResult(
+          return buildAttemptResult(
             authResult: AuthResult.success(token, actualUseHttps: schemeHttps),
           );
         }
@@ -464,17 +1096,16 @@ class RealApiService implements IApiService {
         if (endpoint == _defaultUbusEndpoint) {
           sawDefaultFailure = true;
         }
-        if (_isConnectionRefused(e)) {
-          connectionRefusedDetected = true;
-        }
-        Logger.info(
-          'Step 1 (ubus JSON-RPC $endpoint) failed [${e.type}]: ${e.message}',
-        );
+        recordError(e);
+        Logger.info('Step 1 (ubus JSON-RPC $endpoint) failed [${e.type}]');
       } catch (e) {
         if (endpoint == _defaultUbusEndpoint) {
           sawDefaultFailure = true;
         }
-        Logger.info('Step 1 (ubus JSON-RPC $endpoint) unexpected error: $e');
+        recordError(e);
+        Logger.info(
+          'Step 1 (ubus JSON-RPC $endpoint) unexpected error [${e.runtimeType}]',
+        );
       }
     }
 
@@ -491,8 +1122,12 @@ class RealApiService implements IApiService {
         final cgiUrl = _buildUrl(ipAddress, schemeHttps, path);
         final formParams =
             'luci_username=${Uri.encodeComponent(username)}&luci_password=${Uri.encodeComponent(password)}&username=${Uri.encodeComponent(username)}&password=${Uri.encodeComponent(password)}';
-        final response = await client.post(
-          cgiUrl.toString(),
+        final postOutcome = await _postWithSafeRedirects(
+          client: client,
+          initialUri: cgiUrl,
+          expectedIpOrHostWithPort: ipAddress,
+          currentUseHttps: schemeHttps,
+          remainingRedirectHops: localHops,
           data: formParams,
           options: Options(
             contentType: Headers.formUrlEncodedContentType,
@@ -502,112 +1137,153 @@ class RealApiService implements IApiService {
             validateStatus: (code) => code != null && code < 500,
           ),
         );
-
-        final redirect = _inspectRedirect(response, schemeHttps);
-        if (redirect.isCrossScheme) {
-          return _SchemeAuthAttemptResult(
-            redirectDetected: true,
-            targetIsHttps: redirect.targetIsHttps,
-            connectionRefusedDetected: connectionRefusedDetected,
-            invalidCredentialsDetected: invalidCredentialsDetected,
+        localHops = (localHops - postOutcome.hopsConsumed).clamp(
+          0,
+          maxAuthRedirectHops,
+        );
+        if (postOutcome.unsafeRedirect) {
+          return buildAttemptResult(
+            unsafeRedirectDetected: true,
+            explicitUnsafeCause: postOutcome.cause,
+            explicitUnsafeHint: postOutcome.hint,
+            explicitUnsafeDetail: postOutcome.detail,
           );
         }
+        if (postOutcome.upgradeToHttps) {
+          return buildAttemptResult(
+            unsafeRedirectDetected: true,
+            explicitUnsafeCause: AuthFailureCause.httpsRequired,
+            explicitUnsafeHint: AuthErrorHint.httpsRedirectRequired,
+            explicitUnsafeDetail: 'HTTPS_REQUIRED_REDIRECT',
+          );
+        }
+        final response = postOutcome.response!;
 
-        final token = _extractAuthToken(response);
+        final loginRequiredHeader =
+            response.headers.value('x-luci-login-required')?.toLowerCase() ==
+            'yes';
+        final token = loginRequiredHeader ? null : _extractAuthToken(response);
         if (token != null) {
-          final isVerified = await verifyToken(token, schemeHttps);
-          if (isVerified) {
+          final verification = await verifyTokenDetailed(token, schemeHttps);
+          if (verification == _TokenVerificationOutcome.valid) {
             Logger.info('Step 2 (CGI form login $path) succeeded and verified');
-            return _SchemeAuthAttemptResult(
+            return buildAttemptResult(
               authResult: AuthResult.success(
                 token,
                 actualUseHttps: schemeHttps,
               ),
             );
           }
+          if (verification == _TokenVerificationOutcome.missingUbusEndpoint) {
+            missingUbusEndpointDetected = true;
+            Logger.info(
+              'Step 2 (CGI form login $path) authenticated, but HTTP /ubus RPC endpoint is missing (install uhttpd-mod-ubus)',
+            );
+            break;
+          }
         }
 
-        final loginRequiredHeader =
-            response.headers.value('x-luci-login-required')?.toLowerCase() ==
-            'yes';
         if (response.statusCode == 401 ||
             response.statusCode == 403 ||
             loginRequiredHeader) {
           invalidCredentialsDetected = true;
         }
       } on DioException catch (e) {
-        if (_isConnectionRefused(e)) {
-          connectionRefusedDetected = true;
-        }
-        Logger.info(
-          'Step 2 (CGI form login $path) failed [${e.type}]: ${e.message}',
-        );
+        recordError(e);
+        Logger.info('Step 2 (CGI form login $path) failed [${e.type}]');
       } catch (e) {
-        Logger.info('Step 2 (CGI form login $path) unexpected error: $e');
+        recordError(e);
+        Logger.info(
+          'Step 2 (CGI form login $path) unexpected error [${e.runtimeType}]',
+        );
       }
     }
 
     // Step 3: LuCI RPC auth (/cgi-bin/luci/rpc/auth)
-    try {
-      final rpcUrl = _buildUrl(
-        ipAddress,
-        schemeHttps,
-        '/cgi-bin/luci/rpc/auth',
-      );
-      final rpcPayload = {
-        'method': 'login',
-        'params': [username, password],
-        'id': 1,
-      };
-      final response = await client.post(
-        rpcUrl.toString(),
-        data: jsonEncode(rpcPayload),
-        options: Options(
-          headers: {'Content-Type': 'application/json'},
-          sendTimeout: const Duration(seconds: 5),
-          receiveTimeout: const Duration(seconds: 7),
-          followRedirects: false,
-          validateStatus: (code) => code != null && code < 500,
-        ),
-      );
-
-      final redirect = _inspectRedirect(response, schemeHttps);
-      if (redirect.isCrossScheme) {
-        return _SchemeAuthAttemptResult(
-          redirectDetected: true,
-          targetIsHttps: redirect.targetIsHttps,
-          connectionRefusedDetected: connectionRefusedDetected,
-          invalidCredentialsDetected: invalidCredentialsDetected,
+    if (!missingUbusEndpointDetected) {
+      try {
+        final rpcUrl = _buildUrl(
+          ipAddress,
+          schemeHttps,
+          '/cgi-bin/luci/rpc/auth',
         );
-      }
-
-      final token = _extractAuthToken(response);
-      if (token != null) {
-        final isVerified = await verifyToken(token, schemeHttps);
-        if (isVerified) {
-          Logger.info('Step 3 (LuCI RPC auth) succeeded and verified');
-          return _SchemeAuthAttemptResult(
-            authResult: AuthResult.success(token, actualUseHttps: schemeHttps),
+        final rpcPayload = {
+          'method': 'login',
+          'params': [username, password],
+          'id': 1,
+        };
+        final postOutcome = await _postWithSafeRedirects(
+          client: client,
+          initialUri: rpcUrl,
+          expectedIpOrHostWithPort: ipAddress,
+          currentUseHttps: schemeHttps,
+          remainingRedirectHops: localHops,
+          data: jsonEncode(rpcPayload),
+          options: Options(
+            headers: {'Content-Type': 'application/json'},
+            sendTimeout: const Duration(seconds: 5),
+            receiveTimeout: const Duration(seconds: 7),
+            followRedirects: false,
+            validateStatus: (code) => code != null && code < 500,
+          ),
+        );
+        localHops = (localHops - postOutcome.hopsConsumed).clamp(
+          0,
+          maxAuthRedirectHops,
+        );
+        if (postOutcome.unsafeRedirect) {
+          return buildAttemptResult(
+            unsafeRedirectDetected: true,
+            explicitUnsafeCause: postOutcome.cause,
+            explicitUnsafeHint: postOutcome.hint,
+            explicitUnsafeDetail: postOutcome.detail,
           );
         }
-      }
+        if (postOutcome.upgradeToHttps) {
+          return buildAttemptResult(
+            unsafeRedirectDetected: true,
+            explicitUnsafeCause: AuthFailureCause.httpsRequired,
+            explicitUnsafeHint: AuthErrorHint.httpsRedirectRequired,
+            explicitUnsafeDetail: 'HTTPS_REQUIRED_REDIRECT',
+          );
+        }
+        final response = postOutcome.response!;
 
-      if (response.statusCode == 401 || response.statusCode == 403) {
-        invalidCredentialsDetected = true;
+        final token = _extractAuthToken(response);
+        if (token != null) {
+          final verification = await verifyTokenDetailed(token, schemeHttps);
+          if (verification == _TokenVerificationOutcome.valid) {
+            Logger.info('Step 3 (LuCI RPC auth) succeeded and verified');
+            return buildAttemptResult(
+              authResult: AuthResult.success(
+                token,
+                actualUseHttps: schemeHttps,
+              ),
+            );
+          }
+          if (verification == _TokenVerificationOutcome.missingUbusEndpoint) {
+            missingUbusEndpointDetected = true;
+            Logger.info(
+              'Step 3 (LuCI RPC auth) authenticated, but HTTP /ubus RPC endpoint is missing (install uhttpd-mod-ubus)',
+            );
+          }
+        }
+
+        if (response.statusCode == 401 || response.statusCode == 403) {
+          invalidCredentialsDetected = true;
+        }
+      } on DioException catch (e) {
+        recordError(e);
+        Logger.info('Step 3 (LuCI RPC auth) failed [${e.type}]');
+      } catch (e) {
+        recordError(e);
+        Logger.info(
+          'Step 3 (LuCI RPC auth) unexpected error [${e.runtimeType}]',
+        );
       }
-    } on DioException catch (e) {
-      if (_isConnectionRefused(e)) {
-        connectionRefusedDetected = true;
-      }
-      Logger.info('Step 3 (LuCI RPC auth) failed [${e.type}]: ${e.message}');
-    } catch (e) {
-      Logger.info('Step 3 (LuCI RPC auth) unexpected error: $e');
     }
 
-    return _SchemeAuthAttemptResult(
-      connectionRefusedDetected: connectionRefusedDetected,
-      invalidCredentialsDetected: invalidCredentialsDetected,
-    );
+    return buildAttemptResult();
   }
 
   @override
@@ -615,54 +1291,54 @@ class RealApiService implements IApiService {
     String ipAddress,
     String username,
     String password,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     final primaryAttempt = await _authenticateForScheme(
       ipAddress,
       username,
       password,
       useHttps,
-      context: context,
+      remainingRedirectHops: maxAuthRedirectHops,
     );
     if (primaryAttempt.authResult != null) {
       return primaryAttempt.authResult!;
     }
 
-    bool invalidCredentialsDetected = primaryAttempt.invalidCredentialsDetected;
-
-    // Step 4: Protocol Fallback Replay (HTTP <-> HTTPS switch, bounded to 1 replay)
-    final shouldReplayProtocol =
-        primaryAttempt.redirectDetected ||
-        primaryAttempt.targetIsHttps ||
-        (primaryAttempt.connectionRefusedDetected && !useHttps);
-    if (shouldReplayProtocol) {
-      final replayUseHttps = primaryAttempt.targetIsHttps ? true : !useHttps;
-      if (replayUseHttps != useHttps) {
-        final replayAttempt = await _authenticateForScheme(
-          ipAddress,
-          username,
-          password,
-          replayUseHttps,
-          context: context,
-        );
-        if (replayAttempt.authResult != null) {
-          Logger.info(
-            'Step 4 (Protocol fallback replay to ${replayUseHttps ? "HTTPS" : "HTTP"}) succeeded',
-          );
-          return replayAttempt.authResult!;
-        }
-        invalidCredentialsDetected =
-            invalidCredentialsDetected ||
-            replayAttempt.invalidCredentialsDetected;
-      }
+    if (primaryAttempt.unsafeRedirectDetected) {
+      return AuthResult.unreachable(
+        null,
+        primaryAttempt.unreachableCause ?? AuthFailureCause.unsafeRedirect,
+        primaryAttempt.unreachableHint,
+        primaryAttempt.unreachableTechnicalDetail,
+      );
     }
 
-    if (invalidCredentialsDetected) {
+    if (primaryAttempt.missingUbusEndpointDetected) {
+      return AuthResult.missingUbusEndpoint(
+        actualUseHttps: primaryAttempt.missingUbusEndpointHttps,
+      );
+    }
+
+    if (primaryAttempt.invalidCredentialsDetected) {
       return AuthResult.invalidCredentials();
     }
 
-    return AuthResult.unreachable();
+    if (primaryAttempt.tlsErrorDetected) {
+      return AuthResult.tlsError(
+        failureCause:
+            primaryAttempt.tlsFailureCause ??
+            AuthFailureCause.tlsHandshakeFailed,
+        errorHint: primaryAttempt.tlsErrorHint,
+        technicalDetail: primaryAttempt.tlsTechnicalDetail,
+      );
+    }
+
+    return AuthResult.unreachable(
+      null,
+      primaryAttempt.unreachableCause ?? AuthFailureCause.hostUnreachable,
+      primaryAttempt.unreachableHint,
+      primaryAttempt.unreachableTechnicalDetail,
+    );
   }
 
   @override
@@ -670,16 +1346,9 @@ class RealApiService implements IApiService {
     String ipAddress,
     String username,
     String password,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
-    final result = await authenticate(
-      ipAddress,
-      username,
-      password,
-      useHttps,
-      context: context,
-    );
+    bool useHttps,
+  ) async {
+    final result = await authenticate(ipAddress, username, password, useHttps);
     if (!result.isSuccess || result.token == null) {
       throw Exception(result.errorMessage ?? 'Login failed');
     }
@@ -740,23 +1409,18 @@ class RealApiService implements IApiService {
 
     // 3. Response body field stok / result / ubus_rpc_session
     if (response.data != null) {
-      final dynamic data = response.data is String
-          ? (response.data as String).startsWith('{')
-                ? jsonDecode(response.data as String)
-                : null
-          : response.data;
+      final dynamic data = _decodeJsonIfString(response.data);
       if (data is Map) {
-        if (data['stok'] != null && data['stok'].toString().isNotEmpty) {
-          return data['stok'].toString();
+        if (data['stok'] != null && data['stok'].toString().trim().isNotEmpty) {
+          return data['stok'].toString().trim();
         }
-        if (data['result'] is String && (data['result'] as String).isNotEmpty) {
-          return data['result'] as String;
+        if (data['result'] is String &&
+            (data['result'] as String).trim().isNotEmpty) {
+          return (data['result'] as String).trim();
         }
-        if (data['result'] is List && (data['result'] as List).length > 1) {
-          final resData = data['result'][1];
-          if (resData is Map && resData['ubus_rpc_session'] != null) {
-            return resData['ubus_rpc_session'].toString();
-          }
+        final ubusSid = _extractUbusRpcSessionFromDecoded(data);
+        if (ubusSid != null) {
+          return ubusSid;
         }
       }
     }
@@ -772,7 +1436,6 @@ class RealApiService implements IApiService {
     required String object,
     required String method,
     Map<String, dynamic>? params,
-    BuildContext? context,
   }) async {
     return await callWithContext(
       ipAddress,
@@ -781,7 +1444,6 @@ class RealApiService implements IApiService {
       object: object,
       method: method,
       params: params,
-      context: context,
     );
   }
 
@@ -811,7 +1473,6 @@ class RealApiService implements IApiService {
     required String object,
     required String method,
     Map<String, dynamic>? params,
-    BuildContext? context,
     bool isRetry = false,
   }) => _callWithContextInternal(
     ipAddress,
@@ -820,7 +1481,26 @@ class RealApiService implements IApiService {
     object: object,
     method: method,
     params: params,
-    context: context,
+    isRetry: isRetry,
+  );
+
+  Future<dynamic> callWithTimeout(
+    String ipAddress,
+    String sysauth,
+    bool useHttps, {
+    required String object,
+    required String method,
+    Map<String, dynamic>? params,
+    required Duration receiveTimeout,
+    bool isRetry = false,
+  }) => _callWithContextInternal(
+    ipAddress,
+    sysauth,
+    useHttps,
+    object: object,
+    method: method,
+    params: params,
+    receiveTimeout: receiveTimeout,
     isRetry: isRetry,
   );
 
@@ -831,11 +1511,11 @@ class RealApiService implements IApiService {
     required String object,
     required String method,
     Map<String, dynamic>? params,
-    BuildContext? context,
+    Duration? receiveTimeout,
     bool isRetry = false,
     bool bypassConcurrencyLimit = false,
   }) async {
-    final client = _createHttpClient(useHttps, ipAddress, context: context);
+    final client = _createHttpClient(useHttps, ipAddress);
     final rpcPayload = {
       'jsonrpc': '2.0',
       'id': 1,
@@ -865,6 +1545,7 @@ class RealApiService implements IApiService {
                   'Cookie':
                       'sysauth=$sysauth; sysauth_http=$sysauth; sysauth_https=$sysauth',
               },
+              receiveTimeout: receiveTimeout,
               responseDecoder: (responseBytes, options, responseBody) {
                 return utf8.decode(responseBytes, allowMalformed: true);
               },
@@ -873,7 +1554,7 @@ class RealApiService implements IApiService {
           );
 
           if (response.statusCode == 200) {
-            final decoded = _decodeJsonIfString(response.data);
+            final decoded = await _decodeJsonIfStringAsync(response.data);
             if (response.data is String && identical(decoded, response.data)) {
               _recordEndpointFailure(ipAddress, useHttps, endpointPath);
               if (endpointPath == _defaultUbusEndpoint) {
@@ -995,28 +1676,17 @@ class RealApiService implements IApiService {
           Logger.info(
             'Transparent session renewal succeeded. Retrying RPC $object.$method...',
           );
-          return bypassConcurrencyLimit
-              ? await _callWithContextInternal(
-                  ipAddress,
-                  newToken,
-                  useHttps,
-                  object: object,
-                  method: method,
-                  params: params,
-                  context: context,
-                  isRetry: true,
-                  bypassConcurrencyLimit: true,
-                )
-              : await callWithContext(
-                  ipAddress,
-                  newToken,
-                  useHttps,
-                  object: object,
-                  method: method,
-                  params: params,
-                  context: context,
-                  isRetry: true,
-                );
+          return await _callWithContextInternal(
+            ipAddress,
+            newToken,
+            useHttps,
+            object: object,
+            method: method,
+            params: params,
+            receiveTimeout: receiveTimeout,
+            isRetry: true,
+            bypassConcurrencyLimit: bypassConcurrencyLimit,
+          );
         }
       } catch (reauthErr) {
         Logger.warning('Transparent session renewal failed: $reauthErr');
@@ -1041,15 +1711,387 @@ class RealApiService implements IApiService {
     return outcome.result;
   }
 
+  /// Returns whether lightweight JSON-RPC micro-batching is safe for [ipAddress].
+  ///
+  /// Automatically disables batching for:
+  /// - Hosts where a previous batch failed/timed out/rejected array payloads
+  /// - OpenWrt 18.06/19.07 CGI bridge endpoints (`/cgi-bin/luci/admin/ubus`)
+  /// - Embedded routers reporting `< 128 MB` total RAM
+  bool supportsSafeBatching(
+    String ipAddress,
+    bool useHttps, {
+    int? totalMemoryBytes,
+  }) {
+    if (runtimeType != RealApiService) {
+      return false;
+    }
+    final hostKey = _endpointCacheKey(ipAddress, useHttps);
+    if (_hostsDisallowingBatch.contains(hostKey)) {
+      return false;
+    }
+    if (_preferredUbusEndpoint[hostKey] == _luciUbusEndpoint) {
+      return false;
+    }
+    if (totalMemoryBytes != null &&
+        totalMemoryBytes > 0 &&
+        totalMemoryBytes < minSafeBatchRamBytes) {
+      return false;
+    }
+    return true;
+  }
+
+  @visibleForTesting
+  bool isBatchingDisabledForHostForTesting(String ipAddress, bool useHttps) =>
+      _hostsDisallowingBatch.contains(_endpointCacheKey(ipAddress, useHttps));
+
+  @visibleForTesting
+  void clearBatchFallbackForTesting() => _hostsDisallowingBatch.clear();
+
+  /// Executes read-only lightweight RPCs in serialized micro-batches (<= [maxSafeBatchSize])
+  /// with sticky per-host fallback to single sequential calls on any transport or schema error.
+  Future<List<RpcBatchItemOutcome>> callBatchWithContext(
+    String ipAddress,
+    String sysauth,
+    bool useHttps,
+    List<RpcBatchItem> calls, {
+    int maxBatchSize = maxSafeBatchSize,
+    int? totalMemoryBytes,
+    Duration? receiveTimeout,
+    bool isRetry = false,
+  }) async {
+    if (calls.isEmpty) return const [];
+
+    final chunkLimit = maxBatchSize.clamp(1, maxSafeBatchSize);
+    final hostKey = _endpointCacheKey(ipAddress, useHttps);
+    final results = <RpcBatchItemOutcome>[];
+
+    Future<List<RpcBatchItemOutcome>> replayChunkSequentially(
+      List<RpcBatchItem> chunk, {
+      required String token,
+      required bool retryFlag,
+    }) async {
+      final seqResults = <RpcBatchItemOutcome>[];
+      for (final item in chunk) {
+        try {
+          final data = (runtimeType == RealApiService && receiveTimeout != null)
+              ? await _callWithContextInternal(
+                  ipAddress,
+                  token,
+                  useHttps,
+                  object: item.object,
+                  method: item.method,
+                  params: item.params,
+                  receiveTimeout: receiveTimeout,
+                  isRetry: retryFlag,
+                )
+              : await callWithContext(
+                  ipAddress,
+                  token,
+                  useHttps,
+                  object: item.object,
+                  method: item.method,
+                  params: item.params,
+                  isRetry: retryFlag,
+                );
+          seqResults.add((data: data, error: null));
+        } catch (e) {
+          seqResults.add((data: null, error: e));
+        }
+      }
+      return seqResults;
+    }
+
+    for (int offset = 0; offset < calls.length; offset += chunkLimit) {
+      if (offset > 0) {
+        await Future<void>.delayed(_interBatchYield);
+      }
+      final end = (offset + chunkLimit) > calls.length
+          ? calls.length
+          : (offset + chunkLimit);
+      final chunk = calls.sublist(offset, end);
+
+      if (!supportsSafeBatching(
+            ipAddress,
+            useHttps,
+            totalMemoryBytes: totalMemoryBytes,
+          ) ||
+          chunk.length == 1) {
+        results.addAll(
+          await replayChunkSequentially(
+            chunk,
+            token: sysauth,
+            retryFlag: isRetry,
+          ),
+        );
+        continue;
+      }
+
+      final client = _createHttpClient(useHttps, ipAddress);
+      final batchPayload = [
+        for (int idx = 0; idx < chunk.length; idx++)
+          {
+            'jsonrpc': '2.0',
+            'id': idx,
+            'method': 'call',
+            'params': [
+              sysauth,
+              chunk[idx].object,
+              chunk[idx].method,
+              chunk[idx].params ?? {},
+            ],
+          },
+      ];
+
+      final outcome = await _runWithHostSlot<_BatchChunkTransportOutcome>(
+        hostKey,
+        () async {
+          final endpoints = _orderedUbusEndpoints(ipAddress, useHttps);
+          bool sawDefaultFailure = false;
+
+          for (int i = 0; i < endpoints.length; i++) {
+            final endpointPath = endpoints[i];
+            if (endpointPath == _luciUbusEndpoint) {
+              // Avoid sending JSON-RPC array batches through legacy CGI wrapper
+              return const _BatchChunkTransportOutcome(
+                fallbackSequential: true,
+              );
+            }
+            final url = _buildUrl(ipAddress, useHttps, endpointPath);
+            try {
+              final response = await client.post(
+                url.toString(),
+                data: jsonEncode(batchPayload),
+                options: Options(
+                  headers: {
+                    'Content-Type': 'application/json',
+                    if (sysauth.isNotEmpty)
+                      'Cookie':
+                          'sysauth=$sysauth; sysauth_http=$sysauth; sysauth_https=$sysauth',
+                  },
+                  receiveTimeout: receiveTimeout,
+                  responseDecoder: (responseBytes, options, responseBody) =>
+                      utf8.decode(responseBytes, allowMalformed: true),
+                  validateStatus: (status) => status != null && status < 500,
+                ),
+              );
+
+              if (response.statusCode == 200) {
+                final decoded = await _decodeJsonIfStringAsync(response.data);
+                if (response.data is String &&
+                    identical(decoded, response.data)) {
+                  _recordEndpointFailure(ipAddress, useHttps, endpointPath);
+                  if (endpointPath == _defaultUbusEndpoint) {
+                    sawDefaultFailure = true;
+                  }
+                  if (i < endpoints.length - 1) {
+                    continue;
+                  }
+                  return const _BatchChunkTransportOutcome(
+                    fallbackSequential: true,
+                  );
+                }
+
+                if (decoded is Map) {
+                  if (_isInvalidUbusLoginResponse(decoded) &&
+                      !isRetry &&
+                      onSessionRenew != null &&
+                      sysauth.isNotEmpty) {
+                    _recordEndpointSuccess(
+                      ipAddress,
+                      useHttps,
+                      endpointPath,
+                      fallbackFromDefault: sawDefaultFailure,
+                    );
+                    return const _BatchChunkTransportOutcome(
+                      needsSessionRenewal: true,
+                    );
+                  }
+                  return const _BatchChunkTransportOutcome(
+                    fallbackSequential: true,
+                  );
+                }
+
+                if (decoded is! List || decoded.length != chunk.length) {
+                  return const _BatchChunkTransportOutcome(
+                    fallbackSequential: true,
+                  );
+                }
+
+                final byId = <int, Map>{};
+                bool validStructure = true;
+                for (final entry in decoded) {
+                  if (entry is! Map) {
+                    validStructure = false;
+                    break;
+                  }
+                  final rawId = entry['id'];
+                  final id = rawId is int
+                      ? rawId
+                      : int.tryParse(rawId?.toString() ?? '');
+                  if (id == null || id < 0 || id >= chunk.length) {
+                    validStructure = false;
+                    break;
+                  }
+                  byId[id] = entry;
+                }
+                if (!validStructure || byId.length != chunk.length) {
+                  return const _BatchChunkTransportOutcome(
+                    fallbackSequential: true,
+                  );
+                }
+
+                _recordEndpointSuccess(
+                  ipAddress,
+                  useHttps,
+                  endpointPath,
+                  fallbackFromDefault: sawDefaultFailure,
+                );
+
+                int authErrorCount = 0;
+                final parsedItems = List<RpcBatchItemOutcome>.filled(
+                  chunk.length,
+                  const (data: null, error: null),
+                );
+                for (int idx = 0; idx < chunk.length; idx++) {
+                  final entry = byId[idx]!;
+                  final err = entry['error'];
+                  if (err != null) {
+                    final errCode = err is Map ? err['code'] : null;
+                    final errMsg =
+                        (err is Map ? err['message'] : err)?.toString() ??
+                        err.toString();
+                    final lowerMsg = errMsg.toLowerCase();
+                    if (errCode == -32002 ||
+                        errCode == 6 ||
+                        lowerMsg.contains('access denied')) {
+                      authErrorCount++;
+                    }
+                    parsedItems[idx] = (
+                      data: null,
+                      error: Exception('RPC error: $errMsg'),
+                    );
+                    continue;
+                  }
+                  final res = entry['result'];
+                  if (res is List && res.isNotEmpty) {
+                    if (res.length == 1 && res[0] == 6) {
+                      authErrorCount++;
+                    }
+                    parsedItems[idx] = (data: res, error: null);
+                  } else {
+                    parsedItems[idx] = (data: [0, res], error: null);
+                  }
+                }
+
+                // Trigger session renewal only when the whole batch failed authentication;
+                // mixed batches preserve per-item ACL isolation cleanly.
+                if (authErrorCount == chunk.length &&
+                    !isRetry &&
+                    onSessionRenew != null &&
+                    sysauth.isNotEmpty) {
+                  return const _BatchChunkTransportOutcome(
+                    needsSessionRenewal: true,
+                  );
+                }
+
+                return _BatchChunkTransportOutcome(items: parsedItems);
+              } else if ((response.statusCode == 401 ||
+                      response.statusCode == 403) &&
+                  !isRetry &&
+                  onSessionRenew != null &&
+                  sysauth.isNotEmpty) {
+                _recordEndpointSuccess(
+                  ipAddress,
+                  useHttps,
+                  endpointPath,
+                  fallbackFromDefault: sawDefaultFailure,
+                );
+                return const _BatchChunkTransportOutcome(
+                  needsSessionRenewal: true,
+                );
+              } else if ((response.statusCode == 404 ||
+                      response.statusCode == 405) &&
+                  i < endpoints.length - 1) {
+                _recordEndpointFailure(ipAddress, useHttps, endpointPath);
+                if (endpointPath == _defaultUbusEndpoint) {
+                  sawDefaultFailure = true;
+                }
+                continue;
+              } else {
+                return const _BatchChunkTransportOutcome(
+                  fallbackSequential: true,
+                );
+              }
+            } on DioException catch (e) {
+              if (e.type == DioExceptionType.connectionError &&
+                  endpointPath == _defaultUbusEndpoint &&
+                  i < endpoints.length - 1) {
+                _recordEndpointFailure(ipAddress, useHttps, endpointPath);
+                sawDefaultFailure = true;
+                continue;
+              }
+              return const _BatchChunkTransportOutcome(
+                fallbackSequential: true,
+              );
+            } catch (_) {
+              return const _BatchChunkTransportOutcome(
+                fallbackSequential: true,
+              );
+            }
+          }
+          return const _BatchChunkTransportOutcome(fallbackSequential: true);
+        },
+      );
+
+      if (outcome.needsSessionRenewal) {
+        try {
+          final newToken = await _performSessionRenewal(ipAddress, useHttps);
+          if (newToken != null && newToken.isNotEmpty) {
+            final retriedChunk = await callBatchWithContext(
+              ipAddress,
+              newToken,
+              useHttps,
+              chunk,
+              maxBatchSize: chunkLimit,
+              totalMemoryBytes: totalMemoryBytes,
+              receiveTimeout: receiveTimeout,
+              isRetry: true,
+            );
+            results.addAll(retriedChunk);
+            continue;
+          }
+        } catch (reauthErr) {
+          Logger.warning(
+            'Batch transparent session renewal failed: $reauthErr',
+          );
+        }
+      }
+
+      if (outcome.fallbackSequential || outcome.items == null) {
+        _hostsDisallowingBatch.add(hostKey);
+        results.addAll(
+          await replayChunkSequentially(
+            chunk,
+            token: sysauth,
+            retryFlag: isRetry,
+          ),
+        );
+      } else {
+        results.addAll(outcome.items!);
+      }
+    }
+
+    return results;
+  }
+
   /// Discovers available ubus object namespaces matching an optional pattern via JSON-RPC list method.
   Future<List<String>> listUbusObjects(
     String ipAddress,
     String sysauth,
     bool useHttps, {
     String? pattern,
-    BuildContext? context,
   }) async {
-    final client = _createHttpClient(useHttps, ipAddress, context: context);
+    final client = _createHttpClient(useHttps, ipAddress);
     final rpcPayload = {
       'jsonrpc': '2.0',
       'id': 1,
@@ -1086,7 +2128,7 @@ class RealApiService implements IApiService {
           );
 
           if (response.statusCode == 200) {
-            final decoded = _decodeJsonIfString(response.data);
+            final decoded = await _decodeJsonIfStringAsync(response.data);
             if (decoded is Map && decoded['result'] != null) {
               _recordEndpointSuccess(
                 ipAddress,
@@ -1124,26 +2166,15 @@ class RealApiService implements IApiService {
   }
 
   @override
-  Future<bool> reboot(
-    String ipAddress,
-    String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
-    return await rebootWithContext(
-      ipAddress,
-      sysauth,
-      useHttps,
-      context: context,
-    );
+  Future<bool> reboot(String ipAddress, String sysauth, bool useHttps) async {
+    return await rebootWithContext(ipAddress, sysauth, useHttps);
   }
 
   Future<bool> rebootWithContext(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     try {
       final result = await callWithContext(
         ipAddress,
@@ -1151,7 +2182,6 @@ class RealApiService implements IApiService {
         useHttps,
         object: 'system',
         method: 'reboot',
-        context: context,
       );
       // Handle LuCI RPC format: [status, data] - successful reboot returns [0, ...]
       if (result is List && result.isNotEmpty && result[0] == 0) {
@@ -1184,7 +2214,6 @@ class RealApiService implements IApiService {
     required String ipAddress,
     required String sysauth,
     required bool useHttps,
-    BuildContext? context,
   }) async {
     final result = <String, List<Map<String, dynamic>>>{};
     final discoveredIfaces = <String, String>{}; // ifname -> ssid/label
@@ -1197,7 +2226,6 @@ class RealApiService implements IApiService {
         useHttps,
         object: 'luci-rpc',
         method: 'getWirelessDevices',
-        context: context,
       );
 
       if (wirelessResult is List &&
@@ -1242,7 +2270,6 @@ class RealApiService implements IApiService {
         object: 'uci',
         method: 'get',
         params: {'config': 'wireless'},
-        context: context?.mounted == true ? context : null,
       );
       if (uciRes is List && uciRes.length > 1 && uciRes[0] == 0) {
         final values =
@@ -1273,7 +2300,6 @@ class RealApiService implements IApiService {
           object: 'file',
           method: 'exec',
           params: fileExecParams('iw', ['dev']),
-          context: context?.mounted == true ? context : null,
         );
         if (resIwDev is List && resIwDev.length > 1 && resIwDev[0] == 0) {
           final data = resIwDev[1] as Map<String, dynamic>?;
@@ -1310,7 +2336,6 @@ class RealApiService implements IApiService {
         sysauth: sysauth,
         useHttps: useHttps,
         interface: ifname,
-        context: context?.mounted == true ? context : null,
       );
 
       if (stations.isNotEmpty) {
@@ -1328,14 +2353,12 @@ class RealApiService implements IApiService {
     required String ipAddress,
     required String sysauth,
     required bool useHttps,
-    BuildContext? context,
   }) async {
     final detailsMap =
         await fetchAllAssociatedWirelessStationsWithDetailsContext(
           ipAddress: ipAddress,
           sysauth: sysauth,
           useHttps: useHttps,
-          context: context,
         );
     final result = <String, Set<String>>{};
     detailsMap.forEach((key, list) {
@@ -1359,7 +2382,6 @@ class RealApiService implements IApiService {
     required String sysauth,
     required bool useHttps,
     required String interface,
-    BuildContext? context,
   }) async {
     final stationsMap = <String, Map<String, dynamic>>{};
 
@@ -1372,7 +2394,6 @@ class RealApiService implements IApiService {
         object: 'iwinfo',
         method: 'assoclist',
         params: {'device': interface},
-        context: context?.mounted == true ? context : null,
       );
       if (resultIw is List && resultIw.length > 1 && resultIw[0] == 0) {
         final data = resultIw[1];
@@ -1401,7 +2422,6 @@ class RealApiService implements IApiService {
         object: 'hostapd.$interface',
         method: 'get_clients',
         params: {},
-        context: context?.mounted == true ? context : null,
       );
       if (resultHostapd is List &&
           resultHostapd.length > 1 &&
@@ -1446,7 +2466,6 @@ class RealApiService implements IApiService {
           object: 'file',
           method: 'exec',
           params: fileExecParams('iwinfo', [interface, 'assoclist']),
-          context: context?.mounted == true ? context : null,
         );
         if (resExec1 is List && resExec1.length > 1 && resExec1[0] == 0) {
           final data = resExec1[1] as Map<String, dynamic>?;
@@ -1469,7 +2488,6 @@ class RealApiService implements IApiService {
             object: 'file',
             method: 'exec',
             params: fileExecParams('iw', ['dev', interface, 'station', 'dump']),
-            context: context?.mounted == true ? context : null,
           );
           if (resExec2 is List && resExec2.length > 1 && resExec2[0] == 0) {
             final data = resExec2[1] as Map<String, dynamic>?;
@@ -1497,14 +2515,12 @@ class RealApiService implements IApiService {
     required String sysauth,
     required bool useHttps,
     required String interface,
-    BuildContext? context,
   }) async {
     final details = await fetchAssociatedStationsDetailsWithContext(
       ipAddress: ipAddress,
       sysauth: sysauth,
       useHttps: useHttps,
       interface: interface,
-      context: context,
     );
     final set = <String>{};
     for (final d in details) {
@@ -1522,7 +2538,6 @@ class RealApiService implements IApiService {
     required String ipAddress,
     required String sysauth,
     required bool useHttps,
-    BuildContext? context,
   }) async {
     final hints = <String, Map<String, dynamic>>{};
 
@@ -1535,7 +2550,6 @@ class RealApiService implements IApiService {
         object: 'uci',
         method: 'get',
         params: {'config': 'dhcp', 'type': 'host'},
-        context: context?.mounted == true ? context : null,
       );
       if (uciRes is List && uciRes.length > 1 && uciRes[0] == 0) {
         final rawData = uciRes[1];
@@ -1598,7 +2612,6 @@ class RealApiService implements IApiService {
         object: 'luci-rpc',
         method: 'getHostHints',
         params: {},
-        context: context?.mounted == true ? context : null,
       );
       if (res is List && res.length > 1 && res[0] == 0) {
         final data = res[1];
@@ -1657,14 +2670,12 @@ class RealApiService implements IApiService {
     required String sysauth,
     required bool useHttps,
     required String interface,
-    BuildContext? context,
   }) async {
     return await fetchWireGuardPeersWithContext(
       ipAddress: ipAddress,
       sysauth: sysauth,
       useHttps: useHttps,
       interface: interface,
-      context: context,
     );
   }
 
@@ -1675,7 +2686,6 @@ class RealApiService implements IApiService {
     required String sysauth,
     required bool useHttps,
     required String interface,
-    BuildContext? context,
   }) async {
     try {
       // Use the correct luci.wireguard.getWgInstances method
@@ -1686,7 +2696,6 @@ class RealApiService implements IApiService {
         object: 'luci.wireguard',
         method: 'getWgInstances',
         params: {},
-        context: context,
       );
 
       // Handle LuCI RPC format: [status, data]
@@ -1798,7 +2807,6 @@ class RealApiService implements IApiService {
     required String config,
     required String section,
     required Map<String, String> values,
-    BuildContext? context,
   }) async {
     return await callWithContext(
       ipAddress,
@@ -1807,7 +2815,6 @@ class RealApiService implements IApiService {
       object: 'uci',
       method: 'set',
       params: {'config': config, 'section': section, 'values': values},
-      context: context,
     );
   }
 
@@ -1817,7 +2824,6 @@ class RealApiService implements IApiService {
     String sysauth,
     bool useHttps, {
     required String config,
-    BuildContext? context,
   }) async {
     return await callWithContext(
       ipAddress,
@@ -1826,7 +2832,6 @@ class RealApiService implements IApiService {
       object: 'uci',
       method: 'commit',
       params: {'config': config},
-      context: context,
     );
   }
 
@@ -1836,7 +2841,6 @@ class RealApiService implements IApiService {
     String sysauth,
     bool useHttps, {
     required String config,
-    BuildContext? context,
   }) async {
     return await callWithContext(
       ipAddress,
@@ -1845,7 +2849,6 @@ class RealApiService implements IApiService {
       object: 'uci',
       method: 'revert',
       params: {'config': config},
-      context: context,
     );
   }
 
@@ -1970,10 +2973,8 @@ class RealApiService implements IApiService {
     required String ipAddress,
     required String sysauth,
     required bool useHttps,
-    BuildContext? context,
   }) async {
     try {
-      final mCtx = mountedContext(context);
       final res = await callWithContext(
         ipAddress,
         sysauth,
@@ -1981,7 +2982,6 @@ class RealApiService implements IApiService {
         object: 'uci',
         method: 'get',
         params: {'config': 'network'},
-        context: mCtx,
       );
       if (res is List && res.length > 1 && res[0] == 0) {
         final uciData = res[1];
@@ -2006,7 +3006,6 @@ class RealApiService implements IApiService {
     String sysauth,
     bool useHttps, {
     required String command,
-    BuildContext? context,
   }) async {
     try {
       final res = await callWithContext(
@@ -2016,7 +3015,6 @@ class RealApiService implements IApiService {
         object: 'file',
         method: 'exec',
         params: fileExecParams('/bin/sh', ['-c', command]),
-        context: context,
       );
       if (_execSucceeded(res)) {
         return res;
@@ -2029,7 +3027,6 @@ class RealApiService implements IApiService {
         object: 'file',
         method: 'exec',
         params: fileExecArgs('/bin/sh', ['-c', command]),
-        context: context,
       );
     } catch (_) {
       return await callWithContext(
@@ -2039,7 +3036,6 @@ class RealApiService implements IApiService {
         object: 'file',
         method: 'exec',
         params: fileExecArgs('/bin/sh', ['-c', command]),
-        context: context,
       );
     }
   }
@@ -2052,7 +3048,6 @@ class RealApiService implements IApiService {
     required String command,
     List<String>? params,
     int stderr = 0,
-    BuildContext? context,
   }) => _postDirectCgi(
     ipAddress,
     sysauth,
@@ -2060,7 +3055,6 @@ class RealApiService implements IApiService {
     command: command,
     params: params,
     stderr: stderr,
-    context: context,
   );
 
   Future<String?> _postDirectCgi(
@@ -2071,7 +3065,6 @@ class RealApiService implements IApiService {
     List<String>? params,
     int stderr = 0,
     Duration receiveTimeout = const Duration(seconds: 120),
-    BuildContext? context,
     bool isRetry = false,
   }) async {
     try {
@@ -2083,14 +3076,16 @@ class RealApiService implements IApiService {
       final body =
           'sessionid=${Uri.encodeQueryComponent(sysauth)}&command=${Uri.encodeQueryComponent(cmdStr)}&stderr=$stderr';
 
-      final client = _createHttpClient(useHttps, ipAddress, context: context);
+      final client = _createHttpClient(useHttps, ipAddress);
       final response = await client.post(
         uri.toString(),
         data: body,
         options: Options(
           headers: {
             'Content-Type': 'application/x-www-form-urlencoded',
-            'Cookie': 'sysauth=$sysauth; sysauth_http=$sysauth',
+            if (sysauth.isNotEmpty)
+              'Cookie':
+                  'sysauth=$sysauth; sysauth_http=$sysauth; sysauth_https=$sysauth',
           },
           responseType: ResponseType.plain,
           responseDecoder: (responseBytes, options, responseBody) =>
@@ -2101,7 +3096,32 @@ class RealApiService implements IApiService {
       );
 
       if (response.statusCode == 200 && response.data != null) {
-        return response.data.toString();
+        final bodyStr = response.data.toString();
+        final trimmedLower = bodyStr.trimLeft().toLowerCase();
+        final isHtmlLoginResponse =
+            trimmedLower.startsWith('<!doctype') ||
+            trimmedLower.startsWith('<html');
+        if (!isHtmlLoginResponse) {
+          return bodyStr;
+        }
+        // LuCI CGI sometimes responds HTTP 200 with a login HTML page when the
+        // session cookie/token expired; renew once and retry before giving up.
+        if (!isRetry && onSessionRenew != null && sysauth.isNotEmpty) {
+          final newToken = await _performSessionRenewal(ipAddress, useHttps);
+          if (newToken != null && newToken.isNotEmpty) {
+            return await _postDirectCgi(
+              ipAddress,
+              newToken,
+              useHttps,
+              command: command,
+              params: params,
+              stderr: stderr,
+              receiveTimeout: receiveTimeout,
+              isRetry: true,
+            );
+          }
+        }
+        return bodyStr;
       }
       if ((response.statusCode == 401 || response.statusCode == 403) &&
           !isRetry &&
@@ -2117,7 +3137,6 @@ class RealApiService implements IApiService {
             params: params,
             stderr: stderr,
             receiveTimeout: receiveTimeout,
-            context: context,
             isRetry: true,
           );
         }
@@ -2132,10 +3151,6 @@ class RealApiService implements IApiService {
     }
     return null;
   }
-
-  /// Helper to safely obtain mounted BuildContext across async gaps.
-  BuildContext? mountedContext(BuildContext? ctx) =>
-      (ctx != null && ctx.mounted) ? ctx : null;
 
   @override
   bool execSucceeded(dynamic res) {
@@ -2211,10 +3226,8 @@ class RealApiService implements IApiService {
     bool useHttps, {
     required String ifaceSection,
     required bool enabled,
-    BuildContext? context,
   }) async {
     try {
-      final mCtx = mountedContext(context);
       final setRes = await uciSet(
         ipAddress,
         sysauth,
@@ -2222,16 +3235,9 @@ class RealApiService implements IApiService {
         config: 'wireless',
         section: ifaceSection,
         values: {'disabled': enabled ? '0' : '1'},
-        context: mCtx,
       );
       if (setRes is List && setRes.isNotEmpty && setRes[0] != 0) {
-        await uciRevert(
-          ipAddress,
-          sysauth,
-          useHttps,
-          config: 'wireless',
-          context: mCtx,
-        );
+        await uciRevert(ipAddress, sysauth, useHttps, config: 'wireless');
         return false;
       }
 
@@ -2240,16 +3246,9 @@ class RealApiService implements IApiService {
         sysauth,
         useHttps,
         config: 'wireless',
-        context: mCtx,
       );
       if (commitRes is List && commitRes.isNotEmpty && commitRes[0] != 0) {
-        await uciRevert(
-          ipAddress,
-          sysauth,
-          useHttps,
-          config: 'wireless',
-          context: mCtx,
-        );
+        await uciRevert(ipAddress, sysauth, useHttps, config: 'wireless');
         return false;
       }
 
@@ -2264,18 +3263,11 @@ class RealApiService implements IApiService {
           'command': '/sbin/wifi',
           'params': ['reload'],
         },
-        context: mCtx,
       );
       return _execSucceeded(reloadRes);
     } catch (e, stack) {
       Logger.exception('setSsidEnabled failed for $ifaceSection', e, stack);
-      await uciRevert(
-        ipAddress,
-        sysauth,
-        useHttps,
-        config: 'wireless',
-        context: mountedContext(context),
-      );
+      await uciRevert(ipAddress, sysauth, useHttps, config: 'wireless');
       return false;
     }
   }
@@ -2287,9 +3279,7 @@ class RealApiService implements IApiService {
     bool useHttps, {
     required String radioName,
     required bool enabled,
-    BuildContext? context,
   }) async {
-    final mCtx = mountedContext(context);
     try {
       final setRes = await uciSet(
         ipAddress,
@@ -2298,16 +3288,9 @@ class RealApiService implements IApiService {
         config: 'wireless',
         section: radioName,
         values: {'disabled': enabled ? '0' : '1'},
-        context: mCtx,
       );
       if (setRes is List && setRes.isNotEmpty && setRes[0] != 0) {
-        await uciRevert(
-          ipAddress,
-          sysauth,
-          useHttps,
-          config: 'wireless',
-          context: mCtx,
-        );
+        await uciRevert(ipAddress, sysauth, useHttps, config: 'wireless');
         return false;
       }
 
@@ -2316,16 +3299,9 @@ class RealApiService implements IApiService {
         sysauth,
         useHttps,
         config: 'wireless',
-        context: mCtx,
       );
       if (commitRes is List && commitRes.isNotEmpty && commitRes[0] != 0) {
-        await uciRevert(
-          ipAddress,
-          sysauth,
-          useHttps,
-          config: 'wireless',
-          context: mCtx,
-        );
+        await uciRevert(ipAddress, sysauth, useHttps, config: 'wireless');
         return false;
       }
 
@@ -2340,7 +3316,6 @@ class RealApiService implements IApiService {
           'command': '/sbin/wifi',
           'params': ['reload'],
         },
-        context: mCtx,
       );
       final reloadOk = _execSucceeded(reloadRes);
       if (!reloadOk) {
@@ -2358,7 +3333,6 @@ class RealApiService implements IApiService {
           object: 'uci',
           method: 'get',
           params: {'config': 'wireless', 'section': radioName},
-          context: mCtx,
         );
         if (verifyRes is Map) {
           final values = verifyRes['values'] ?? verifyRes;
@@ -2381,13 +3355,7 @@ class RealApiService implements IApiService {
       return true;
     } catch (e, stack) {
       Logger.exception('toggleWirelessRadio failed for $radioName', e, stack);
-      await uciRevert(
-        ipAddress,
-        sysauth,
-        useHttps,
-        config: 'wireless',
-        context: mCtx,
-      );
+      await uciRevert(ipAddress, sysauth, useHttps, config: 'wireless');
       return false;
     }
   }
@@ -2400,9 +3368,7 @@ class RealApiService implements IApiService {
     required String sectionName,
     required Map<String, String> values,
     List<String>? deleteOptions,
-    BuildContext? context,
   }) async {
-    final mCtx = mountedContext(context);
     try {
       final setRes = await callWithContext(
         ipAddress,
@@ -2415,16 +3381,9 @@ class RealApiService implements IApiService {
           'section': sectionName,
           'values': values,
         },
-        context: mCtx,
       );
       if (setRes is List && setRes.isNotEmpty && setRes[0] != 0) {
-        await uciRevert(
-          ipAddress,
-          sysauth,
-          useHttps,
-          config: 'wireless',
-          context: mCtx,
-        );
+        await uciRevert(ipAddress, sysauth, useHttps, config: 'wireless');
         return false;
       }
 
@@ -2435,7 +3394,6 @@ class RealApiService implements IApiService {
         object: 'uci',
         method: 'apply',
         params: {'rollback': false},
-        context: mCtx,
       );
       if (applyRes is List && applyRes.isNotEmpty && applyRes[0] == 0) {
         await callWithContext(
@@ -2444,19 +3402,12 @@ class RealApiService implements IApiService {
           useHttps,
           object: 'uci',
           method: 'confirm',
-          context: mCtx,
         );
         return true;
       }
 
       // Atomic Rollback on Apply Failure
-      await uciRevert(
-        ipAddress,
-        sysauth,
-        useHttps,
-        config: 'wireless',
-        context: mCtx,
-      );
+      await uciRevert(ipAddress, sysauth, useHttps, config: 'wireless');
       return false;
     } catch (e, stack) {
       Logger.exception(
@@ -2464,13 +3415,7 @@ class RealApiService implements IApiService {
         e,
         stack,
       );
-      await uciRevert(
-        ipAddress,
-        sysauth,
-        useHttps,
-        config: 'wireless',
-        context: mCtx,
-      );
+      await uciRevert(ipAddress, sysauth, useHttps, config: 'wireless');
       return false;
     }
   }
@@ -2482,7 +3427,6 @@ class RealApiService implements IApiService {
     bool useHttps, {
     required String sectionName,
     required Map<String, String> priorValues,
-    BuildContext? context,
   }) async {
     try {
       final res = await callWithContext(
@@ -2492,7 +3436,6 @@ class RealApiService implements IApiService {
         object: 'uci',
         method: 'revert',
         params: {'config': 'wireless'},
-        context: mountedContext(context),
       );
 
       if (priorValues.isNotEmpty) {
@@ -2507,15 +3450,8 @@ class RealApiService implements IApiService {
             'section': sectionName,
             'values': priorValues,
           },
-          context: mountedContext(context),
         );
-        await uciCommit(
-          ipAddress,
-          sysauth,
-          useHttps,
-          config: 'wireless',
-          context: mountedContext(context),
-        );
+        await uciCommit(ipAddress, sysauth, useHttps, config: 'wireless');
       }
 
       final reloadRes = await callWithContext(
@@ -2528,7 +3464,6 @@ class RealApiService implements IApiService {
           'command': '/sbin/wifi',
           'params': ['reload'],
         },
-        context: mountedContext(context),
       );
 
       return res is List &&
@@ -2553,9 +3488,7 @@ class RealApiService implements IApiService {
     required String sectionName,
     required Map<String, String> values,
     List<String>? deleteOptions,
-    BuildContext? context,
   }) async {
-    final mCtx = mountedContext(context);
     try {
       final setRes = await callWithContext(
         ipAddress,
@@ -2568,16 +3501,9 @@ class RealApiService implements IApiService {
           'section': sectionName,
           'values': values,
         },
-        context: mCtx,
       );
       if (setRes is List && setRes.isNotEmpty && setRes[0] != 0) {
-        await uciRevert(
-          ipAddress,
-          sysauth,
-          useHttps,
-          config: 'wireless',
-          context: mCtx,
-        );
+        await uciRevert(ipAddress, sysauth, useHttps, config: 'wireless');
         return false;
       }
 
@@ -2588,7 +3514,6 @@ class RealApiService implements IApiService {
         object: 'uci',
         method: 'apply',
         params: {'rollback': false},
-        context: mCtx,
       );
       if (applyRes is List && applyRes.isNotEmpty && applyRes[0] == 0) {
         await callWithContext(
@@ -2597,19 +3522,12 @@ class RealApiService implements IApiService {
           useHttps,
           object: 'uci',
           method: 'confirm',
-          context: mCtx,
         );
         return true;
       }
 
       // Atomic Rollback on Apply Failure
-      await uciRevert(
-        ipAddress,
-        sysauth,
-        useHttps,
-        config: 'wireless',
-        context: mCtx,
-      );
+      await uciRevert(ipAddress, sysauth, useHttps, config: 'wireless');
       return false;
     } catch (e, stack) {
       Logger.exception(
@@ -2617,13 +3535,7 @@ class RealApiService implements IApiService {
         e,
         stack,
       );
-      await uciRevert(
-        ipAddress,
-        sysauth,
-        useHttps,
-        config: 'wireless',
-        context: mCtx,
-      );
+      await uciRevert(ipAddress, sysauth, useHttps, config: 'wireless');
       return false;
     }
   }
@@ -2635,7 +3547,6 @@ class RealApiService implements IApiService {
     bool useHttps, {
     required String sectionName,
     required Map<String, String> priorValues,
-    BuildContext? context,
   }) async {
     try {
       final res = await callWithContext(
@@ -2645,7 +3556,6 @@ class RealApiService implements IApiService {
         object: 'uci',
         method: 'revert',
         params: {'config': 'wireless'},
-        context: mountedContext(context),
       );
 
       if (priorValues.isNotEmpty) {
@@ -2660,15 +3570,8 @@ class RealApiService implements IApiService {
             'section': sectionName,
             'values': priorValues,
           },
-          context: mountedContext(context),
         );
-        await uciCommit(
-          ipAddress,
-          sysauth,
-          useHttps,
-          config: 'wireless',
-          context: mountedContext(context),
-        );
+        await uciCommit(ipAddress, sysauth, useHttps, config: 'wireless');
       }
 
       final reloadRes = await callWithContext(
@@ -2681,7 +3584,6 @@ class RealApiService implements IApiService {
           'command': '/sbin/wifi',
           'params': ['reload'],
         },
-        context: mountedContext(context),
       );
 
       return res is List &&
@@ -2706,7 +3608,6 @@ class RealApiService implements IApiService {
     String ipAddress,
     String sysauth,
     bool useHttps,
-    BuildContext? context,
   ) async {
     try {
       final res = await callWithContext(
@@ -2716,7 +3617,6 @@ class RealApiService implements IApiService {
         object: 'uci',
         method: 'get',
         params: {'config': 'wireless'},
-        context: context,
       );
       final usedIndices = <int>{};
       if (res is List && res.length > 1 && res[0] == 0) {
@@ -2753,7 +3653,6 @@ class RealApiService implements IApiService {
     String config,
     String anonymousSection,
     String namedSection,
-    BuildContext? context,
   ) async {
     try {
       final res = await callWithContext(
@@ -2767,7 +3666,6 @@ class RealApiService implements IApiService {
           'section': anonymousSection,
           'name': namedSection,
         },
-        context: context,
       );
       return res is List && res.isNotEmpty && res[0] == 0;
     } catch (_) {
@@ -2779,9 +3677,8 @@ class RealApiService implements IApiService {
   Future<int> migrateAnonymousWirelessSections(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     try {
       final res = await callWithContext(
         ipAddress,
@@ -2790,7 +3687,6 @@ class RealApiService implements IApiService {
         object: 'uci',
         method: 'get',
         params: {'config': 'wireless'},
-        context: context,
       );
 
       if (res is! List || res.length < 2 || res[0] != 0) return 0;
@@ -2840,7 +3736,6 @@ class RealApiService implements IApiService {
           'wireless',
           anonSection,
           namedSection,
-          context,
         );
         if (renamed) migratedCount++;
       }
@@ -2854,7 +3749,6 @@ class RealApiService implements IApiService {
           object: 'uci',
           method: 'commit',
           params: {'config': 'wireless'},
-          context: context,
         );
       }
 
@@ -2873,21 +3767,35 @@ class RealApiService implements IApiService {
     required String profileId,
     required List<String> macAddresses,
     required List<String>? dnsServers,
-    BuildContext? context,
   }) async {
     try {
       final safeId = profileId.replaceAll(RegExp(r'[^a-zA-Z0-9_]'), '_');
       final tag = 'p_tag_$safeId';
-      final dnsStr = dnsServers?.join(',') ?? '';
-      final primaryIpv4 = (dnsServers ?? []).firstWhere(
+      final validDns = (dnsServers ?? [])
+          .map((ip) => ip.trim())
+          .where(_isValidIpLiteral)
+          .toList();
+      final dnsStr = validDns.join(',');
+      final primaryIpv4 = validDns.firstWhere(
         (ip) => ip.contains('.') && !ip.contains(':'),
         orElse: () => '',
       );
-      final primaryIpv6 = (dnsServers ?? []).firstWhere(
-        (ip) => ip.contains(':'),
+      final primaryIpv6 = validDns.firstWhere(
+        _isValidIpv6Literal,
         orElse: () => '',
       );
-      final macsStr = macAddresses.map((m) => m.toLowerCase()).join(' ');
+      final validMacs = macAddresses
+          .map(_normalizeValidMac)
+          .whereType<String>()
+          .map((m) => m.toLowerCase())
+          .toSet()
+          .toList();
+      final safeMacList = shellSingleQuote(validMacs.join(' '));
+      final safeTag = shellSingleQuote(tag);
+      final safeSec = shellSingleQuote(safeId);
+      final safeDns = shellSingleQuote(dnsStr);
+      final safePrimaryIpv6 = shellSingleQuote(primaryIpv6);
+      final safePrimaryIpv4 = shellSingleQuote(primaryIpv4);
 
       final ipv6Script = primaryIpv6.isNotEmpty
           ? '''
@@ -2905,8 +3813,8 @@ class RealApiService implements IApiService {
     uci set firewall.\$RULE6.src_dport='53'
     uci set firewall.\$RULE6.reflection='0'
     uci delete firewall.\$RULE6.src_mac 2>/dev/null || true
-    for m in $macsStr; do uci add_list firewall.\$RULE6.src_mac="\$m"; done
-    uci set firewall.\$RULE6.dest_ip='$primaryIpv6'
+    for m in \$MAC_LIST; do uci add_list firewall.\$RULE6.src_mac="\$m"; done
+    uci set firewall.\$RULE6.dest_ip=$safePrimaryIpv6
     uci set firewall.\$RULE6.dest_port='53'
     uci set firewall.\$RULE6.target='DNAT'
     uci reorder firewall.\$RULE6=0 2>/dev/null || true
@@ -2928,7 +3836,7 @@ class RealApiService implements IApiService {
   uci set firewall.parental_dns_block6_\$SEC.family='ipv6'
   uci set firewall.parental_dns_block6_\$SEC.dest_port='53'
   uci delete firewall.parental_dns_block6_\$SEC.src_mac 2>/dev/null || true
-  for m in $macsStr; do uci add_list firewall.parental_dns_block6_\$SEC.src_mac="\$m"; done
+  for m in \$MAC_LIST; do uci add_list firewall.parental_dns_block6_\$SEC.src_mac="\$m"; done
   uci set firewall.parental_dns_block6_\$SEC.target='REJECT'
   uci set firewall.parental_dns_block6_\$SEC.enabled='1'
   uci reorder firewall.parental_dns_block6_\$SEC=0 2>/dev/null || true
@@ -2940,7 +3848,7 @@ class RealApiService implements IApiService {
   uci set firewall.parental_dns_in6_\$SEC.family='ipv6'
   uci set firewall.parental_dns_in6_\$SEC.dest_port='53'
   uci delete firewall.parental_dns_in6_\$SEC.src_mac 2>/dev/null || true
-  for m in $macsStr; do uci add_list firewall.parental_dns_in6_\$SEC.src_mac="\$m"; done
+  for m in \$MAC_LIST; do uci add_list firewall.parental_dns_in6_\$SEC.src_mac="\$m"; done
   uci set firewall.parental_dns_in6_\$SEC.target='REJECT'
   uci set firewall.parental_dns_in6_\$SEC.enabled='1'
   uci reorder firewall.parental_dns_in6_\$SEC=0 2>/dev/null || true
@@ -2948,9 +3856,10 @@ class RealApiService implements IApiService {
 
       final script =
           '''
-T="$tag"
-SEC="$safeId"
-DNS="$dnsStr"
+T=$safeTag
+SEC=$safeSec
+DNS=$safeDns
+MAC_LIST=$safeMacList
 if [ "\$DNS" = "" ]; then
   uci delete dhcp.\$T 2>/dev/null
   for sec in \$(uci show dhcp 2>/dev/null | grep -E '=host' | grep "\\.mac=" | cut -d. -f2 | sort -u); do
@@ -2960,7 +3869,7 @@ if [ "\$DNS" = "" ]; then
     fi
   done
   # Remove all per-zone redirect rules (old single-zone + new per-zone naming)
-  for fsec in \$(uci show firewall 2>/dev/null | grep -E '^firewall\.parental_dns_redir' | cut -d. -f2 | cut -d= -f1 | sort -u); do
+  for fsec in \$(uci show firewall 2>/dev/null | grep -E '^firewall\\.parental_dns_redir' | cut -d. -f2 | cut -d= -f1 | sort -u); do
     case "\$fsec" in
       parental_dns_redir_\$SEC|parental_dns_redir_\${SEC}_*|parental_dns_redir6_\$SEC|parental_dns_redir6_\${SEC}_*)
         uci delete firewall.\$fsec 2>/dev/null || true ;;
@@ -2973,7 +3882,7 @@ else
   uci set dhcp.\$T=tag
   uci delete dhcp.\$T.dhcp_option 2>/dev/null || true
   uci add_list dhcp.\$T.dhcp_option="6,\$DNS"
-  for m in $macsStr; do
+  for m in \$MAC_LIST; do
     sec=\$(uci show dhcp 2>/dev/null | grep -E '=host' | grep -i "\\.mac=.*\$m" | cut -d. -f2 | head -n1)
     if [ -z "\$sec" ]; then
       sec="p_host_\$(echo "\$m" | tr ':' '_')"
@@ -2998,8 +3907,8 @@ else
     uci set firewall.\$RULE.src_dport='53'
     uci set firewall.\$RULE.reflection='0'
     uci delete firewall.\$RULE.src_mac 2>/dev/null || true
-    for m in $macsStr; do uci add_list firewall.\$RULE.src_mac="\$m"; done
-    ${primaryIpv4.isNotEmpty ? "uci set firewall.\$RULE.dest_ip='$primaryIpv4'" : ""}
+    for m in \$MAC_LIST; do uci add_list firewall.\$RULE.src_mac="\$m"; done
+    ${primaryIpv4.isNotEmpty ? "uci set firewall.\$RULE.dest_ip=$safePrimaryIpv4" : ""}
     uci set firewall.\$RULE.dest_port='53'
     uci set firewall.\$RULE.target='DNAT'
     uci reorder firewall.\$RULE=0 2>/dev/null || true
@@ -3013,7 +3922,7 @@ else
   uci set firewall.parental_dot_block_\$SEC.proto='tcp'
   uci set firewall.parental_dot_block_\$SEC.dest_port='853'
   uci delete firewall.parental_dot_block_\$SEC.src_mac 2>/dev/null || true
-  for m in $macsStr; do uci add_list firewall.parental_dot_block_\$SEC.src_mac="\$m"; done
+  for m in \$MAC_LIST; do uci add_list firewall.parental_dot_block_\$SEC.src_mac="\$m"; done
   uci set firewall.parental_dot_block_\$SEC.target='REJECT'
   uci set firewall.parental_dot_block_\$SEC.enabled='1'
   uci reorder firewall.parental_dot_block_\$SEC=0 2>/dev/null || true
@@ -3024,7 +3933,7 @@ uci commit dhcp
 /etc/init.d/dnsmasq restart 2>/dev/null || true
 uci commit firewall
 /etc/init.d/firewall reload 2>/dev/null || true
-for m in $macsStr; do
+for m in \$MAC_LIST; do
   for ip in \$(ip neigh show 2>/dev/null | grep -i "\$m" | awk '{print \$1}'); do
     conntrack -D -s "\$ip" -p udp --dport 53 >/dev/null 2>&1 || true
     conntrack -D -s "\$ip" -p tcp --dport 53 >/dev/null 2>&1 || true
@@ -3041,7 +3950,6 @@ done
         sysauth,
         useHttps,
         command: script,
-        context: context,
       );
       return _execSucceeded(res);
     } catch (e, stack) {
@@ -3054,11 +3962,9 @@ done
   Future<List<ParentalProfile>?> fetchParentalProfiles(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     try {
-      final mCtx = mountedContext(context);
       final res = await callWithContext(
         ipAddress,
         sysauth,
@@ -3066,7 +3972,6 @@ done
         object: 'uci',
         method: 'get',
         params: {'config': 'parental'},
-        context: mCtx,
       );
       if (res is List && res.length > 1) {
         if (res[0] != 0) {
@@ -3102,38 +4007,53 @@ done
     String sysauth,
     bool useHttps, {
     required ParentalProfile profile,
-    BuildContext? context,
   }) async {
     try {
       final sec = profile.id.replaceAll(RegExp(r'[^a-zA-Z0-9_]'), '_');
-      final safeName = profile.name.replaceAll("'", "'\\''");
-      final safeIcon = profile.icon.replaceAll("'", "'\\''");
-      final safeColor = profile.color.replaceAll("'", "'\\''");
-      final macsStr = profile.macAddresses
+      final safeSecArg = shellSingleQuote(sec);
+      final safeNameArg = shellSingleQuote(profile.name);
+      final safeIconArg = shellSingleQuote(profile.icon);
+      final safeColorArg = shellSingleQuote(profile.color);
+      final validMacs = profile.macAddresses
+          .map(_normalizeValidMac)
+          .whereType<String>()
           .map((m) => m.toLowerCase())
-          .join(' ');
-      final dnsStr = profile.customDnsServers.join(' ');
+          .toSet()
+          .toList();
+      final safeMacList = shellSingleQuote(validMacs.join(' '));
+      final validCustomDns = profile.customDnsServers
+          .map((d) => d.trim())
+          .where(_isValidIpLiteral)
+          .toList();
+      final safeCustomDnsList = shellSingleQuote(validCustomDns.join(' '));
       final daysStr = (profile.schedule?.activeDays ?? {})
-          .map((d) => d.uciWeekday)
+          .map((d) => d.uciWeekday.replaceAll(RegExp(r'[^a-zA-Z0-9]'), ''))
+          .where((s) => s.isNotEmpty)
           .join(' ');
+      final safeDaysList = shellSingleQuote(daysStr);
 
-      final dnsServers = profile.contentFilter == ContentFilterDns.custom
-          ? profile.customDnsServers
+      final rawDnsServers = profile.contentFilter == ContentFilterDns.custom
+          ? validCustomDns
           : profile.contentFilter.primaryServers;
+      final dnsServers = rawDnsServers
+          .map((d) => d.trim())
+          .where(_isValidIpLiteral)
+          .toList();
       final dnsJoined = dnsServers.join(',');
+      final safeDnsJoined = shellSingleQuote(dnsJoined);
       final primaryIpv4 = dnsServers.firstWhere(
         (ip) => ip.contains('.') && !ip.contains(':'),
         orElse: () => '',
       );
+      final safePrimaryIpv4 = shellSingleQuote(primaryIpv4);
       final primaryIpv6 = dnsServers.firstWhere(
-        (ip) => ip.contains(':'),
+        _isValidIpv6Literal,
         orElse: () => '',
       );
+      final safePrimaryIpv6 = shellSingleQuote(primaryIpv6);
 
       String scheduleRulesScript = '';
-      if (profile.isEnabled &&
-          profile.hasSchedule &&
-          profile.macAddresses.isNotEmpty) {
+      if (profile.isEnabled && profile.hasSchedule && validMacs.isNotEmpty) {
         final sched = profile.schedule!;
         final bMin = sched.blockHour * 60 + sched.blockMinute;
         final rMin = sched.resumeHour * 60 + sched.resumeMinute;
@@ -3141,9 +4061,16 @@ done
             '${sched.blockHour.toString().padLeft(2, '0')}:${sched.blockMinute.toString().padLeft(2, '0')}:00';
         final rFormatted =
             '${sched.resumeHour.toString().padLeft(2, '0')}:${sched.resumeMinute.toString().padLeft(2, '0')}:00';
-        final weekdaysStr = sched.activeDays.map((d) => d.uciWeekday).join(' ');
+        final weekdaysStr = sched.activeDays
+            .map((d) => d.uciWeekday.replaceAll(RegExp(r'[^a-zA-Z0-9]'), ''))
+            .where((s) => s.isNotEmpty)
+            .join(' ');
         final nextMorningWeekdaysStr = sched.activeDays
-            .map((d) => d.nextDay.uciWeekday)
+            .map(
+              (d) =>
+                  d.nextDay.uciWeekday.replaceAll(RegExp(r'[^a-zA-Z0-9]'), ''),
+            )
+            .where((s) => s.isNotEmpty)
             .join(' ');
 
         if (bMin < rMin) {
@@ -3155,10 +4082,10 @@ uci set firewall.parental_sched_\${SEC}_1.name="parental_sched_\${SEC}_1"
 uci set firewall.parental_sched_\${SEC}_1.src='*'
 uci set firewall.parental_sched_\${SEC}_1.dest='wan'
 uci delete firewall.parental_sched_\${SEC}_1.src_mac 2>/dev/null || true
-for m in $macsStr; do uci add_list firewall.parental_sched_\${SEC}_1.src_mac="\$m"; done
+for m in \$MAC_LIST; do uci add_list firewall.parental_sched_\${SEC}_1.src_mac="\$m"; done
 uci set firewall.parental_sched_\${SEC}_1.start_time='$bFormatted'
 uci set firewall.parental_sched_\${SEC}_1.stop_time='$rFormatted'
-uci set firewall.parental_sched_\${SEC}_1.weekdays='$weekdaysStr'
+uci set firewall.parental_sched_\${SEC}_1.weekdays=${shellSingleQuote(weekdaysStr)}
 uci set firewall.parental_sched_\${SEC}_1.target='REJECT'
 uci set firewall.parental_sched_\${SEC}_1.enabled='1'
 uci reorder firewall.parental_sched_\${SEC}_1=0 2>/dev/null || true
@@ -3173,10 +4100,10 @@ uci set firewall.parental_sched_\${SEC}_1.name="parental_sched_\${SEC}_1"
 uci set firewall.parental_sched_\${SEC}_1.src='*'
 uci set firewall.parental_sched_\${SEC}_1.dest='wan'
 uci delete firewall.parental_sched_\${SEC}_1.src_mac 2>/dev/null || true
-for m in $macsStr; do uci add_list firewall.parental_sched_\${SEC}_1.src_mac="\$m"; done
+for m in \$MAC_LIST; do uci add_list firewall.parental_sched_\${SEC}_1.src_mac="\$m"; done
 uci set firewall.parental_sched_\${SEC}_1.start_time='$bFormatted'
 uci set firewall.parental_sched_\${SEC}_1.stop_time='23:59:59'
-uci set firewall.parental_sched_\${SEC}_1.weekdays='$weekdaysStr'
+uci set firewall.parental_sched_\${SEC}_1.weekdays=${shellSingleQuote(weekdaysStr)}
 uci set firewall.parental_sched_\${SEC}_1.target='REJECT'
 uci set firewall.parental_sched_\${SEC}_1.enabled='1'
 uci reorder firewall.parental_sched_\${SEC}_1=0 2>/dev/null || true
@@ -3186,10 +4113,10 @@ uci set firewall.parental_sched_\${SEC}_2.name="parental_sched_\${SEC}_2"
 uci set firewall.parental_sched_\${SEC}_2.src='*'
 uci set firewall.parental_sched_\${SEC}_2.dest='wan'
 uci delete firewall.parental_sched_\${SEC}_2.src_mac 2>/dev/null || true
-for m in $macsStr; do uci add_list firewall.parental_sched_\${SEC}_2.src_mac="\$m"; done
+for m in \$MAC_LIST; do uci add_list firewall.parental_sched_\${SEC}_2.src_mac="\$m"; done
 uci set firewall.parental_sched_\${SEC}_2.start_time='00:00:00'
 uci set firewall.parental_sched_\${SEC}_2.stop_time='$rFormatted'
-uci set firewall.parental_sched_\${SEC}_2.weekdays='$nextMorningWeekdaysStr'
+uci set firewall.parental_sched_\${SEC}_2.weekdays=${shellSingleQuote(nextMorningWeekdaysStr)}
 uci set firewall.parental_sched_\${SEC}_2.target='REJECT'
 uci set firewall.parental_sched_\${SEC}_2.enabled='1'
 uci reorder firewall.parental_sched_\${SEC}_2=0 2>/dev/null || true
@@ -3204,17 +4131,14 @@ uci delete firewall.parental_sched_\${SEC}_2 2>/dev/null || true
 
       // 1. Pause rule in firewall
       String pauseRuleScript = '';
-      if (profile.isEnabled &&
-          profile.isPaused &&
-          profile.macAddresses.isNotEmpty) {
-        pauseRuleScript =
-            '''
+      if (profile.isEnabled && profile.isPaused && validMacs.isNotEmpty) {
+        pauseRuleScript = '''
 uci set firewall.parental_pause_\$SEC=rule
 uci set firewall.parental_pause_\$SEC.name="parental_pause_\$SEC"
 uci set firewall.parental_pause_\$SEC.src='*'
 uci set firewall.parental_pause_\$SEC.dest='wan'
 uci delete firewall.parental_pause_\$SEC.src_mac 2>/dev/null || true
-for m in $macsStr; do uci add_list firewall.parental_pause_\$SEC.src_mac="\$m"; done
+for m in \$MAC_LIST; do uci add_list firewall.parental_pause_\$SEC.src_mac="\$m"; done
 uci set firewall.parental_pause_\$SEC.target='REJECT'
 uci set firewall.parental_pause_\$SEC.enabled='1'
 uci reorder firewall.parental_pause_\$SEC=0 2>/dev/null || true
@@ -3230,7 +4154,7 @@ uci delete firewall.parental_pause_\$SEC 2>/dev/null || true
       String dhcpTagScript = '';
       if (profile.isEnabled &&
           profile.hasContentFilter &&
-          profile.macAddresses.isNotEmpty &&
+          validMacs.isNotEmpty &&
           dnsJoined.isNotEmpty) {
         final ipv6Script = primaryIpv6.isNotEmpty
             ? '''
@@ -3248,8 +4172,8 @@ for ZONE in \$CLIENT_ZONES; do
   uci set firewall.\$RULE6.src_dport='53'
   uci set firewall.\$RULE6.reflection='0'
   uci delete firewall.\$RULE6.src_mac 2>/dev/null || true
-  for m in $macsStr; do uci add_list firewall.\$RULE6.src_mac="\$m"; done
-  uci set firewall.\$RULE6.dest_ip='$primaryIpv6'
+  for m in \$MAC_LIST; do uci add_list firewall.\$RULE6.src_mac="\$m"; done
+  uci set firewall.\$RULE6.dest_ip=$safePrimaryIpv6
   uci set firewall.\$RULE6.dest_port='53'
   uci set firewall.\$RULE6.target='DNAT'
   uci reorder firewall.\$RULE6=0 2>/dev/null || true
@@ -3267,7 +4191,7 @@ uci set firewall.parental_dns_block6_\$SEC.proto='tcp udp'
 uci set firewall.parental_dns_block6_\$SEC.family='ipv6'
 uci set firewall.parental_dns_block6_\$SEC.dest_port='53'
 uci delete firewall.parental_dns_block6_\$SEC.src_mac 2>/dev/null || true
-for m in $macsStr; do uci add_list firewall.parental_dns_block6_\$SEC.src_mac="\$m"; done
+for m in \$MAC_LIST; do uci add_list firewall.parental_dns_block6_\$SEC.src_mac="\$m"; done
 uci set firewall.parental_dns_block6_\$SEC.target='REJECT'
 uci set firewall.parental_dns_block6_\$SEC.enabled='1'
 uci reorder firewall.parental_dns_block6_\$SEC=0 2>/dev/null || true
@@ -3279,7 +4203,7 @@ uci set firewall.parental_dns_in6_\$SEC.proto='tcp udp'
 uci set firewall.parental_dns_in6_\$SEC.family='ipv6'
 uci set firewall.parental_dns_in6_\$SEC.dest_port='53'
 uci delete firewall.parental_dns_in6_\$SEC.src_mac 2>/dev/null || true
-for m in $macsStr; do uci add_list firewall.parental_dns_in6_\$SEC.src_mac="\$m"; done
+for m in \$MAC_LIST; do uci add_list firewall.parental_dns_in6_\$SEC.src_mac="\$m"; done
 uci set firewall.parental_dns_in6_\$SEC.target='REJECT'
 uci set firewall.parental_dns_in6_\$SEC.enabled='1'
 uci reorder firewall.parental_dns_in6_\$SEC=0 2>/dev/null || true
@@ -3301,8 +4225,8 @@ for ZONE in \$CLIENT_ZONES; do
   uci set firewall.\$RULE.src_dport='53'
   uci set firewall.\$RULE.reflection='0'
   uci delete firewall.\$RULE.src_mac 2>/dev/null || true
-  for m in $macsStr; do uci add_list firewall.\$RULE.src_mac="\$m"; done
-  ${primaryIpv4.isNotEmpty && !primaryIpv4.contains(':') ? "uci set firewall.\$RULE.dest_ip='$primaryIpv4'" : ""}
+  for m in \$MAC_LIST; do uci add_list firewall.\$RULE.src_mac="\$m"; done
+  ${primaryIpv4.isNotEmpty && !primaryIpv4.contains(':') ? "uci set firewall.\$RULE.dest_ip=$safePrimaryIpv4" : ""}
   uci set firewall.\$RULE.dest_port='53'
   uci set firewall.\$RULE.target='DNAT'
   uci reorder firewall.\$RULE=0 2>/dev/null || true
@@ -3316,7 +4240,7 @@ uci set firewall.parental_dot_block_\$SEC.dest='wan'
 uci set firewall.parental_dot_block_\$SEC.proto='tcp'
 uci set firewall.parental_dot_block_\$SEC.dest_port='853'
 uci delete firewall.parental_dot_block_\$SEC.src_mac 2>/dev/null || true
-for m in $macsStr; do uci add_list firewall.parental_dot_block_\$SEC.src_mac="\$m"; done
+for m in \$MAC_LIST; do uci add_list firewall.parental_dot_block_\$SEC.src_mac="\$m"; done
 uci set firewall.parental_dot_block_\$SEC.target='REJECT'
 uci set firewall.parental_dot_block_\$SEC.enabled='1'
 uci reorder firewall.parental_dot_block_\$SEC=0 2>/dev/null || true
@@ -3329,8 +4253,9 @@ $ipv6Script
 T="p_tag_\$SEC"
 uci set dhcp.\$T=tag
 uci delete dhcp.\$T.dhcp_option 2>/dev/null || true
-uci add_list dhcp.\$T.dhcp_option="6,$dnsJoined"
-for m in $macsStr; do
+DNS_JOINED=$safeDnsJoined
+uci add_list dhcp.\$T.dhcp_option="6,\$DNS_JOINED"
+for m in \$MAC_LIST; do
   hostSec=\$(uci show dhcp 2>/dev/null | grep -i "@host.*\\.mac=.*\$m" | cut -d. -f2 | head -n1)
   if [ -z "\$hostSec" ]; then
     hostSec="p_host_\$(echo "\$m" | tr ':' '_')"
@@ -3370,10 +4295,9 @@ uci commit dhcp
       String conntrackScript = '';
       if (profile.isEnabled &&
           (profile.isPaused || profile.isScheduleBlocked) &&
-          profile.macAddresses.isNotEmpty) {
-        conntrackScript =
-            '''
-for m in $macsStr; do
+          validMacs.isNotEmpty) {
+        conntrackScript = '''
+for m in \$MAC_LIST; do
   nft insert rule inet fw4 forward ether saddr "\$m" drop >/dev/null 2>&1 || true
   nft insert rule inet fw4 forward ether daddr "\$m" drop >/dev/null 2>&1 || true
   iptables -I FORWARD 1 -m mac --mac-source "\$m" -j DROP >/dev/null 2>&1 || true
@@ -3385,9 +4309,8 @@ done
 ''';
       } else if (!profile.isEnabled ||
           (!profile.isPaused && !profile.isScheduleBlocked)) {
-        conntrackScript =
-            '''
-for m in $macsStr; do
+        conntrackScript = '''
+for m in \$MAC_LIST; do
   nft -a list chain inet fw4 forward 2>/dev/null | grep -i "\$m" | awk '{print \$NF}' | while read -r h; do
     [ -n "\$h" ] && nft delete rule inet fw4 forward handle "\$h" >/dev/null 2>&1 || true
   done
@@ -3421,28 +4344,34 @@ sed -i "/parental_pause_\$SEC/d" /etc/crontabs/root 2>/dev/null || true
 ''';
       }
 
+      final safeFilterArg = shellSingleQuote(
+        profile.contentFilter.toStorageString(),
+      );
       final script =
           '''
 touch /etc/config/parental 2>/dev/null || true
-SEC="$sec"
+SEC=$safeSecArg
+MAC_LIST=$safeMacList
+DNS_LIST=$safeCustomDnsList
+DAYS_LIST=$safeDaysList
 uci set parental.\$SEC=profile
-uci set parental.\$SEC.name='$safeName'
-uci set parental.\$SEC.icon='$safeIcon'
-uci set parental.\$SEC.color='$safeColor'
+uci set parental.\$SEC.name=$safeNameArg
+uci set parental.\$SEC.icon=$safeIconArg
+uci set parental.\$SEC.color=$safeColorArg
 uci set parental.\$SEC.is_paused="${profile.isPaused ? '1' : '0'}"
 uci set parental.\$SEC.is_enabled="${profile.isEnabled ? '1' : '0'}"
-uci set parental.\$SEC.content_filter="${profile.contentFilter.toStorageString()}"
+uci set parental.\$SEC.content_filter=$safeFilterArg
 uci delete parental.\$SEC.mac 2>/dev/null || true
-for m in $macsStr; do uci add_list parental.\$SEC.mac="\$m"; done
+for m in \$MAC_LIST; do uci add_list parental.\$SEC.mac="\$m"; done
 uci delete parental.\$SEC.custom_dns 2>/dev/null || true
-for d in $dnsStr; do uci add_list parental.\$SEC.custom_dns="\$d"; done
+for d in \$DNS_LIST; do uci add_list parental.\$SEC.custom_dns="\$d"; done
 uci set parental.\$SEC.schedule_enabled="${profile.hasSchedule ? '1' : '0'}"
 uci set parental.\$SEC.schedule_block_hour="${profile.schedule?.blockHour ?? 22}"
 uci set parental.\$SEC.schedule_block_min="${profile.schedule?.blockMinute ?? 0}"
 uci set parental.\$SEC.schedule_resume_hour="${profile.schedule?.resumeHour ?? 7}"
 uci set parental.\$SEC.schedule_resume_min="${profile.schedule?.resumeMinute ?? 0}"
 uci delete parental.\$SEC.schedule_days 2>/dev/null || true
-for day in $daysStr; do uci add_list parental.\$SEC.schedule_days="\$day"; done
+for day in \$DAYS_LIST; do uci add_list parental.\$SEC.schedule_days="\$day"; done
 uci set parental.\$SEC.daily_time_limit_minutes="${profile.hasTimeLimit ? profile.dailyTimeLimitMinutes! : 0}"
 uci set parental.\$SEC.pause_expires_at="${profile.pauseExpiresAt?.millisecondsSinceEpoch ?? 0}"
 uci commit parental
@@ -3460,7 +4389,7 @@ uci commit firewall
 /etc/init.d/firewall reload 2>/dev/null || true
 
 # Flush tracked DNS connections for target MACs
-for m in $macsStr; do
+for m in \$MAC_LIST; do
   for ip in \$(ip neigh show 2>/dev/null | grep -i "\$m" | awk '{print \$1}'); do
     conntrack -D -s "\$ip" -p udp --dport 53 >/dev/null 2>&1 || true
     conntrack -D -s "\$ip" -p tcp --dport 53 >/dev/null 2>&1 || true
@@ -3639,7 +4568,6 @@ grep -q "/usr/bin/parental_guard" /etc/crontabs/root 2>/dev/null || echo "* * * 
         sysauth,
         useHttps,
         command: script,
-        context: context,
       );
       final ok = _execSucceeded(res);
       if (!ok) {
@@ -3669,7 +4597,6 @@ grep -q "/usr/bin/parental_guard" /etc/crontabs/root 2>/dev/null || echo "* * * 
     String sysauth,
     bool useHttps, {
     required String profileId,
-    BuildContext? context,
   }) async {
     try {
       final sec = profileId.replaceAll(RegExp(r'[^a-zA-Z0-9_]'), '_');
@@ -3681,7 +4608,7 @@ uci delete parental.\$SEC 2>/dev/null || true
 uci commit parental
 
 # Remove all firewall rules for this profile (pause, schedule, dns redirect per-zone, dot block, etc.)
-for fsec in \$(uci show firewall 2>/dev/null | grep -E '^firewall\.parental_' | cut -d. -f2 | cut -d= -f1 | sort -u); do
+for fsec in \$(uci show firewall 2>/dev/null | grep -E '^firewall\\.parental_' | cut -d. -f2 | cut -d= -f1 | sort -u); do
   case "\$fsec" in
     *_\$SEC|*_\${SEC}_*)
       uci delete firewall.\$fsec 2>/dev/null || true ;;
@@ -3708,7 +4635,6 @@ uci commit dhcp
         sysauth,
         useHttps,
         command: script,
-        context: context,
       );
       final ok = _execSucceeded(res);
       if (!ok) {
@@ -3729,14 +4655,11 @@ uci commit dhcp
     required String ipAddress,
     required String sysauth,
     required bool useHttps,
-    BuildContext? context,
   }) async {
     try {
       final targetDevice = sectionName.isNotEmpty
           ? sectionName
           : (radioName ?? 'wlan0');
-      final mCtx = mountedContext(context);
-
       final encResult = await callWithContext(
         ipAddress,
         sysauth,
@@ -3744,7 +4667,6 @@ uci commit dhcp
         object: 'iwinfo',
         method: 'encryption',
         params: {'device': targetDevice},
-        context: mCtx,
       );
 
       final cipherResult = await callWithContext(
@@ -3754,7 +4676,6 @@ uci commit dhcp
         object: 'iwinfo',
         method: 'ciphers',
         params: {'device': targetDevice},
-        context: mCtx,
       );
 
       final encList = <Map<String, String>>[];
@@ -3811,7 +4732,6 @@ uci commit dhcp
     required String ipAddress,
     required String sysauth,
     required bool useHttps,
-    BuildContext? context,
   }) async {
     final result = <String, dynamic>{
       'countryCodes': <Map<String, String>>[],
@@ -3821,8 +4741,6 @@ uci commit dhcp
     };
     try {
       final targetDevice = radioName.isNotEmpty ? radioName : 'wlan0';
-      final mCtx = mountedContext(context);
-
       final responses = await Future.wait([
         callWithContext(
           ipAddress,
@@ -3831,7 +4749,6 @@ uci commit dhcp
           object: 'iwinfo',
           method: 'countrylist',
           params: {'device': targetDevice},
-          context: mCtx,
         ),
         callWithContext(
           ipAddress,
@@ -3840,7 +4757,6 @@ uci commit dhcp
           object: 'iwinfo',
           method: 'freqlist',
           params: {'device': targetDevice},
-          context: mCtx,
         ),
         callWithContext(
           ipAddress,
@@ -3849,7 +4765,6 @@ uci commit dhcp
           object: 'iwinfo',
           method: 'htmodelist',
           params: {'device': targetDevice},
-          context: mCtx,
         ),
         callWithContext(
           ipAddress,
@@ -3858,7 +4773,6 @@ uci commit dhcp
           object: 'iwinfo',
           method: 'txpowerlist',
           params: {'device': targetDevice},
-          context: mCtx,
         ),
       ]);
 
@@ -3960,7 +4874,6 @@ uci commit dhcp
             object: 'iwinfo',
             method: 'info',
             params: {'device': targetDevice},
-            context: mCtx,
           );
           if (infoRes is List &&
               infoRes.length > 1 &&
@@ -4081,7 +4994,6 @@ uci commit dhcp
     required String key,
     required String network,
     Map<String, String>? extraOptions,
-    BuildContext? context,
   }) async {
     try {
       final addRes = await callWithContext(
@@ -4091,7 +5003,6 @@ uci commit dhcp
         object: 'uci',
         method: 'add',
         params: {'config': 'wireless', 'type': 'wifi-iface'},
-        context: mountedContext(context),
       );
 
       String? sectionName;
@@ -4113,12 +5024,7 @@ uci commit dhcp
 
       // Immediately rename anonymous cfg###### section to wifinet# to prevent
       // LuCI "Wireless configuration migration" dialog on next UI visit.
-      final namedSection = await _nextWifinetName(
-        ipAddress,
-        sysauth,
-        useHttps,
-        mountedContext(context),
-      );
+      final namedSection = await _nextWifinetName(ipAddress, sysauth, useHttps);
       final renamed = await _renameUciSection(
         ipAddress,
         sysauth,
@@ -4126,7 +5032,6 @@ uci commit dhcp
         'wireless',
         sectionName,
         namedSection,
-        mountedContext(context),
       );
       if (renamed) sectionName = namedSection;
 
@@ -4159,17 +5064,10 @@ uci commit dhcp
           'section': sectionName,
           'values': values,
         },
-        context: mountedContext(context),
       );
 
       if (setRes is List && setRes.isNotEmpty && setRes[0] != 0) {
-        await uciRevert(
-          ipAddress,
-          sysauth,
-          useHttps,
-          config: 'wireless',
-          context: mountedContext(context),
-        );
+        await uciRevert(ipAddress, sysauth, useHttps, config: 'wireless');
         return false;
       }
 
@@ -4180,7 +5078,6 @@ uci commit dhcp
         object: 'uci',
         method: 'apply',
         params: {'rollback': true, 'timeout': 30},
-        context: mountedContext(context),
       );
       if (applyRes is List &&
           applyRes.isNotEmpty &&
@@ -4191,17 +5088,10 @@ uci commit dhcp
           useHttps,
           object: 'uci',
           method: 'confirm',
-          context: mountedContext(context),
         );
         return true;
       }
-      await uciRevert(
-        ipAddress,
-        sysauth,
-        useHttps,
-        config: 'wireless',
-        context: mountedContext(context),
-      );
+      await uciRevert(ipAddress, sysauth, useHttps, config: 'wireless');
       return false;
     } catch (e, stack) {
       Logger.exception(
@@ -4209,13 +5099,7 @@ uci commit dhcp
         e,
         stack,
       );
-      await uciRevert(
-        ipAddress,
-        sysauth,
-        useHttps,
-        config: 'wireless',
-        context: mountedContext(context),
-      );
+      await uciRevert(ipAddress, sysauth, useHttps, config: 'wireless');
       return false;
     }
   }
@@ -4226,7 +5110,6 @@ uci commit dhcp
     String sysauth,
     bool useHttps, {
     required String sectionName,
-    BuildContext? context,
   }) async {
     try {
       final delRes = await callWithContext(
@@ -4236,17 +5119,10 @@ uci commit dhcp
         object: 'uci',
         method: 'delete',
         params: {'config': 'wireless', 'section': sectionName},
-        context: mountedContext(context),
       );
 
       if (delRes is List && delRes.isNotEmpty && delRes[0] != 0) {
-        await uciRevert(
-          ipAddress,
-          sysauth,
-          useHttps,
-          config: 'wireless',
-          context: mountedContext(context),
-        );
+        await uciRevert(ipAddress, sysauth, useHttps, config: 'wireless');
         return false;
       }
 
@@ -4257,7 +5133,6 @@ uci commit dhcp
         object: 'uci',
         method: 'apply',
         params: {'rollback': false},
-        context: mountedContext(context),
       );
       if (applyRes is List && applyRes.isNotEmpty && applyRes[0] == 0) {
         await callWithContext(
@@ -4266,17 +5141,10 @@ uci commit dhcp
           useHttps,
           object: 'uci',
           method: 'confirm',
-          context: mountedContext(context),
         );
         return true;
       }
-      await uciRevert(
-        ipAddress,
-        sysauth,
-        useHttps,
-        config: 'wireless',
-        context: mountedContext(context),
-      );
+      await uciRevert(ipAddress, sysauth, useHttps, config: 'wireless');
       return false;
     } catch (e, stack) {
       Logger.exception(
@@ -4284,13 +5152,7 @@ uci commit dhcp
         e,
         stack,
       );
-      await uciRevert(
-        ipAddress,
-        sysauth,
-        useHttps,
-        config: 'wireless',
-        context: mountedContext(context),
-      );
+      await uciRevert(ipAddress, sysauth, useHttps, config: 'wireless');
       return false;
     }
   }
@@ -4302,7 +5164,6 @@ uci commit dhcp
     bool useHttps, {
     required String interface,
     required Map<String, dynamic> values,
-    BuildContext? context,
   }) async {
     try {
       final getRes = await callWithContext(
@@ -4312,7 +5173,6 @@ uci commit dhcp
         object: 'uci',
         method: 'get',
         params: {'config': 'dhcp'},
-        context: mountedContext(context),
       );
       String? matchedSection;
       if (getRes is List && getRes.length > 1 && getRes[0] == 0) {
@@ -4343,7 +5203,6 @@ uci commit dhcp
           sectionName,
           'dhcp',
           {'interface': interface},
-          context: mountedContext(context),
         );
       }
       final strValues = <String, dynamic>{};
@@ -4359,16 +5218,9 @@ uci commit dhcp
         object: 'uci',
         method: 'set',
         params: {'config': 'dhcp', 'section': sectionName, 'values': strValues},
-        context: mountedContext(context),
       );
       if (setRes is List && setRes.isNotEmpty && setRes[0] != 0) {
-        await uciRevert(
-          ipAddress,
-          sysauth,
-          useHttps,
-          config: 'dhcp',
-          context: mountedContext(context),
-        );
+        await uciRevert(ipAddress, sysauth, useHttps, config: 'dhcp');
         return false;
       }
       final applyRes = await callWithContext(
@@ -4378,7 +5230,6 @@ uci commit dhcp
         object: 'uci',
         method: 'apply',
         params: {'rollback': true, 'timeout': 30},
-        context: mountedContext(context),
       );
       if (applyRes is List &&
           applyRes.isNotEmpty &&
@@ -4389,17 +5240,10 @@ uci commit dhcp
           useHttps,
           object: 'uci',
           method: 'confirm',
-          context: mountedContext(context),
         );
         return true;
       }
-      await uciRevert(
-        ipAddress,
-        sysauth,
-        useHttps,
-        config: 'dhcp',
-        context: mountedContext(context),
-      );
+      await uciRevert(ipAddress, sysauth, useHttps, config: 'dhcp');
       return false;
     } catch (e, stack) {
       Logger.exception(
@@ -4407,13 +5251,7 @@ uci commit dhcp
         e,
         stack,
       );
-      await uciRevert(
-        ipAddress,
-        sysauth,
-        useHttps,
-        config: 'dhcp',
-        context: mountedContext(context),
-      );
+      await uciRevert(ipAddress, sysauth, useHttps, config: 'dhcp');
       return false;
     }
   }
@@ -4425,9 +5263,8 @@ uci commit dhcp
     String config,
     String section,
     String type,
-    Map<String, dynamic> values, {
-    BuildContext? context,
-  }) async {
+    Map<String, dynamic> values,
+  ) async {
     try {
       final setRes = await callWithContext(
         ipAddress,
@@ -4436,7 +5273,6 @@ uci commit dhcp
         object: 'uci',
         method: 'set',
         params: {'config': config, 'section': section, 'values': values},
-        context: context,
       );
       if (setRes is List && setRes.isNotEmpty && setRes[0] == 0) {
         return true;
@@ -4453,7 +5289,6 @@ uci commit dhcp
           'name': section,
           'values': values,
         },
-        context: context,
       );
       return addRes is List && addRes.isNotEmpty && addRes[0] == 0;
     } catch (_) {
@@ -4496,11 +5331,8 @@ uci commit dhcp
     // MAC filtering
     String? macfilter,
     List<String>? maclist,
-    BuildContext? context,
   }) async {
     try {
-      final mCtx = mountedContext(context);
-
       // Step 1 & 2: Configure network and DHCP only if creating the default 'guest' network
       // If using a different network, assume it already exists with proper DHCP/firewall config
       if (network == 'guest') {
@@ -4513,7 +5345,6 @@ uci commit dhcp
           'guest',
           'interface',
           {'proto': 'static', 'ipaddr': guestIp, 'netmask': '255.255.255.0'},
-          context: mCtx,
         );
 
         // Configure /etc/config/dhcp section 'guest'
@@ -4530,7 +5361,6 @@ uci commit dhcp
             'limit': '150',
             'leasetime': '12h',
           },
-          context: mCtx,
         );
 
         // Step 3: Configure /etc/config/firewall zone and forwarding for guest
@@ -4549,7 +5379,6 @@ uci commit dhcp
             'output': 'ACCEPT',
             'forward': 'REJECT',
           },
-          context: mCtx,
         );
 
         // Allow essential DHCP (UDP 67) for guest devices
@@ -4567,7 +5396,6 @@ uci commit dhcp
             'dest_port': '67',
             'target': 'ACCEPT',
           },
-          context: mCtx,
         );
 
         // Allow essential DNS (UDP/TCP 53) for guest devices
@@ -4585,7 +5413,6 @@ uci commit dhcp
             'dest_port': '53',
             'target': 'ACCEPT',
           },
-          context: mCtx,
         );
 
         // Forward guest traffic to WAN for internet access
@@ -4597,7 +5424,6 @@ uci commit dhcp
           'fwd_guest_wan',
           'forwarding',
           {'src': 'guest', 'dest': 'wan'},
-          context: mCtx,
         );
       }
 
@@ -4609,7 +5435,6 @@ uci commit dhcp
         object: 'uci',
         method: 'add',
         params: {'config': 'wireless', 'type': 'wifi-iface'},
-        context: mCtx,
       );
 
       String? sectionName;
@@ -4635,7 +5460,6 @@ uci commit dhcp
         ipAddress,
         sysauth,
         useHttps,
-        mCtx,
       );
       final guestRenamed = await _renameUciSection(
         ipAddress,
@@ -4644,7 +5468,6 @@ uci commit dhcp
         'wireless',
         sectionName,
         namedGuestSection,
-        mCtx,
       );
       if (guestRenamed) sectionName = namedGuestSection;
 
@@ -4736,7 +5559,6 @@ uci commit dhcp
           'section': sectionName,
           'values': wifiValues,
         },
-        context: mCtx,
       );
 
       // Step 5: Execute cross-config atomic apply and immediately confirm to persist changes
@@ -4747,7 +5569,6 @@ uci commit dhcp
         object: 'uci',
         method: 'apply',
         params: {'rollback': false},
-        context: mCtx,
       );
       if (applyRes is List && applyRes.isNotEmpty && applyRes[0] == 0) {
         await callWithContext(
@@ -4756,20 +5577,13 @@ uci commit dhcp
           useHttps,
           object: 'uci',
           method: 'confirm',
-          context: mCtx,
         );
         return true;
       }
 
       // Revert staged changes across modified configs on failure
       for (final cfg in ['wireless', 'firewall', 'dhcp', 'network']) {
-        await uciRevert(
-          ipAddress,
-          sysauth,
-          useHttps,
-          config: cfg,
-          context: mCtx,
-        );
+        await uciRevert(ipAddress, sysauth, useHttps, config: cfg);
       }
       return false;
     } catch (e, stack) {
@@ -4779,13 +5593,7 @@ uci commit dhcp
         stack,
       );
       for (final cfg in ['wireless', 'firewall', 'dhcp', 'network']) {
-        await uciRevert(
-          ipAddress,
-          sysauth,
-          useHttps,
-          config: cfg,
-          context: mountedContext(context),
-        );
+        await uciRevert(ipAddress, sysauth, useHttps, config: cfg);
       }
       return false;
     }
@@ -4798,9 +5606,7 @@ uci commit dhcp
     bool useHttps, {
     required Map<String, List<String>> maclistByIface,
     required Map<String, String> macfilterByIface,
-    BuildContext? context,
   }) async {
-    final mCtx = mountedContext(context);
     try {
       final allSections = {...maclistByIface.keys, ...macfilterByIface.keys};
       for (final section in allSections) {
@@ -4819,16 +5625,9 @@ uci commit dhcp
           object: 'uci',
           method: 'set',
           params: {'config': 'wireless', 'section': section, 'values': values},
-          context: mCtx,
         );
         if (res is List && res.isNotEmpty && res[0] != 0) {
-          await uciRevert(
-            ipAddress,
-            sysauth,
-            useHttps,
-            config: 'wireless',
-            context: mCtx,
-          );
+          await uciRevert(ipAddress, sysauth, useHttps, config: 'wireless');
           return false;
         }
       }
@@ -4840,28 +5639,15 @@ uci commit dhcp
         object: 'uci',
         method: 'apply',
         params: {'rollback': false},
-        context: mCtx,
       );
       if (applyRes is List && applyRes.isNotEmpty && applyRes[0] == 0) {
         return true;
       }
-      await uciRevert(
-        ipAddress,
-        sysauth,
-        useHttps,
-        config: 'wireless',
-        context: mCtx,
-      );
+      await uciRevert(ipAddress, sysauth, useHttps, config: 'wireless');
       return false;
     } catch (e, stack) {
       Logger.exception('setWifiAccessControl failed', e, stack);
-      await uciRevert(
-        ipAddress,
-        sysauth,
-        useHttps,
-        config: 'wireless',
-        context: mCtx,
-      );
+      await uciRevert(ipAddress, sysauth, useHttps, config: 'wireless');
       return false;
     }
   }
@@ -4870,9 +5656,8 @@ uci commit dhcp
   Future<bool> confirmWifiAccessControl(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     try {
       final res = await callWithContext(
         ipAddress,
@@ -4881,7 +5666,6 @@ uci commit dhcp
         object: 'uci',
         method: 'confirm',
         params: {},
-        context: mountedContext(context),
       );
       return res is List && res.isNotEmpty && res[0] == 0;
     } catch (e, stack) {
@@ -4897,7 +5681,6 @@ uci commit dhcp
     bool useHttps, {
     required Map<String, List<String>> maclistByIface,
     required Map<String, String> macfilterByIface,
-    BuildContext? context,
   }) async {
     try {
       final res = await callWithContext(
@@ -4907,7 +5690,6 @@ uci commit dhcp
         object: 'uci',
         method: 'revert',
         params: {'config': 'wireless'},
-        context: mountedContext(context),
       );
 
       // Fallback: If uci revert didn't clean everything, explicitly re-apply prior state
@@ -4927,16 +5709,9 @@ uci commit dhcp
           object: 'uci',
           method: 'set',
           params: {'config': 'wireless', 'section': section, 'values': values},
-          context: mountedContext(context),
         );
       }
-      await uciCommit(
-        ipAddress,
-        sysauth,
-        useHttps,
-        config: 'wireless',
-        context: mountedContext(context),
-      );
+      await uciCommit(ipAddress, sysauth, useHttps, config: 'wireless');
       final reloadRes = await callWithContext(
         ipAddress,
         sysauth,
@@ -4947,7 +5722,6 @@ uci commit dhcp
           'command': '/sbin/wifi',
           'params': ['reload'],
         },
-        context: mountedContext(context),
       );
 
       return res is List &&
@@ -5181,41 +5955,325 @@ uci commit dhcp
   }
 }''';
 
-  static String getPermissionsFixScript() {
+  static String getPermissionsFixScript({bool deferRpcdRestart = false}) {
+    final restartStep = deferRpcdRestart
+        ? '(trap \'\' HUP; sleep 1; /etc/init.d/rpcd restart >/dev/null 2>&1 || /etc/init.d/rpcd reload >/dev/null 2>&1) </dev/null >/dev/null 2>&1 &'
+        : '/etc/init.d/rpcd restart 2>/dev/null || /etc/init.d/rpcd reload 2>/dev/null || { echo "YALA_RPCD_RESTART_FAILED" >&2; exit 1; }';
+    final uhttpdRestartStep = deferRpcdRestart
+        ? '(trap \'\' HUP; sleep 1; /etc/init.d/uhttpd restart >/dev/null 2>&1 || /etc/init.d/uhttpd reload >/dev/null 2>&1) </dev/null >/dev/null 2>&1 &'
+        : '/etc/init.d/uhttpd restart >/dev/null 2>&1 || /etc/init.d/uhttpd reload >/dev/null 2>&1 || true';
+
     return '''
 if ! touch /usr/share/rpcd/acl.d/.write_test 2>/dev/null; then
   mkdir -p /tmp/rpcd_acl_backup
   cp -p /usr/share/rpcd/acl.d/*.json /tmp/rpcd_acl_backup/ 2>/dev/null || true
   mount -t tmpfs tmpfs /usr/share/rpcd/acl.d 2>/dev/null || true
   cp -p /tmp/rpcd_acl_backup/*.json /usr/share/rpcd/acl.d/ 2>/dev/null || true
+  rm -rf /tmp/rpcd_acl_backup 2>/dev/null || true
 fi
 rm -f /usr/share/rpcd/acl.d/.write_test 2>/dev/null || true
-mkdir -p /usr/share/rpcd/acl.d/
+if ! mkdir -p /usr/share/rpcd/acl.d/; then
+  echo "YALA_ACL_WRITE_FAILED" >&2
+  exit 1
+fi
 cat << 'EOF' > /usr/share/rpcd/acl.d/yet-another-luci-app.json
 $fullAclJson
 EOF
-if command -v apk >/dev/null 2>&1; then
-  apk update || true
-  apk add luci-mod-rpc rpcd-mod-luci rpcd-mod-iwinfo luci-mod-status || true
-else
-  opkg update || true
-  opkg install luci-mod-rpc rpcd-mod-luci rpcd-mod-iwinfo luci-mod-status || true
+if [ \$? -ne 0 ] || [ ! -s /usr/share/rpcd/acl.d/yet-another-luci-app.json ]; then
+  echo "YALA_ACL_WRITE_FAILED" >&2
+  exit 1
 fi
-/etc/init.d/rpcd restart 2>/dev/null || /etc/init.d/rpcd reload 2>/dev/null || true
+chmod 0644 /usr/share/rpcd/acl.d/yet-another-luci-app.json 2>/dev/null || true
+_yala_pkgs="rpcd-mod-luci rpcd-mod-iwinfo luci-mod-status"
+_yala_has_uhttpd=0
+_yala_ubus_was_present=0
+if command -v uhttpd >/dev/null 2>&1 || [ -x /usr/sbin/uhttpd ] || [ -f /etc/config/uhttpd ]; then
+  _yala_ps="\$(ps w 2>/dev/null || ps 2>/dev/null || true)"
+  if ! [ -x /etc/init.d/nginx ] || ! printf '%s\\n' "\$_yala_ps" | grep -q '[n]ginx' || printf '%s\\n' "\$_yala_ps" | grep -q '[u]httpd'; then
+    _yala_has_uhttpd=1
+    _yala_pkgs="\$_yala_pkgs uhttpd-mod-ubus"
+    if [ -f /usr/lib/uhttpd_ubus.so ]; then
+      _yala_ubus_was_present=1
+    fi
+  fi
+fi
+_yala_missing=""
+if command -v apk >/dev/null 2>&1; then
+  for _p in \$_yala_pkgs; do
+    apk info -e "\$_p" >/dev/null 2>&1 || _yala_missing="\$_yala_missing \$_p"
+  done
+  if [ -n "\$_yala_missing" ]; then
+    apk update || true
+    apk add \$_yala_missing >/dev/null 2>&1 || for _p in \$_yala_missing; do apk add "\$_p" || true; done
+  fi
+else
+  for _p in \$_yala_pkgs; do
+    [ -n "\$(opkg list-installed "\$_p" 2>/dev/null)" ] || _yala_missing="\$_yala_missing \$_p"
+  done
+  if [ -n "\$_yala_missing" ]; then
+    opkg update || true
+    opkg install \$_yala_missing >/dev/null 2>&1 || for _p in \$_yala_missing; do opkg install "\$_p" || true; done
+  fi
+fi
+if [ "\$_yala_has_uhttpd" -eq 1 ] && [ "\$_yala_ubus_was_present" -eq 0 ] && [ -f /usr/lib/uhttpd_ubus.so ]; then
+  if command -v uci >/dev/null 2>&1; then
+    if uci -q get uhttpd.main >/dev/null 2>&1 && [ "\$(uci -q get uhttpd.main.ubus_prefix 2>/dev/null || true)" != "/ubus" ]; then
+      uci set uhttpd.main.ubus_prefix='/ubus' 2>/dev/null && uci commit uhttpd 2>/dev/null || true
+    fi
+  fi
+  if [ -x /etc/init.d/uhttpd ]; then
+    $uhttpdRestartStep
+  fi
+fi
+$restartStep
+'''
+        .replaceAll('\r\n', '\n');
+  }
+
+  /// POSIX sh setup script executed over SSH when HTTP `/ubus` endpoints return 404/405.
+  /// Installs `uhttpd-mod-ubus` (and optionally full YALA ACL + recommended packages),
+  /// verifies `uhttpd` `ubus_prefix`, restarts services, and emits structured `YALA_*`
+  /// diagnostics on failure.
+  static String getUhttpdModUbusSetupScript({
+    required bool includeFullPermissionsAndPackages,
+  }) {
+    final fullSetupBlock = includeFullPermissionsAndPackages
+        ? '''
+if ! touch /usr/share/rpcd/acl.d/.write_test 2>/dev/null; then
+  mkdir -p /tmp/rpcd_acl_backup
+  cp -p /usr/share/rpcd/acl.d/*.json /tmp/rpcd_acl_backup/ 2>/dev/null || true
+  mount -t tmpfs tmpfs /usr/share/rpcd/acl.d 2>/dev/null || true
+  cp -p /tmp/rpcd_acl_backup/*.json /usr/share/rpcd/acl.d/ 2>/dev/null || true
+  rm -rf /tmp/rpcd_acl_backup 2>/dev/null || true
+fi
+rm -f /usr/share/rpcd/acl.d/.write_test 2>/dev/null || true
+if ! mkdir -p /usr/share/rpcd/acl.d/; then
+  _yala_cleanup
+  echo "YALA_ACL_WRITE_FAILED" >&2
+  exit 1
+fi
+cat << 'EOF' > /usr/share/rpcd/acl.d/yet-another-luci-app.json
+$fullAclJson
+EOF
+if [ \$? -ne 0 ] || [ ! -s /usr/share/rpcd/acl.d/yet-another-luci-app.json ]; then
+  _yala_cleanup
+  echo "YALA_ACL_WRITE_FAILED" >&2
+  exit 1
+fi
+chmod 0644 /usr/share/rpcd/acl.d/yet-another-luci-app.json 2>/dev/null || true
+_yala_extra_missing=""
+for _p in rpcd-mod-luci rpcd-mod-iwinfo luci-mod-status; do
+  if [ "\$_yala_pkg_mgr" = "apk" ]; then
+    apk info -e "\$_p" >/dev/null 2>&1 || _yala_extra_missing="\$_yala_extra_missing \$_p"
+  else
+    [ -n "\$(opkg list-installed "\$_p" 2>/dev/null)" ] || _yala_extra_missing="\$_yala_extra_missing \$_p"
+  fi
+done
+_yala_failed_extras=""
+if [ -n "\$_yala_extra_missing" ]; then
+  if [ "\$_yala_upd_done" -eq 0 ]; then
+    if [ "\$_yala_pkg_mgr" = "apk" ]; then
+      apk update >/dev/null 2>&1 || true
+    else
+      opkg update >/dev/null 2>&1 || true
+    fi
+    _yala_upd_done=1
+  fi
+  if [ "\$_yala_pkg_mgr" = "apk" ]; then
+    if ! apk add \$_yala_extra_missing >/dev/null 2>&1; then
+      for _p in \$_yala_extra_missing; do
+        apk add "\$_p" >/dev/null 2>&1 || _yala_failed_extras="\$_yala_failed_extras \$_p"
+      done
+    fi
+  else
+    if ! opkg install \$_yala_extra_missing >/dev/null 2>&1; then
+      for _p in \$_yala_extra_missing; do
+        opkg install "\$_p" >/dev/null 2>&1 || _yala_failed_extras="\$_yala_failed_extras \$_p"
+      done
+    fi
+  fi
+fi
+if [ -n "\$_yala_failed_extras" ]; then
+  echo "YALA_WARN_EXTRA_PKGS:\$_yala_failed_extras"
+fi
+if [ -x /etc/init.d/rpcd ]; then
+  if ! _yala_rpcd_out="\$(/etc/init.d/rpcd restart 2>&1 || /etc/init.d/rpcd reload 2>&1)"; then
+    _yala_cleanup
+    echo "YALA_RPCD_RESTART_FAILED: \$_yala_rpcd_out" >&2
+    exit 1
+  fi
+else
+  _yala_cleanup
+  echo "YALA_RPCD_MISSING" >&2
+  exit 1
+fi
+'''
+        : '''
+if [ -x /etc/init.d/rpcd ]; then
+  /etc/init.d/rpcd reload >/dev/null 2>&1 || true
+fi
 ''';
+
+    return '''
+_yala_log="/tmp/yala_ubus_setup_\$\$.log"
+rm -f "\$_yala_log" 2>/dev/null || true
+_yala_cleanup() {
+  rm -f "\$_yala_log" "/etc/.yala_rw_test_\$\$" 2>/dev/null || true
+}
+if [ "\$(id -u)" -ne 0 ]; then
+  _yala_cleanup
+  echo "YALA_NOT_ROOT" >&2
+  exit 1
+fi
+_yala_ps="\$(ps w 2>/dev/null || ps 2>/dev/null || true)"
+if ! command -v uhttpd >/dev/null 2>&1 && [ ! -x /usr/sbin/uhttpd ] && [ ! -f /etc/config/uhttpd ]; then
+  _yala_cleanup
+  echo "YALA_WEB_SERVER_NOT_UHTTPD" >&2
+  exit 1
+fi
+if [ -x /etc/init.d/nginx ] && printf '%s\\n' "\$_yala_ps" | grep -q '[n]ginx' && ! printf '%s\\n' "\$_yala_ps" | grep -q '[u]httpd'; then
+  _yala_cleanup
+  echo "YALA_WEB_SERVER_NOT_UHTTPD" >&2
+  exit 1
+fi
+_yala_pkg_mgr=""
+if command -v apk >/dev/null 2>&1; then
+  _yala_pkg_mgr="apk"
+elif command -v opkg >/dev/null 2>&1; then
+  _yala_pkg_mgr="opkg"
+else
+  _yala_cleanup
+  echo "YALA_NO_PKG_MANAGER" >&2
+  exit 1
+fi
+_yala_has_ubus_mod=0
+if [ "\$_yala_pkg_mgr" = "apk" ]; then
+  apk info -e uhttpd-mod-ubus >/dev/null 2>&1 && _yala_has_ubus_mod=1
+else
+  [ -n "\$(opkg list-installed uhttpd-mod-ubus 2>/dev/null)" ] && _yala_has_ubus_mod=1
+fi
+[ -f /usr/lib/uhttpd_ubus.so ] && _yala_has_ubus_mod=1
+_yala_classify_pkg_err() {
+  _yala_upd_rc="\$1"
+  _yala_msg="\$(grep -i -E 'error|fail|cannot|unknown|unable|space|read-only|rofs|erofs|lock|wget|ssl|tls|cert|404|403|address|resolve|timed out|refused|signature|sig_check' "\$_yala_log" 2>/dev/null | tail -n 4 | tr '\\n\\r\\t' '   ' | tr -s ' ' | cut -c1-280)"
+  if [ -z "\$_yala_msg" ]; then
+    _yala_msg="\$(tail -n 4 "\$_yala_log" 2>/dev/null | tr '\\n\\r\\t' '   ' | tr -s ' ' | cut -c1-280)"
+  fi
+  if printf '%s' "\$_yala_msg" | grep -q -i -E 'could not lock|already locked|resource temporarily unavailable|opkg\\.lock'; then
+    _yala_cleanup
+    echo "YALA_PKG_LOCKED: \$_yala_msg" >&2
+    exit 1
+  fi
+  if printf '%s' "\$_yala_msg" | grep -q -i -E 'read-only file system|read-only filesystem|erofs'; then
+    _yala_cleanup
+    echo "YALA_READONLY_FS: \$_yala_msg" >&2
+    exit 1
+  fi
+  if printf '%s' "\$_yala_msg" | grep -q -i -E 'no space left|not enough space|only have [0-9]+|insufficient space|enospc'; then
+    _yala_cleanup
+    echo "YALA_NO_FREE_SPACE: \$_yala_msg" >&2
+    exit 1
+  fi
+  if [ "\$_yala_upd_rc" -ne 0 ] || printf '%s' "\$_yala_msg" | grep -q -i -E 'failed to download|wget returned|bad address|name does not resolve|temporary failure in name|network is unreachable|connection timed out|timed out|ssl|tls|certificate|handshake|404|403|sig_check|signature'; then
+    _yala_cleanup
+    echo "YALA_PKG_FEED_UNREACHABLE: \$_yala_msg" >&2
+    exit 1
+  fi
+  if printf '%s' "\$_yala_msg" | grep -q -i -E 'unknown package|cannot install package|no such package|unable to select packages|unsatisfiable constraints|cannot find dependency|no packages removed or installed'; then
+    _yala_cleanup
+    echo "YALA_PKG_NOT_FOUND: \$_yala_msg" >&2
+    exit 1
+  fi
+  _yala_cleanup
+  echo "YALA_PKG_INSTALL_FAILED: \$_yala_msg" >&2
+  exit 1
+}
+_yala_upd_rc=0
+_yala_upd_done=0
+if [ "\$_yala_has_ubus_mod" -eq 0 ]; then
+  _yala_rw_out="\$(touch "/etc/.yala_rw_test_\$\$" 2>&1 || true)"
+  if [ ! -e "/etc/.yala_rw_test_\$\$" ]; then
+    _yala_rw_clean="\$(printf '%s' "\$_yala_rw_out" | tr '\\n\\r\\t' '   ' | tr -s ' ' | cut -c1-200)"
+    if printf '%s' "\$_yala_rw_clean" | grep -q -i -E 'no space|enospc'; then
+      _yala_cleanup
+      echo "YALA_NO_FREE_SPACE: \$_yala_rw_clean" >&2
+      exit 1
+    fi
+    _yala_cleanup
+    echo "YALA_READONLY_FS: \$_yala_rw_clean" >&2
+    exit 1
+  fi
+  rm -f "/etc/.yala_rw_test_\$\$" 2>/dev/null || true
+  if [ "\$_yala_pkg_mgr" = "apk" ]; then
+    apk update > "\$_yala_log" 2>&1 || _yala_upd_rc=\$?
+    _yala_upd_done=1
+    apk add uhttpd-mod-ubus >> "\$_yala_log" 2>&1 || _yala_classify_pkg_err "\$_yala_upd_rc"
+  else
+    opkg update > "\$_yala_log" 2>&1 || _yala_upd_rc=\$?
+    _yala_upd_done=1
+    opkg install uhttpd-mod-ubus >> "\$_yala_log" 2>&1 || _yala_classify_pkg_err "\$_yala_upd_rc"
+  fi
+fi
+if [ ! -f /usr/lib/uhttpd_ubus.so ]; then
+  _yala_so_ok=0
+  if [ "\$_yala_pkg_mgr" = "apk" ]; then
+    apk info -e uhttpd-mod-ubus >/dev/null 2>&1 && _yala_so_ok=1
+  else
+    [ -n "\$(opkg list-installed uhttpd-mod-ubus 2>/dev/null)" ] && _yala_so_ok=1
+  fi
+  if [ "\$_yala_so_ok" -ne 1 ]; then
+    _yala_cleanup
+    echo "YALA_UHTTPD_UBUS_SO_MISSING" >&2
+    exit 1
+  fi
+fi
+if command -v uci >/dev/null 2>&1; then
+  _yala_uhttpd_changed=0
+  if uci -q get uhttpd.main >/dev/null 2>&1; then
+    _yala_cur_prefix="\$(uci -q get uhttpd.main.ubus_prefix 2>/dev/null || true)"
+    if [ "\$_yala_cur_prefix" != "/ubus" ]; then
+      uci set uhttpd.main.ubus_prefix='/ubus' || { _yala_cleanup; echo "YALA_UHTTPD_CONFIG_FAILED" >&2; exit 1; }
+      _yala_uhttpd_changed=1
+    fi
+  elif uci -q get uhttpd.@uhttpd[0] >/dev/null 2>&1; then
+    _yala_cur_prefix="\$(uci -q get uhttpd.@uhttpd[0].ubus_prefix 2>/dev/null || true)"
+    if [ "\$_yala_cur_prefix" != "/ubus" ]; then
+      uci set uhttpd.@uhttpd[0].ubus_prefix='/ubus' || { _yala_cleanup; echo "YALA_UHTTPD_CONFIG_FAILED" >&2; exit 1; }
+      _yala_uhttpd_changed=1
+    fi
+  fi
+  if [ "\$_yala_uhttpd_changed" -eq 1 ]; then
+    uci commit uhttpd || { _yala_cleanup; echo "YALA_UHTTPD_CONFIG_FAILED" >&2; exit 1; }
+  fi
+fi
+$fullSetupBlock
+if [ -x /etc/init.d/uhttpd ]; then
+  if ! _yala_uhttpd_out="\$(/etc/init.d/uhttpd restart 2>&1 || /etc/init.d/uhttpd reload 2>&1)"; then
+    _yala_cleanup
+    echo "YALA_UHTTPD_RESTART_FAILED: \$_yala_uhttpd_out" >&2
+    exit 1
+  fi
+else
+  _yala_cleanup
+  echo "YALA_WEB_SERVER_NOT_UHTTPD" >&2
+  exit 1
+fi
+_yala_cleanup
+echo "YALA_UHTTPD_UBUS_OK"
+'''
+        .replaceAll('\r\n', '\n');
   }
 
   @override
   Future<bool> autoFixPermissions(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     try {
-      final fixScript = getPermissionsFixScript();
+      final fixScript = getPermissionsFixScript(deferRpcdRestart: true);
 
-      final res = await callWithContext(
+      final res = await _callWithContextInternal(
         ipAddress,
         sysauth,
         useHttps,
@@ -5225,13 +6283,24 @@ fi
           'command': '/bin/sh',
           'params': ['-c', fixScript],
         },
-        context: context,
+        receiveTimeout: const Duration(seconds: 90),
       );
       if (_execSucceeded(res)) {
         return true;
       }
 
-      final fallbackRes = await callWithContext(
+      // Skip legacy 'args' retry when ACL explicitly denied [6] or script ran & exited non-zero.
+      final isAclDenied = res is List && res.isNotEmpty && res[0] == 6;
+      final hasExitCode =
+          res is List &&
+          res.length > 1 &&
+          res[1] is Map &&
+          (res[1] as Map)['code'] is int;
+      if (isAclDenied || hasExitCode) {
+        return false;
+      }
+
+      final fallbackRes = await _callWithContextInternal(
         ipAddress,
         sysauth,
         useHttps,
@@ -5241,38 +6310,56 @@ fi
           'command': '/bin/sh',
           'args': ['-c', fixScript],
         },
-        context: context,
+        receiveTimeout: const Duration(seconds: 90),
       );
       return _execSucceeded(fallbackRes);
     } catch (e, stack) {
+      if (_isExpectedServiceDisconnect(e, 'rpcd', 'restart')) {
+        Logger.info(
+          'HTTP autoFixPermissions disconnected during rpcd restart (treating as pending verification)',
+        );
+        return true;
+      }
       Logger.exception('autoFixPermissions failed', e, stack);
       return false;
     }
+  }
+
+  /// POSIX sh setup script that installs `/usr/libexec/rpcd/luci.temp-status`,
+  /// writes `/usr/share/rpcd/acl.d/luci-app-temp-status.json`, and reloads `rpcd`.
+  ///
+  /// Uses POSIX-safe JSON escaping and numeric validation for sysfs values, and
+  /// ends with a trailing newline so manual SSH paste executes the final reload.
+  static String getNativeTemperatureHandlerScript() {
+    return r'''
+mkdir -p /usr/libexec/rpcd /usr/share/rpcd/acl.d &&
+cat << 'EOF' > /usr/libexec/rpcd/luci.temp-status
+#!/bin/sh
+je(){ case "$1" in *[!A-Za-z0-9_.,:/+\ -]*) printf '%s' "$1"|tr '\r\n\t' '   '|tr -d '\001-\037'|sed 's#\\#\\\\#g;s#"#\\"#g';; *) printf '%s' "$1";; esac; }
+jn(){ set -f;v="$1";case "$v" in *[!0-9.+-]*) v=$(printf '%s' "$v"|tr -d '\r');set -- $v;[ "$#" -eq 1 ]||return 1;v="$1";; esac;v="${v#+}";case "$v" in ''|-|.|-.|.*|-.*|*[!0-9.-]*|*.*.*|?*-*|*.) return 1;; esac;while :;do case "$v" in 0[0-9]*) v="${v#0}";; -0[0-9]*) v="-${v#-0}";; *) break;; esac;done;printf '%s' "$v"; }
+case "$1" in
+list) echo '{"getSensors":{}}' ;;
+call) case "$2" in getSensors)
+hw="";for h in /sys/class/hwmon/hwmon*;do [ -d "$h" ]||continue;n=$(je "$(cat "$h/name" 2>/dev/null)");[ -n "$n" ]||n=hwmon;s="";for t in "$h"/temp*_input;do [ -f "$t" ]||continue;v=$(jn "$(cat "$t" 2>/dev/null)")||continue;l=$(je "$(cat "${t%_input}_label" 2>/dev/null)");s="${s:+$s,}{\"item\":\"$(je "${t##*/}")\",\"label\":\"$l\",\"temp\":$v}";done;[ -n "$s" ]&&hw="${hw:+$hw,}{\"title\":\"$n\",\"item\":\"$(je "${h##*/}")\",\"sources\":[$s]}";done
+tz="";for z in /sys/class/thermal/thermal_zone*;do [ -d "$z" ]||continue;v=$(jn "$(cat "$z/temp" 2>/dev/null)")||continue;y=$(je "$(cat "$z/type" 2>/dev/null)");[ -n "$y" ]||y=tz;tz="${tz:+$tz,}{\"title\":\"$y\",\"item\":\"$(je "${z##*/}")\",\"sources\":[{\"item\":\"temp\",\"label\":\"$y\",\"temp\":$v}]}";done
+printf '{"sensors":{"0":[%s],"1":[%s]}}\n' "$hw" "$tz" ;; esac ;; esac
+EOF
+chmod +x /usr/libexec/rpcd/luci.temp-status &&
+cat << 'EOF' > /usr/share/rpcd/acl.d/luci-app-temp-status.json
+{"luci-app-temp-status":{"description":"Native Temperature RPC Handler","read":{"ubus":{"luci.temp-status":["getSensors"]}}}}
+EOF
+(/etc/init.d/rpcd reload 2>/dev/null || /etc/init.d/rpcd restart 2>/dev/null || true)
+'''
+        .replaceAll('\r\n', '\n');
   }
 
   @override
   Future<bool> installNativeTemperatureHandler(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
-    const installScript =
-        'mkdir -p /usr/libexec/rpcd /usr/share/rpcd/acl.d && '
-        'cat << \'EOF\' > /usr/libexec/rpcd/luci.temp-status\n'
-        '#!/bin/sh\n'
-        'case "\$1" in\n'
-        'list) echo \'{"getSensors":{}}\' ;;\n'
-        'call) case "\$2" in getSensors)\n'
-        'hw=""; for h in /sys/class/hwmon/hwmon*; do [ -d "\$h" ] || continue; n=\$(cat "\$h/name" 2>/dev/null || echo hwmon); s=""; for t in "\$h"/temp*_input; do [ -f "\$t" ] || continue; v=\$(cat "\$t" 2>/dev/null); [ -n "\$v" ] || continue; l=\$(cat "\${t%_input}_label" 2>/dev/null); i="\${t##*/}"; [ -n "\$s" ] && s="\$s," || true; s="\$s{\\"item\\":\\"\$i\\",\\"label\\":\\"\$l\\",\\"temp\\":\$v}"; done; [ -n "\$s" ] && { [ -n "\$hw" ] && hw="\$hw," || true; hw="\$hw{\\"title\\":\\"\$n\\",\\"item\\":\\"\${h##*/}\\",\\"sources\\":[\$s]}"; }; done\n'
-        'tz=""; for z in /sys/class/thermal/thermal_zone*; do [ -d "\$z" ] || continue; v=\$(cat "\$z/temp" 2>/dev/null); [ -n "\$v" ] || continue; y=\$(cat "\$z/type" 2>/dev/null || echo tz); [ -n "\$tz" ] && tz="\$tz," || true; tz="\$tz{\\"title\\":\\"\$y\\",\\"item\\":\\"\${z##*/}\\",\\"sources\\":[{\\"item\\":\\"temp\\",\\"label\\":\\"\$y\\",\\"temp\\":\$v}]}"; done\n'
-        'printf \'{"sensors":{"0":[%s],"1":[%s]}}\\n\' "\$hw" "\$tz" ;; esac ;; esac\n'
-        'EOF\n'
-        'chmod +x /usr/libexec/rpcd/luci.temp-status && '
-        'cat << \'EOF\' > /usr/share/rpcd/acl.d/luci-app-temp-status.json\n'
-        '{"luci-app-temp-status":{"description":"Native Temperature RPC Handler","read":{"ubus":{"luci.temp-status":["getSensors"]}}}}\n'
-        'EOF\n'
-        '(/etc/init.d/rpcd reload 2>/dev/null || /etc/init.d/rpcd restart 2>/dev/null || true)';
+    bool useHttps,
+  ) async {
+    final installScript = getNativeTemperatureHandlerScript();
 
     try {
       final res = await callWithContext(
@@ -5285,7 +6372,6 @@ fi
           'command': '/bin/sh',
           'params': ['-c', installScript],
         },
-        context: context,
       );
       if (_execSucceeded(res)) {
         return true;
@@ -5301,7 +6387,6 @@ fi
           'command': '/bin/sh',
           'args': ['-c', installScript],
         },
-        context: context,
       );
       return _execSucceeded(fallbackRes);
     } catch (e) {
@@ -5322,8 +6407,12 @@ fi
     if (svc != 'network' &&
         svc != 'uhttpd' &&
         svc != 'firewall' &&
-        svc != 'dropbear') {
+        svc != 'dropbear' &&
+        svc != 'rpcd') {
       return false;
+    }
+    if (e is DioException && e.type == DioExceptionType.connectionError) {
+      return true;
     }
     final errStr = e.toString().toLowerCase();
     return errStr.contains('socket') ||
@@ -5341,7 +6430,6 @@ fi
     bool useHttps, {
     required String serviceName,
     required String action,
-    BuildContext? context,
   }) async {
     try {
       try {
@@ -5352,7 +6440,6 @@ fi
           object: 'rc',
           method: 'init',
           params: {'name': serviceName, 'action': action},
-          context: context,
         );
         if (_execSucceeded(rcRes)) return true;
       } catch (rcErr) {
@@ -5372,7 +6459,6 @@ fi
           'command': '/etc/init.d/$serviceName',
           'params': [action],
         },
-        context: context,
       );
       return _execSucceeded(res);
     } catch (e, stack) {
@@ -5391,16 +6477,19 @@ fi
     required String sysauth,
     required bool useHttps,
     required String macAddress,
-    BuildContext? context,
   }) async {
     final routerId = '${useHttps ? "https" : "http"}://$ipAddress';
     return await RouterScopedOperationQueue.instance.runLocked(
       routerId: routerId,
       domain: 'firewall',
       action: () async {
-        final macUpper = macAddress.toUpperCase().replaceAll('-', ':');
-        final macLower = macAddress.toLowerCase();
+        final macUpper = _normalizeValidMac(macAddress);
+        if (macUpper == null) return false;
+        final macLower = macUpper.toLowerCase();
         const ruleName = "Ban_Client_List";
+        final safeMacU = shellSingleQuote(macUpper);
+        final safeMacL = shellSingleQuote(macLower);
+        final safeRuleName = shellSingleQuote(ruleName);
 
         bool ruleExisted = false;
         bool ubusSucceeded = false;
@@ -5414,7 +6503,6 @@ fi
             object: 'uci',
             method: 'get',
             params: {'config': 'firewall'},
-            context: mountedContext(context),
           );
 
           if (getRes is List && getRes.length > 1 && getRes[0] == 0) {
@@ -5470,7 +6558,6 @@ fi
                     'enabled': '1',
                   },
                 },
-                context: mountedContext(context),
               );
             } else if (targetSecKey != null &&
                 !currentMacs.contains(macUpper)) {
@@ -5493,7 +6580,6 @@ fi
                     'enabled': '1',
                   },
                 },
-                context: mountedContext(context),
               );
             }
 
@@ -5504,7 +6590,6 @@ fi
               object: 'uci',
               method: 'commit',
               params: {'config': 'firewall'},
-              context: mountedContext(context),
             );
             await callWithContext(
               ipAddress,
@@ -5513,7 +6598,6 @@ fi
               object: 'rc',
               method: 'init',
               params: {'name': 'firewall', 'action': 'reload'},
-              context: mountedContext(context),
             );
             ubusSucceeded = true;
           }
@@ -5526,8 +6610,8 @@ fi
         // 2. Shell fallback and runtime packet dropping (non-blocking)
         final shellScript = ubusSucceeded
             ? '''
-MAC_U="$macUpper"
-MAC_L="$macLower"
+MAC_U=$safeMacU
+MAC_L=$safeMacL
 (
   nft add rule inet fw4 input ether saddr "\$MAC_U" drop 2>/dev/null || true
   nft add rule inet fw4 forward ether saddr "\$MAC_U" drop 2>/dev/null || true
@@ -5543,9 +6627,9 @@ MAC_L="$macLower"
 exit 0
 '''
             : '''
-MAC_U="$macUpper"
-MAC_L="$macLower"
-RULE_NAME="$ruleName"
+MAC_U=$safeMacU
+MAC_L=$safeMacL
+RULE_NAME=$safeRuleName
 
 SEC=\$(uci show firewall 2>/dev/null | grep -i "name=['"]*\${RULE_NAME}['"]*" | head -n 1 | cut -d. -f2)
 if [ -z "\$SEC" ]; then
@@ -5593,7 +6677,6 @@ exit 0
             object: 'file',
             method: 'exec',
             params: fileExecParams('/bin/sh', ['-c', shellScript]),
-            context: mountedContext(context),
           );
           shellSucceeded = _execSucceeded(shellRes);
         } catch (e) {
@@ -5613,11 +6696,14 @@ exit 0
     required bool useHttps,
     required String macAddress,
     String rulePrefix = 'nointernet_wireless_clients',
-    BuildContext? context,
   }) async {
-    final macUpper = macAddress.toUpperCase().replaceAll('-', ':');
-    final macLower = macAddress.toLowerCase();
+    final macUpper = _normalizeValidMac(macAddress);
+    if (macUpper == null) return false;
+    final macLower = macUpper.toLowerCase();
     const ruleName = "nointernet_wireless_clients";
+    final safeMacU = shellSingleQuote(macUpper);
+    final safeMacL = shellSingleQuote(macLower);
+    final safeRuleName = shellSingleQuote(ruleName);
 
     bool ruleExisted = false;
     bool ubusSucceeded = false;
@@ -5631,7 +6717,6 @@ exit 0
         object: 'uci',
         method: 'get',
         params: {'config': 'firewall'},
-        context: mountedContext(context),
       );
 
       if (getRes is List && getRes.length > 1 && getRes[0] == 0) {
@@ -5681,7 +6766,6 @@ exit 0
                 'enabled': '1',
               },
             },
-            context: mountedContext(context),
           );
         } else if (targetSecKey != null && !currentMacs.contains(macUpper)) {
           currentMacs.add(macUpper);
@@ -5696,7 +6780,6 @@ exit 0
               'section': targetSecKey,
               'values': {'src': '*', 'src_mac': currentMacs},
             },
-            context: mountedContext(context),
           );
         }
 
@@ -5707,7 +6790,6 @@ exit 0
           object: 'uci',
           method: 'commit',
           params: {'config': 'firewall'},
-          context: mountedContext(context),
         );
         await callWithContext(
           ipAddress,
@@ -5716,7 +6798,6 @@ exit 0
           object: 'rc',
           method: 'init',
           params: {'name': 'firewall', 'action': 'reload'},
-          context: mountedContext(context),
         );
         ubusSucceeded = true;
       }
@@ -5729,8 +6810,8 @@ exit 0
     // 2. Runtime firewall rule insertion and shell fallback check
     final shellScript = ubusSucceeded
         ? '''
-MAC_U="$macUpper"
-MAC_L="$macLower"
+MAC_U=$safeMacU
+MAC_L=$safeMacL
 nft insert rule inet fw4 forward ether saddr "\$MAC_U" drop >/dev/null 2>&1 || true
 nft insert rule inet fw4 forward ether daddr "\$MAC_U" drop >/dev/null 2>&1 || true
 nft insert rule inet fw4 forward ether saddr "\$MAC_L" drop >/dev/null 2>&1 || true
@@ -5744,9 +6825,9 @@ done
 exit 0
 '''
         : '''
-MAC_U="$macUpper"
-MAC_L="$macLower"
-RULE_NAME="$ruleName"
+MAC_U=$safeMacU
+MAC_L=$safeMacL
+RULE_NAME=$safeRuleName
 
 EXISTS=\$(uci show firewall 2>/dev/null | grep -i "name=['"]*\${RULE_NAME}['"]*" | head -n 1)
 if [ -z "\$EXISTS" ]; then
@@ -5793,7 +6874,6 @@ exit 0
         object: 'file',
         method: 'exec',
         params: fileExecParams('/bin/sh', ['-c', shellScript]),
-        context: mountedContext(context),
       );
       shellSucceeded = _execSucceeded(shellRes);
     } catch (e) {
@@ -5815,12 +6895,16 @@ exit 0
     required String sysauth,
     required bool useHttps,
     required String macAddress,
-    BuildContext? context,
   }) async {
-    final macUpper = macAddress.toUpperCase().replaceAll('-', ':');
-    final macLower = macAddress.toLowerCase();
+    final macUpper = _normalizeValidMac(macAddress);
+    if (macUpper == null) return false;
+    final macLower = macUpper.toLowerCase();
     final macClean = macUpper.replaceAll(':', '');
     const ruleName = "nointernet_wireless_clients";
+    final safeMacU = shellSingleQuote(macUpper);
+    final safeMacL = shellSingleQuote(macLower);
+    final safeClean = shellSingleQuote(macClean);
+    final safeRuleName = shellSingleQuote(ruleName);
     bool modified = false;
     bool ubusSucceeded = false;
     bool ubusQuerySucceeded = false;
@@ -5833,7 +6917,6 @@ exit 0
         object: 'uci',
         method: 'get',
         params: {'config': 'firewall'},
-        context: mountedContext(context),
       );
 
       if (getRes is List && getRes.length > 1 && getRes[0] == 0) {
@@ -5896,7 +6979,6 @@ exit 0
                     object: 'uci',
                     method: 'delete',
                     params: {'config': 'firewall', 'section': secKey},
-                    context: mountedContext(context),
                   );
                 } else {
                   await callWithContext(
@@ -5910,7 +6992,6 @@ exit 0
                       'section': secKey,
                       'values': {'src_mac': macs},
                     },
-                    context: mountedContext(context),
                   );
                 }
               } else {
@@ -5921,7 +7002,6 @@ exit 0
                   object: 'uci',
                   method: 'delete',
                   params: {'config': 'firewall', 'section': secKey},
-                  context: mountedContext(context),
                 );
               }
               modified = true;
@@ -5936,7 +7016,6 @@ exit 0
             object: 'uci',
             method: 'commit',
             params: {'config': 'firewall'},
-            context: mountedContext(context),
           );
           await callWithContext(
             ipAddress,
@@ -5945,7 +7024,6 @@ exit 0
             object: 'rc',
             method: 'init',
             params: {'name': 'firewall', 'action': 'reload'},
-            context: mountedContext(context),
           );
           ubusSucceeded = true;
         }
@@ -5962,8 +7040,8 @@ exit 0
     if (ubusSucceeded) {
       final liveCleanup =
           '''
-MAC_U="$macUpper"
-MAC_L="$macLower"
+MAC_U=$safeMacU
+MAC_L=$safeMacL
 (
   nft -a list chain inet fw4 forward 2>/dev/null | grep -i "\$MAC_U" | awk '{print \$NF}' | while read -r h; do
     [ -n "\$h" ] && nft delete rule inet fw4 forward handle "\$h" >/dev/null 2>&1 || true
@@ -5984,7 +7062,6 @@ exit 0
           object: 'file',
           method: 'exec',
           params: fileExecParams('/bin/sh', ['-c', liveCleanup]),
-          context: mountedContext(context),
         );
       } catch (_) {}
       return true;
@@ -5992,10 +7069,10 @@ exit 0
 
     final script =
         '''
-MAC_U="$macUpper"
-MAC_L="$macLower"
-CLEAN="$macClean"
-RULE_NAME="$ruleName"
+MAC_U=$safeMacU
+MAC_L=$safeMacL
+CLEAN=$safeClean
+RULE_NAME=$safeRuleName
 MODIFIED=0
 
 for sec in \$(uci show firewall 2>/dev/null | grep -iE "src_mac|dest_mac" | grep -i "\$MAC_U" | cut -d. -f2); do
@@ -6042,7 +7119,6 @@ exit 0
         object: 'file',
         method: 'exec',
         params: fileExecParams('/bin/sh', ['-c', script]),
-        context: mountedContext(context),
       );
       shellSucceeded = _execSucceeded(res);
     } catch (e) {
@@ -6058,10 +7134,12 @@ exit 0
     required String sysauth,
     required bool useHttps,
     required String macAddress,
-    BuildContext? context,
   }) async {
-    final macUpper = macAddress.toUpperCase().replaceAll('-', ':');
-    final macLower = macAddress.toLowerCase();
+    final macUpper = _normalizeValidMac(macAddress);
+    if (macUpper == null) return false;
+    final macLower = macUpper.toLowerCase();
+    final safeMacU = shellSingleQuote(macUpper);
+    final safeMacL = shellSingleQuote(macLower);
     bool modified = false;
     bool ubusQuerySucceeded = false;
 
@@ -6073,7 +7151,6 @@ exit 0
         object: 'uci',
         method: 'get',
         params: {'config': 'wireless'},
-        context: mountedContext(context),
       );
 
       if (getRes is List && getRes.length > 1 && getRes[0] == 0) {
@@ -6122,7 +7199,6 @@ exit 0
                     'section': secKey,
                     'values': {'maclist': macs},
                   },
-                  context: mountedContext(context),
                 );
                 modified = true;
               }
@@ -6137,7 +7213,6 @@ exit 0
             object: 'uci',
             method: 'commit',
             params: {'config': 'wireless'},
-            context: mountedContext(context),
           );
           await callWithContext(
             ipAddress,
@@ -6146,7 +7221,6 @@ exit 0
             object: 'network.wireless',
             method: 'up',
             params: {},
-            context: mountedContext(context),
           );
         }
       }
@@ -6163,8 +7237,8 @@ exit 0
 
     final script =
         '''
-MAC_U="$macUpper"
-MAC_L="$macLower"
+MAC_U=$safeMacU
+MAC_L=$safeMacL
 MODIFIED=0
 
 for sec in \$(uci show wireless 2>/dev/null | grep -iE "\\.macfilter='?deny'?|\\.macfilter='?2'?" | cut -d. -f2 | cut -d= -f1); do
@@ -6191,7 +7265,6 @@ exit 0
         object: 'file',
         method: 'exec',
         params: fileExecParams('/bin/sh', ['-c', script]),
-        context: mountedContext(context),
       );
       shellSucceeded = _execSucceeded(res);
     } catch (e) {
@@ -6209,10 +7282,11 @@ exit 0
     required String macAddress,
     String? iface,
     int banTimeSeconds = 0,
-    BuildContext? context,
   }) async {
     try {
-      final macUpper = macAddress.toUpperCase().replaceAll('-', ':');
+      final macUpper = _normalizeValidMac(macAddress);
+      if (macUpper == null) return false;
+      final macLower = macUpper.toLowerCase();
       final int banTimeMs = (banTimeSeconds <= 0 ? 0 : banTimeSeconds) * 1000;
       bool ubusSuccess = false;
 
@@ -6229,7 +7303,6 @@ exit 0
           sysauth,
           useHttps,
           pattern: 'hostapd.*',
-          context: mountedContext(context),
         );
         for (final obj in discovered) {
           if (obj.startsWith('hostapd.') && !hostapdObjects.contains(obj)) {
@@ -6251,7 +7324,6 @@ exit 0
                 'deauth': true,
                 'ban_time': banTimeMs,
               },
-              context: mountedContext(context),
             );
             if (delRes is List && delRes.isNotEmpty && delRes[0] == 0) {
               ubusSuccess = true;
@@ -6265,13 +7337,15 @@ exit 0
       // 2. Shell fallback for custom non-standard firmware setups
       bool shellSuccess = false;
       try {
-        final macLower = macAddress.toLowerCase();
-        final targetIface = (iface != null && iface.isNotEmpty) ? iface : '';
+        final rawIface = iface?.trim() ?? '';
+        final targetIface = _strictIfaceRegex.hasMatch(rawIface)
+            ? rawIface
+            : '';
         final cmdScript =
             '''
-MAC_U="$macUpper"
-MAC_L="$macLower"
-IFACE="$targetIface"
+MAC_U=${shellSingleQuote(macUpper)}
+MAC_L=${shellSingleQuote(macLower)}
+IFACE=${shellSingleQuote(targetIface)}
 BAN_MS="$banTimeMs"
 
 (
@@ -6304,7 +7378,6 @@ exit 0
           object: 'file',
           method: 'exec',
           params: fileExecParams('/bin/sh', ['-c', cmdScript]),
-          context: mountedContext(context),
         );
         shellSuccess = _execSucceeded(shellRes);
       } catch (_) {}
@@ -6323,7 +7396,6 @@ exit 0
     bool useHttps, {
     required String macAddress,
     required bool pause,
-    BuildContext? context,
   }) async {
     if (pause) {
       return _enforceFirewallBlock(
@@ -6332,7 +7404,6 @@ exit 0
         useHttps: useHttps,
         macAddress: macAddress,
         rulePrefix: 'Pause_Internet_',
-        context: context,
       );
     } else {
       return _removeFirewallBlock(
@@ -6340,7 +7411,6 @@ exit 0
         sysauth: sysauth,
         useHttps: useHttps,
         macAddress: macAddress,
-        context: context,
       );
     }
   }
@@ -6351,14 +7421,12 @@ exit 0
     String sysauth,
     bool useHttps, {
     required FirewallPortForwarding portForward,
-    BuildContext? context,
   }) async {
     final routerId = '${useHttps ? "https" : "http"}://$ipAddress';
     return await RouterScopedOperationQueue.instance.runLocked(
       routerId: routerId,
       domain: 'firewall',
       action: () async {
-        final mCtx = mountedContext(context);
         try {
           final addRes = await callWithContext(
             ipAddress,
@@ -6371,7 +7439,6 @@ exit 0
               'type': 'redirect',
               'values': portForward.toUciValues(),
             },
-            context: mCtx,
           );
           if (addRes is List && addRes.isNotEmpty && addRes[0] != 0) {
             return false;
@@ -6390,13 +7457,7 @@ exit 0
             timeout: 30,
           );
           if (!applied) {
-            await uciRevert(
-              ipAddress,
-              sysauth,
-              useHttps,
-              config: 'firewall',
-              context: mCtx,
-            );
+            await uciRevert(ipAddress, sysauth, useHttps, config: 'firewall');
             return false;
           }
 
@@ -6408,19 +7469,12 @@ exit 0
             object: 'uci',
             method: 'get',
             params: {'config': 'firewall'},
-            context: mCtx,
           );
           if (verifyRes is! List || verifyRes.length < 2 || verifyRes[0] != 0) {
             Logger.warning(
               'addFirewallPortForward verification failed: management RPC unreachable after apply',
             );
-            await uciRevert(
-              ipAddress,
-              sysauth,
-              useHttps,
-              config: 'firewall',
-              context: mCtx,
-            );
+            await uciRevert(ipAddress, sysauth, useHttps, config: 'firewall');
             return false;
           }
 
@@ -6431,13 +7485,7 @@ exit 0
               Logger.warning(
                 'addFirewallPortForward verification failed: section $addedSectionKey missing after apply',
               );
-              await uciRevert(
-                ipAddress,
-                sysauth,
-                useHttps,
-                config: 'firewall',
-                context: mCtx,
-              );
+              await uciRevert(ipAddress, sysauth, useHttps, config: 'firewall');
               return false;
             }
           }
@@ -6456,20 +7504,13 @@ exit 0
               object: 'rc',
               method: 'init',
               params: {'name': 'firewall', 'action': 'reload'},
-              context: mCtx,
             );
           } catch (_) {}
 
           return true;
         } catch (e, stack) {
           Logger.exception('addFirewallPortForward failed', e, stack);
-          await uciRevert(
-            ipAddress,
-            sysauth,
-            useHttps,
-            config: 'firewall',
-            context: mCtx,
-          );
+          await uciRevert(ipAddress, sysauth, useHttps, config: 'firewall');
           return false;
         }
       },
@@ -6482,7 +7523,6 @@ exit 0
     String sysauth,
     bool useHttps, {
     required FirewallPortForwarding portForward,
-    BuildContext? context,
   }) async {
     if (portForward.sectionKey.trim().isEmpty) return false;
     final routerId = '${useHttps ? "https" : "http"}://$ipAddress';
@@ -6490,7 +7530,6 @@ exit 0
       routerId: routerId,
       domain: 'firewall',
       action: () async {
-        final mCtx = mountedContext(context);
         try {
           final setRes = await callWithContext(
             ipAddress,
@@ -6503,7 +7542,6 @@ exit 0
               'section': portForward.sectionKey,
               'values': portForward.toUciValues(),
             },
-            context: mCtx,
           );
           if (setRes is List && setRes.isNotEmpty && setRes[0] != 0) {
             return false;
@@ -6518,13 +7556,7 @@ exit 0
             timeout: 30,
           );
           if (!applied) {
-            await uciRevert(
-              ipAddress,
-              sysauth,
-              useHttps,
-              config: 'firewall',
-              context: mCtx,
-            );
+            await uciRevert(ipAddress, sysauth, useHttps, config: 'firewall');
             return false;
           }
 
@@ -6536,19 +7568,12 @@ exit 0
             object: 'uci',
             method: 'get',
             params: {'config': 'firewall'},
-            context: mCtx,
           );
           if (verifyRes is! List || verifyRes.length < 2 || verifyRes[0] != 0) {
             Logger.warning(
               'updateFirewallPortForward verification failed: management RPC unreachable after apply',
             );
-            await uciRevert(
-              ipAddress,
-              sysauth,
-              useHttps,
-              config: 'firewall',
-              context: mCtx,
-            );
+            await uciRevert(ipAddress, sysauth, useHttps, config: 'firewall');
             return false;
           }
 
@@ -6562,13 +7587,7 @@ exit 0
             Logger.warning(
               'updateFirewallPortForward verification failed: section ${portForward.sectionKey} missing after update',
             );
-            await uciRevert(
-              ipAddress,
-              sysauth,
-              useHttps,
-              config: 'firewall',
-              context: mCtx,
-            );
+            await uciRevert(ipAddress, sysauth, useHttps, config: 'firewall');
             return false;
           }
           if (portForward.name.isNotEmpty &&
@@ -6576,13 +7595,7 @@ exit 0
             Logger.warning(
               'updateFirewallPortForward verification failed: section ${portForward.sectionKey} name mismatch',
             );
-            await uciRevert(
-              ipAddress,
-              sysauth,
-              useHttps,
-              config: 'firewall',
-              context: mCtx,
-            );
+            await uciRevert(ipAddress, sysauth, useHttps, config: 'firewall');
             return false;
           }
           if (portForward.target.isNotEmpty &&
@@ -6591,13 +7604,7 @@ exit 0
             Logger.warning(
               'updateFirewallPortForward verification failed: section ${portForward.sectionKey} target mismatch',
             );
-            await uciRevert(
-              ipAddress,
-              sysauth,
-              useHttps,
-              config: 'firewall',
-              context: mCtx,
-            );
+            await uciRevert(ipAddress, sysauth, useHttps, config: 'firewall');
             return false;
           }
 
@@ -6615,20 +7622,13 @@ exit 0
               object: 'rc',
               method: 'init',
               params: {'name': 'firewall', 'action': 'reload'},
-              context: mCtx,
             );
           } catch (_) {}
 
           return true;
         } catch (e, stack) {
           Logger.exception('updateFirewallPortForward failed', e, stack);
-          await uciRevert(
-            ipAddress,
-            sysauth,
-            useHttps,
-            config: 'firewall',
-            context: mCtx,
-          );
+          await uciRevert(ipAddress, sysauth, useHttps, config: 'firewall');
           return false;
         }
       },
@@ -6641,7 +7641,6 @@ exit 0
     String sysauth,
     bool useHttps, {
     required String sectionKey,
-    BuildContext? context,
   }) async {
     if (sectionKey.trim().isEmpty) return false;
     final routerId = '${useHttps ? "https" : "http"}://$ipAddress';
@@ -6649,7 +7648,6 @@ exit 0
       routerId: routerId,
       domain: 'firewall',
       action: () async {
-        final mCtx = mountedContext(context);
         try {
           final delRes = await callWithContext(
             ipAddress,
@@ -6658,7 +7656,6 @@ exit 0
             object: 'uci',
             method: 'delete',
             params: {'config': 'firewall', 'section': sectionKey},
-            context: mCtx,
           );
           if (delRes is List && delRes.isNotEmpty && delRes[0] != 0) {
             return false;
@@ -6673,13 +7670,7 @@ exit 0
             timeout: 30,
           );
           if (!applied) {
-            await uciRevert(
-              ipAddress,
-              sysauth,
-              useHttps,
-              config: 'firewall',
-              context: mCtx,
-            );
+            await uciRevert(ipAddress, sysauth, useHttps, config: 'firewall');
             return false;
           }
 
@@ -6691,19 +7682,12 @@ exit 0
             object: 'uci',
             method: 'get',
             params: {'config': 'firewall'},
-            context: mCtx,
           );
           if (verifyRes is! List || verifyRes.length < 2 || verifyRes[0] != 0) {
             Logger.warning(
               'deleteFirewallPortForward verification failed: management RPC unreachable after apply',
             );
-            await uciRevert(
-              ipAddress,
-              sysauth,
-              useHttps,
-              config: 'firewall',
-              context: mCtx,
-            );
+            await uciRevert(ipAddress, sysauth, useHttps, config: 'firewall');
             return false;
           }
 
@@ -6713,13 +7697,7 @@ exit 0
             Logger.warning(
               'deleteFirewallPortForward verification failed: section $sectionKey still present after deletion',
             );
-            await uciRevert(
-              ipAddress,
-              sysauth,
-              useHttps,
-              config: 'firewall',
-              context: mCtx,
-            );
+            await uciRevert(ipAddress, sysauth, useHttps, config: 'firewall');
             return false;
           }
 
@@ -6737,20 +7715,13 @@ exit 0
               object: 'rc',
               method: 'init',
               params: {'name': 'firewall', 'action': 'reload'},
-              context: mCtx,
             );
           } catch (_) {}
 
           return true;
         } catch (e, stack) {
           Logger.exception('deleteFirewallPortForward failed', e, stack);
-          await uciRevert(
-            ipAddress,
-            sysauth,
-            useHttps,
-            config: 'firewall',
-            context: mCtx,
-          );
+          await uciRevert(ipAddress, sysauth, useHttps, config: 'firewall');
           return false;
         }
       },
@@ -6763,20 +7734,17 @@ exit 0
     String sysauth,
     bool useHttps, {
     required FirewallCustomRule rule,
-    BuildContext? context,
   }) async {
     final routerId = '${useHttps ? "https" : "http"}://$ipAddress';
     return await RouterScopedOperationQueue.instance.runLocked(
       routerId: routerId,
       domain: 'firewall',
       action: () async {
-        final mCtx = mountedContext(context);
         try {
           final mgmtPorts = await discoverManagementPorts(
             ipAddress,
             sysauth,
             useHttps,
-            context: mCtx,
           );
           final isLockout = await SelfDeviceGuard.isManagementLockoutRisk(
             target: rule.target,
@@ -6784,10 +7752,14 @@ exit 0
             destZone: rule.destZone,
             srcMac: rule.srcMac,
             srcIp: rule.srcIp,
+            destIp: rule.destIp,
             destPort: rule.destPort,
             proto: rule.proto,
+            family: rule.family,
+            enabled: rule.enabled,
             managementPorts: mgmtPorts,
             routerId: routerId,
+            targetRouterIp: ipAddress,
           );
           if (isLockout) {
             Logger.warning(
@@ -6807,7 +7779,6 @@ exit 0
               'type': 'rule',
               'values': rule.toUciValues(),
             },
-            context: mCtx,
           );
           if (addRes is List && addRes.isNotEmpty && addRes[0] != 0) {
             return false;
@@ -6826,13 +7797,7 @@ exit 0
             timeout: 30,
           );
           if (!applied) {
-            await uciRevert(
-              ipAddress,
-              sysauth,
-              useHttps,
-              config: 'firewall',
-              context: mCtx,
-            );
+            await uciRevert(ipAddress, sysauth, useHttps, config: 'firewall');
             return false;
           }
 
@@ -6844,19 +7809,12 @@ exit 0
             object: 'uci',
             method: 'get',
             params: {'config': 'firewall'},
-            context: mCtx,
           );
           if (verifyRes is! List || verifyRes.length < 2 || verifyRes[0] != 0) {
             Logger.warning(
               'addFirewallCustomRule verification failed: management RPC unreachable after apply',
             );
-            await uciRevert(
-              ipAddress,
-              sysauth,
-              useHttps,
-              config: 'firewall',
-              context: mCtx,
-            );
+            await uciRevert(ipAddress, sysauth, useHttps, config: 'firewall');
             return false;
           }
 
@@ -6867,13 +7825,7 @@ exit 0
               Logger.warning(
                 'addFirewallCustomRule verification failed: section $addedSectionKey missing after apply',
               );
-              await uciRevert(
-                ipAddress,
-                sysauth,
-                useHttps,
-                config: 'firewall',
-                context: mCtx,
-              );
+              await uciRevert(ipAddress, sysauth, useHttps, config: 'firewall');
               return false;
             }
           }
@@ -6892,20 +7844,13 @@ exit 0
               object: 'rc',
               method: 'init',
               params: {'name': 'firewall', 'action': 'reload'},
-              context: mCtx,
             );
           } catch (_) {}
 
           return true;
         } catch (e, stack) {
           Logger.exception('addFirewallCustomRule failed', e, stack);
-          await uciRevert(
-            ipAddress,
-            sysauth,
-            useHttps,
-            config: 'firewall',
-            context: mCtx,
-          );
+          await uciRevert(ipAddress, sysauth, useHttps, config: 'firewall');
           return false;
         }
       },
@@ -6918,7 +7863,6 @@ exit 0
     String sysauth,
     bool useHttps, {
     required FirewallCustomRule rule,
-    BuildContext? context,
   }) async {
     if (rule.sectionKey.trim().isEmpty) return false;
     final routerId = '${useHttps ? "https" : "http"}://$ipAddress';
@@ -6926,13 +7870,11 @@ exit 0
       routerId: routerId,
       domain: 'firewall',
       action: () async {
-        final mCtx = mountedContext(context);
         try {
           final mgmtPorts = await discoverManagementPorts(
             ipAddress,
             sysauth,
             useHttps,
-            context: mCtx,
           );
           final isLockout = await SelfDeviceGuard.isManagementLockoutRisk(
             target: rule.target,
@@ -6940,10 +7882,14 @@ exit 0
             destZone: rule.destZone,
             srcMac: rule.srcMac,
             srcIp: rule.srcIp,
+            destIp: rule.destIp,
             destPort: rule.destPort,
             proto: rule.proto,
+            family: rule.family,
+            enabled: rule.enabled,
             managementPorts: mgmtPorts,
             routerId: routerId,
+            targetRouterIp: ipAddress,
           );
           if (isLockout) {
             Logger.warning(
@@ -6963,10 +7909,30 @@ exit 0
               'section': rule.sectionKey,
               'values': rule.toUciValues(),
             },
-            context: mCtx,
           );
           if (setRes is List && setRes.isNotEmpty && setRes[0] != 0) {
             return false;
+          }
+
+          if (rule.destZone.trim().isEmpty) {
+            try {
+              await callWithContext(
+                ipAddress,
+                sysauth,
+                useHttps,
+                object: 'uci',
+                method: 'delete',
+                params: {
+                  'config': 'firewall',
+                  'section': rule.sectionKey,
+                  'option': 'dest',
+                },
+              );
+            } catch (e) {
+              Logger.debug(
+                'uci.delete dest option during updateFirewallCustomRule: $e',
+              );
+            }
           }
 
           // Pass staged delta changes directly to uciApply with rollback protection
@@ -6978,13 +7944,7 @@ exit 0
             timeout: 30,
           );
           if (!applied) {
-            await uciRevert(
-              ipAddress,
-              sysauth,
-              useHttps,
-              config: 'firewall',
-              context: mCtx,
-            );
+            await uciRevert(ipAddress, sysauth, useHttps, config: 'firewall');
             return false;
           }
 
@@ -6996,19 +7956,12 @@ exit 0
             object: 'uci',
             method: 'get',
             params: {'config': 'firewall'},
-            context: mCtx,
           );
           if (verifyRes is! List || verifyRes.length < 2 || verifyRes[0] != 0) {
             Logger.warning(
               'updateFirewallCustomRule verification failed: management RPC unreachable after apply',
             );
-            await uciRevert(
-              ipAddress,
-              sysauth,
-              useHttps,
-              config: 'firewall',
-              context: mCtx,
-            );
+            await uciRevert(ipAddress, sysauth, useHttps, config: 'firewall');
             return false;
           }
 
@@ -7022,13 +7975,7 @@ exit 0
             Logger.warning(
               'updateFirewallCustomRule verification failed: section ${rule.sectionKey} missing after update',
             );
-            await uciRevert(
-              ipAddress,
-              sysauth,
-              useHttps,
-              config: 'firewall',
-              context: mCtx,
-            );
+            await uciRevert(ipAddress, sysauth, useHttps, config: 'firewall');
             return false;
           }
           if (rule.name.isNotEmpty &&
@@ -7036,13 +7983,7 @@ exit 0
             Logger.warning(
               'updateFirewallCustomRule verification failed: section ${rule.sectionKey} name mismatch',
             );
-            await uciRevert(
-              ipAddress,
-              sysauth,
-              useHttps,
-              config: 'firewall',
-              context: mCtx,
-            );
+            await uciRevert(ipAddress, sysauth, useHttps, config: 'firewall');
             return false;
           }
           if (rule.target.isNotEmpty &&
@@ -7051,13 +7992,7 @@ exit 0
             Logger.warning(
               'updateFirewallCustomRule verification failed: section ${rule.sectionKey} target mismatch',
             );
-            await uciRevert(
-              ipAddress,
-              sysauth,
-              useHttps,
-              config: 'firewall',
-              context: mCtx,
-            );
+            await uciRevert(ipAddress, sysauth, useHttps, config: 'firewall');
             return false;
           }
 
@@ -7075,20 +8010,13 @@ exit 0
               object: 'rc',
               method: 'init',
               params: {'name': 'firewall', 'action': 'reload'},
-              context: mCtx,
             );
           } catch (_) {}
 
           return true;
         } catch (e, stack) {
           Logger.exception('updateFirewallCustomRule failed', e, stack);
-          await uciRevert(
-            ipAddress,
-            sysauth,
-            useHttps,
-            config: 'firewall',
-            context: mCtx,
-          );
+          await uciRevert(ipAddress, sysauth, useHttps, config: 'firewall');
           return false;
         }
       },
@@ -7101,7 +8029,6 @@ exit 0
     String sysauth,
     bool useHttps, {
     required String sectionKey,
-    BuildContext? context,
   }) async {
     if (sectionKey.trim().isEmpty) return false;
     final routerId = '${useHttps ? "https" : "http"}://$ipAddress';
@@ -7109,7 +8036,6 @@ exit 0
       routerId: routerId,
       domain: 'firewall',
       action: () async {
-        final mCtx = mountedContext(context);
         try {
           final delRes = await callWithContext(
             ipAddress,
@@ -7118,7 +8044,6 @@ exit 0
             object: 'uci',
             method: 'delete',
             params: {'config': 'firewall', 'section': sectionKey},
-            context: mCtx,
           );
           if (delRes is List && delRes.isNotEmpty && delRes[0] != 0) {
             return false;
@@ -7133,13 +8058,7 @@ exit 0
             timeout: 30,
           );
           if (!applied) {
-            await uciRevert(
-              ipAddress,
-              sysauth,
-              useHttps,
-              config: 'firewall',
-              context: mCtx,
-            );
+            await uciRevert(ipAddress, sysauth, useHttps, config: 'firewall');
             return false;
           }
 
@@ -7151,19 +8070,12 @@ exit 0
             object: 'uci',
             method: 'get',
             params: {'config': 'firewall'},
-            context: mCtx,
           );
           if (verifyRes is! List || verifyRes.length < 2 || verifyRes[0] != 0) {
             Logger.warning(
               'deleteFirewallCustomRule verification failed: management RPC unreachable after apply',
             );
-            await uciRevert(
-              ipAddress,
-              sysauth,
-              useHttps,
-              config: 'firewall',
-              context: mCtx,
-            );
+            await uciRevert(ipAddress, sysauth, useHttps, config: 'firewall');
             return false;
           }
 
@@ -7173,13 +8085,7 @@ exit 0
             Logger.warning(
               'deleteFirewallCustomRule verification failed: section $sectionKey still present after deletion',
             );
-            await uciRevert(
-              ipAddress,
-              sysauth,
-              useHttps,
-              config: 'firewall',
-              context: mCtx,
-            );
+            await uciRevert(ipAddress, sysauth, useHttps, config: 'firewall');
             return false;
           }
 
@@ -7197,20 +8103,13 @@ exit 0
               object: 'rc',
               method: 'init',
               params: {'name': 'firewall', 'action': 'reload'},
-              context: mCtx,
             );
           } catch (_) {}
 
           return true;
         } catch (e, stack) {
           Logger.exception('deleteFirewallCustomRule failed', e, stack);
-          await uciRevert(
-            ipAddress,
-            sysauth,
-            useHttps,
-            config: 'firewall',
-            context: mCtx,
-          );
+          await uciRevert(ipAddress, sysauth, useHttps, config: 'firewall');
           return false;
         }
       },
@@ -7225,14 +8124,12 @@ exit 0
     required String targetSectionKey,
     required String siblingSectionKey,
     required List<String> expectedRuleOrder,
-    BuildContext? context,
   }) async {
     final routerId = '${useHttps ? "https" : "http"}://$ipAddress';
     return await RouterScopedOperationQueue.instance.runLocked(
       routerId: routerId,
       domain: 'firewall',
       action: () async {
-        final mCtx = mountedContext(context);
         try {
           // Step 3: Retrieve Fresh Authoritative UCI State & Slot Indices
           final getRes = await callWithContext(
@@ -7242,7 +8139,6 @@ exit 0
             object: 'uci',
             method: 'get',
             params: {'config': 'firewall'},
-            context: mCtx,
           );
           if (getRes is! List || getRes.length < 2 || getRes[0] != 0) {
             return false;
@@ -7331,7 +8227,6 @@ exit 0
             object: 'uci',
             method: 'order',
             params: {'config': 'firewall', 'sections': sNew},
-            context: mCtx,
           );
           if (orderRes is List && orderRes.isNotEmpty && orderRes[0] != 0) {
             return false;
@@ -7346,13 +8241,7 @@ exit 0
             timeout: 30,
           );
           if (!applied) {
-            await uciRevert(
-              ipAddress,
-              sysauth,
-              useHttps,
-              config: 'firewall',
-              context: mCtx,
-            );
+            await uciRevert(ipAddress, sysauth, useHttps, config: 'firewall');
             return false;
           }
 
@@ -7364,18 +8253,11 @@ exit 0
             object: 'uci',
             method: 'get',
             params: {'config': 'firewall'},
-            context: mCtx,
           );
           if (postGetRes is! List ||
               postGetRes.length < 2 ||
               postGetRes[0] != 0) {
-            await uciRevert(
-              ipAddress,
-              sysauth,
-              useHttps,
-              config: 'firewall',
-              context: mCtx,
-            );
+            await uciRevert(ipAddress, sysauth, useHttps, config: 'firewall');
             return false;
           }
 
@@ -7411,13 +8293,7 @@ exit 0
           // 1) Total count unchanged
           if (postSectionsList.length != sectionsList.length) {
             Logger.warning('reorder verification failed: length mismatch');
-            await uciRevert(
-              ipAddress,
-              sysauth,
-              useHttps,
-              config: 'firewall',
-              context: mCtx,
-            );
+            await uciRevert(ipAddress, sysauth, useHttps, config: 'firewall');
             return false;
           }
 
@@ -7434,7 +8310,6 @@ exit 0
                   sysauth,
                   useHttps,
                   config: 'firewall',
-                  context: mCtx,
                 );
                 return false;
               }
@@ -7452,13 +8327,7 @@ exit 0
             Logger.warning(
               'reorder verification failed: rule slot indices shifted',
             );
-            await uciRevert(
-              ipAddress,
-              sysauth,
-              useHttps,
-              config: 'firewall',
-              context: mCtx,
-            );
+            await uciRevert(ipAddress, sysauth, useHttps, config: 'firewall');
             return false;
           }
 
@@ -7475,7 +8344,6 @@ exit 0
                   sysauth,
                   useHttps,
                   config: 'firewall',
-                  context: mCtx,
                 );
                 return false;
               }
@@ -7488,13 +8356,7 @@ exit 0
             Logger.warning(
               'reorder verification failed: target/sibling not properly exchanged',
             );
-            await uciRevert(
-              ipAddress,
-              sysauth,
-              useHttps,
-              config: 'firewall',
-              context: mCtx,
-            );
+            await uciRevert(ipAddress, sysauth, useHttps, config: 'firewall');
             return false;
           }
 
@@ -7513,20 +8375,13 @@ exit 0
               object: 'rc',
               method: 'init',
               params: {'name': 'firewall', 'action': 'reload'},
-              context: mCtx,
             );
           } catch (_) {}
 
           return true;
         } catch (e, stack) {
           Logger.exception('reorderFirewallCustomRules failed', e, stack);
-          await uciRevert(
-            ipAddress,
-            sysauth,
-            useHttps,
-            config: 'firewall',
-            context: mCtx,
-          );
+          await uciRevert(ipAddress, sysauth, useHttps, config: 'firewall');
           return false;
         }
       },
@@ -7570,28 +8425,33 @@ exit 0
     if (spec == null) return;
     final list = spec is List ? spec : [spec];
     for (final item in list) {
-      final str = item.toString().trim();
-      if (str.isEmpty) continue;
-      if (str.contains(']:')) {
-        // Bracketed IPv6 address with port, e.g. '[::]:80' or '[2001:db8::1]:8443'
-        final colonIdx = str.lastIndexOf(']:');
-        final portStr = str.substring(colonIdx + 2);
-        final p = int.tryParse(portStr);
-        if (p != null && p >= 1 && p <= 65535) out.add(p);
-      } else if (str.contains(':')) {
-        // Single colon indicates IPv4:port or host:port, e.g. '0.0.0.0:80' or '192.168.1.1:2222'.
-        // Multiple colons without brackets indicates an IPv6 address without port (e.g. '2001:db8::1').
-        final colonCount = ':'.allMatches(str).length;
-        if (colonCount == 1) {
-          final lastColon = str.lastIndexOf(':');
-          final portStr = str.substring(lastColon + 1);
+      final raw = item.toString().trim();
+      if (raw.isEmpty) continue;
+      // Split whitespace so both multi-port strings ("80 8080") and nginx
+      // flags ("443 ssl", "[::]:8443 ssl default_server") parse cleanly.
+      for (final str in raw.split(RegExp(r'\s+'))) {
+        if (str.isEmpty) continue;
+        if (str.contains(']:')) {
+          // Bracketed IPv6 address with port, e.g. '[::]:80' or '[2001:db8::1]:8443'
+          final colonIdx = str.lastIndexOf(']:');
+          final portStr = str.substring(colonIdx + 2);
           final p = int.tryParse(portStr);
           if (p != null && p >= 1 && p <= 65535) out.add(p);
+        } else if (str.contains(':')) {
+          // Single colon indicates IPv4:port or host:port, e.g. '0.0.0.0:80' or '192.168.1.1:2222'.
+          // Multiple colons without brackets indicates an IPv6 address without port (e.g. '2001:db8::1').
+          final colonCount = ':'.allMatches(str).length;
+          if (colonCount == 1) {
+            final lastColon = str.lastIndexOf(':');
+            final portStr = str.substring(lastColon + 1);
+            final p = int.tryParse(portStr);
+            if (p != null && p >= 1 && p <= 65535) out.add(p);
+          }
+        } else {
+          // Raw integer port string, e.g. '80', '22', '8443'
+          final p = int.tryParse(str);
+          if (p != null && p >= 1 && p <= 65535) out.add(p);
         }
-      } else {
-        // Raw integer port string, e.g. '80', '22', '8443'
-        final p = int.tryParse(str);
-        if (p != null && p >= 1 && p <= 65535) out.add(p);
       }
     }
   }
@@ -7603,9 +8463,8 @@ exit 0
   Future<Set<int>> discoverManagementPorts(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     final routerId = '${useHttps ? "https" : "http"}://$ipAddress';
     final ports = <int>{22, 80, 443};
 
@@ -7617,8 +8476,6 @@ exit 0
       }
     } catch (_) {}
 
-    final mCtx = mountedContext(context);
-
     // 2. Discover uhttpd HTTP/HTTPS listening ports
     try {
       final uhttpdRes = await callWithContext(
@@ -7628,7 +8485,6 @@ exit 0
         object: 'uci',
         method: 'get',
         params: {'config': 'uhttpd'},
-        context: mCtx,
       );
       if (uhttpdRes is List && uhttpdRes.length > 1 && uhttpdRes[0] == 0) {
         final rawData = uhttpdRes[1];
@@ -7646,7 +8502,37 @@ exit 0
       }
     } catch (_) {}
 
-    // 3. Discover dropbear SSH listening ports
+    // 3. Discover nginx HTTP/HTTPS listening ports (used by GL.iNet and custom images)
+    try {
+      final nginxRes = await callWithContext(
+        ipAddress,
+        sysauth,
+        useHttps,
+        object: 'uci',
+        method: 'get',
+        params: {'config': 'nginx'},
+      );
+      if (nginxRes is List && nginxRes.length > 1 && nginxRes[0] == 0) {
+        final rawData = nginxRes[1];
+        final Map? values = (rawData is Map && rawData['values'] is Map)
+            ? rawData['values'] as Map
+            : (rawData is Map ? rawData : null);
+        if (values != null) {
+          for (final sec in values.values) {
+            if (sec is Map) {
+              _extractPortsFromUciSpec(sec['listen'], ports);
+              _extractPortsFromUciSpec(sec['listen_http'], ports);
+              _extractPortsFromUciSpec(sec['listen_https'], ports);
+              _extractPortsFromUciSpec(sec['listen_port'], ports);
+              _extractPortsFromUciSpec(sec['ssl_port'], ports);
+              _extractPortsFromUciSpec(sec['port'], ports);
+            }
+          }
+        }
+      }
+    } catch (_) {}
+
+    // 4. Discover dropbear SSH listening ports
     try {
       final dropbearRes = await callWithContext(
         ipAddress,
@@ -7655,7 +8541,6 @@ exit 0
         object: 'uci',
         method: 'get',
         params: {'config': 'dropbear'},
-        context: mCtx,
       );
       if (dropbearRes is List &&
           dropbearRes.length > 1 &&
@@ -7686,7 +8571,6 @@ exit 0
     bool useHttps, {
     required NetworkAccessPolicy policy,
     required RouterCapabilities capabilities,
-    BuildContext? context,
   }) async {
     if (!capabilities.hasUciWriteAccess) {
       Logger.warning(
@@ -7695,8 +8579,13 @@ exit 0
       return false;
     }
 
+    final routerId = '${useHttps ? "https" : "http"}://$ipAddress';
     if (policy.isEffectivelyBlocked) {
-      final isSelf = await SelfDeviceGuard.isSelfDevice(policy.targetMac);
+      final isSelf = await SelfDeviceGuard.isSelfDevice(
+        policy.targetMac,
+        null,
+        routerId,
+      );
       if (isSelf) {
         Logger.warning(
           'SelfDeviceGuard aborted: cannot block managing device (${policy.targetMac})',
@@ -7705,12 +8594,10 @@ exit 0
       }
     }
 
-    final routerId = '${useHttps ? "https" : "http"}://$ipAddress';
     return await RouterScopedOperationQueue.instance.runLocked(
       routerId: routerId,
       domain: 'firewall',
       action: () async {
-        final mCtx = mountedContext(context);
         try {
           final getRes = await callWithContext(
             ipAddress,
@@ -7719,7 +8606,6 @@ exit 0
             object: 'uci',
             method: 'get',
             params: {'config': 'firewall'},
-            context: mCtx,
           );
 
           if (getRes is! List || getRes.length < 2 || getRes[0] != 0) {
@@ -7755,7 +8641,6 @@ exit 0
                     'type': 'rule',
                     'values': mutation.values,
                   },
-                  context: mCtx,
                 );
                 break;
               case UciMutationType.set:
@@ -7771,7 +8656,6 @@ exit 0
                       'section': mutation.sectionKey!,
                       'values': mutation.values,
                     },
-                    context: mCtx,
                   );
                 }
                 break;
@@ -7787,7 +8671,6 @@ exit 0
                       'config': 'firewall',
                       'section': mutation.sectionKey!,
                     },
-                    context: mCtx,
                   );
                 }
                 break;
@@ -7805,13 +8688,7 @@ exit 0
             timeout: 30,
           );
           if (!applied) {
-            await uciRevert(
-              ipAddress,
-              sysauth,
-              useHttps,
-              config: 'firewall',
-              context: mCtx,
-            );
+            await uciRevert(ipAddress, sysauth, useHttps, config: 'firewall');
             return false;
           }
 
@@ -7823,19 +8700,12 @@ exit 0
             object: 'uci',
             method: 'get',
             params: {'config': 'firewall'},
-            context: mCtx,
           );
           if (verifyRes is! List || verifyRes.length < 2 || verifyRes[0] != 0) {
             Logger.warning(
               'applyPerDeviceNetworkAccessPolicy verification failed: management RPC unreachable after apply',
             );
-            await uciRevert(
-              ipAddress,
-              sysauth,
-              useHttps,
-              config: 'firewall',
-              context: mCtx,
-            );
+            await uciRevert(ipAddress, sysauth, useHttps, config: 'firewall');
             return false;
           }
 
@@ -7853,7 +8723,6 @@ exit 0
                   sysauth,
                   useHttps,
                   config: 'firewall',
-                  context: mCtx,
                 );
                 return false;
               }
@@ -7872,26 +8741,14 @@ exit 0
             Logger.warning(
               'applyPerDeviceNetworkAccessPolicy verification failed: block not active after apply',
             );
-            await uciRevert(
-              ipAddress,
-              sysauth,
-              useHttps,
-              config: 'firewall',
-              context: mCtx,
-            );
+            await uciRevert(ipAddress, sysauth, useHttps, config: 'firewall');
             return false;
           } else if (!policy.isEffectivelyBlocked &&
               recognized.hasActiveBlock) {
             Logger.warning(
               'applyPerDeviceNetworkAccessPolicy verification failed: block still active after unblock apply',
             );
-            await uciRevert(
-              ipAddress,
-              sysauth,
-              useHttps,
-              config: 'firewall',
-              context: mCtx,
-            );
+            await uciRevert(ipAddress, sysauth, useHttps, config: 'firewall');
             return false;
           }
 
@@ -7911,7 +8768,6 @@ exit 0
               object: 'rc',
               method: 'init',
               params: {'name': 'firewall', 'action': 'reload'},
-              context: mCtx,
             );
           } catch (_) {}
 
@@ -7922,13 +8778,7 @@ exit 0
             e,
             stack,
           );
-          await uciRevert(
-            ipAddress,
-            sysauth,
-            useHttps,
-            config: 'firewall',
-            context: mCtx,
-          );
+          await uciRevert(ipAddress, sysauth, useHttps, config: 'firewall');
           return false;
         }
       },
@@ -7942,7 +8792,6 @@ exit 0
     bool useHttps, {
     required List<ClientSpeedLimit> limits,
     required RouterCapabilities capabilities,
-    BuildContext? context,
   }) async {
     final result = await applyClientSpeedLimitsDetailed(
       ipAddress,
@@ -7950,7 +8799,6 @@ exit 0
       useHttps,
       limits: limits,
       capabilities: capabilities,
-      context: context,
     );
     return result.isSuccess;
   }
@@ -7962,7 +8810,6 @@ exit 0
     bool useHttps, {
     required List<ClientSpeedLimit> limits,
     required RouterCapabilities capabilities,
-    BuildContext? context,
   }) async {
     final routerId = '${useHttps ? "https" : "http"}://$ipAddress';
     return await RouterScopedOperationQueue.instance.runLocked<
@@ -7971,7 +8818,6 @@ exit 0
       routerId: routerId,
       domain: 'qos',
       action: () async {
-        final mCtx = mountedContext(context);
         try {
           final activeLimits = limits
               .where((l) => l.isEffectivelyRestricted)
@@ -7994,7 +8840,6 @@ exit 0
               'path': ClientSpeedLimitTranslator.scriptPath,
               'data': qosScript,
             },
-            context: mCtx,
           );
 
           bool isPermDenied(dynamic res) =>
@@ -8018,7 +8863,6 @@ exit 0
                   '-c',
                   "cat << 'EOF' > ${ClientSpeedLimitTranslator.scriptPath}\n$qosScript\nEOF",
                 ]),
-                context: mCtx,
               );
               writeOk = execSucceeded(shRes);
               sawShPermDenied = isPermDenied(shRes);
@@ -8042,7 +8886,6 @@ exit 0
                   '-c',
                   "cat << 'EOF' > ${ClientSpeedLimitTranslator.scriptPath}\n$qosScript\nEOF",
                 ]),
-                context: mCtx,
               );
               writeOk = execSucceeded(shRes2);
               sawShPermDenied = isPermDenied(shRes2);
@@ -8080,7 +8923,6 @@ exit 0
               'path': ClientSpeedLimitTranslator.initServicePath,
               'data': initScript,
             },
-            context: mCtx,
           );
           if (!execSucceeded(initWriteRes)) {
             final fallback = await callWithContext(
@@ -8093,7 +8935,6 @@ exit 0
                 '-c',
                 "cat << 'EOF' > ${ClientSpeedLimitTranslator.initServicePath}\n$initScript\nEOF",
               ]),
-              context: mCtx,
             );
             if (!execSucceeded(fallback)) {
               final fallback2 = await callWithContext(
@@ -8106,7 +8947,6 @@ exit 0
                   '-c',
                   "cat << 'EOF' > ${ClientSpeedLimitTranslator.initServicePath}\n$initScript\nEOF",
                 ]),
-                context: mCtx,
               );
               // Init service write failure is non-fatal (boot persistence only)
               if (!execSucceeded(fallback2)) {
@@ -8145,7 +8985,6 @@ exit 0
                 object: 'file',
                 method: 'exec',
                 params: fileExecParams('/bin/sh', ['-c', actionCmd]),
-                context: mCtx,
               );
               if (res == null ||
                   (res is List &&
@@ -8168,7 +9007,6 @@ exit 0
                 object: 'file',
                 method: 'exec',
                 params: fileExecArgs('/bin/sh', ['-c', actionCmd]),
-                context: mCtx,
               );
             }
             return res;
@@ -8218,10 +9056,8 @@ exit 0
     String ipAddress,
     String sysauth,
     bool useHttps,
-    String script, {
-    BuildContext? context,
-  }) async {
-    final mCtx = mountedContext(context);
+    String script,
+  ) async {
     dynamic res;
     bool tryFallback = false;
     try {
@@ -8232,7 +9068,6 @@ exit 0
         object: 'file',
         method: 'exec',
         params: fileExecParams('/bin/sh', ['-c', script]),
-        context: mCtx,
       );
       if (res == null ||
           (res is List && res.isNotEmpty && res[0] != 0 && res[0] != 6)) {
@@ -8254,7 +9089,6 @@ exit 0
           object: 'file',
           method: 'exec',
           params: fileExecArgs('/bin/sh', ['-c', script]),
-          context: mCtx,
         );
       } catch (_) {
         return null;
@@ -8280,11 +9114,8 @@ exit 0
   checkBandwidthThrottlingPrerequisites(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
-    final mCtx = mountedContext(context);
-
+    bool useHttps,
+  ) async {
     // Shell probe script: outputs key=value lines for each binary/module
     const probeScript = r'''
 KVER=$(uname -r 2>/dev/null)
@@ -8312,13 +9143,8 @@ if has_mod cls_u32; then echo "U32=1"; else echo "U32=0"; fi
 if has_mod act_police; then echo "POLICE=1"; else echo "POLICE=0"; fi
 ''';
 
-    Future<dynamic> runProbeExec() => _runShellProbeWithFallback(
-      ipAddress,
-      sysauth,
-      useHttps,
-      probeScript,
-      context: mCtx,
-    );
+    Future<dynamic> runProbeExec() =>
+        _runShellProbeWithFallback(ipAddress, sysauth, useHttps, probeScript);
 
     (bool, bool) parseFlowOffload(dynamic fwRes) {
       bool softwareOffload = false;
@@ -8356,7 +9182,6 @@ if has_mod act_police; then echo "POLICE=1"; else echo "POLICE=0"; fi
       String ip,
       String sid,
       bool https,
-      BuildContext? ctx,
     ) async {
       // Fallback using standard stock LuCI file.list / file.stat ACLs
       final listRes = await Future.wait([
@@ -8367,7 +9192,6 @@ if has_mod act_police; then echo "POLICE=1"; else echo "POLICE=0"; fi
           object: 'file',
           method: 'list',
           params: {'path': '/sbin'},
-          context: ctx,
         ).catchError((_) => null),
         callWithContext(
           ip,
@@ -8376,7 +9200,6 @@ if has_mod act_police; then echo "POLICE=1"; else echo "POLICE=0"; fi
           object: 'file',
           method: 'list',
           params: {'path': '/usr/sbin'},
-          context: ctx,
         ).catchError((_) => null),
       ]);
 
@@ -8420,7 +9243,6 @@ if has_mod act_police; then echo "POLICE=1"; else echo "POLICE=0"; fi
             object: 'file',
             method: 'stat',
             params: {'path': '/usr/sbin/tc'},
-            context: ctx,
           ).catchError((_) => null),
           callWithContext(
             ip,
@@ -8429,7 +9251,6 @@ if has_mod act_police; then echo "POLICE=1"; else echo "POLICE=0"; fi
             object: 'file',
             method: 'stat',
             params: {'path': '/sbin/tc'},
-            context: ctx,
           ).catchError((_) => null),
           callWithContext(
             ip,
@@ -8438,7 +9259,6 @@ if has_mod act_police; then echo "POLICE=1"; else echo "POLICE=0"; fi
             object: 'file',
             method: 'stat',
             params: {'path': '/usr/sbin/nft'},
-            context: ctx,
           ).catchError((_) => null),
         ]);
         final tcUsr = isRealTcStat(statRes[0]);
@@ -8464,7 +9284,6 @@ if has_mod act_police; then echo "POLICE=1"; else echo "POLICE=0"; fi
             object: 'file',
             method: 'stat',
             params: {'path': '/usr/sbin/tc'},
-            context: ctx,
           ).catchError((_) => null),
           callWithContext(
             ip,
@@ -8473,7 +9292,6 @@ if has_mod act_police; then echo "POLICE=1"; else echo "POLICE=0"; fi
             object: 'file',
             method: 'stat',
             params: {'path': '/sbin/tc'},
-            context: ctx,
           ).catchError((_) => null),
         ]);
         tcVerified = isRealTcStat(tcStats[0]) || isRealTcStat(tcStats[1]);
@@ -8485,12 +9303,7 @@ if has_mod act_police; then echo "POLICE=1"; else echo "POLICE=0"; fi
       dynamic fwRes,
     ) async {
       try {
-        final binFuture = extractBinaryFlags(
-          ipAddress,
-          sysauth,
-          useHttps,
-          mCtx,
-        );
+        final binFuture = extractBinaryFlags(ipAddress, sysauth, useHttps);
         final boardFuture = callWithContext(
           ipAddress,
           sysauth,
@@ -8498,7 +9311,6 @@ if has_mod act_police; then echo "POLICE=1"; else echo "POLICE=0"; fi
           object: 'system',
           method: 'board',
           params: {},
-          context: mCtx,
         ).catchError((_) => null);
         final sysModFuture = callWithContext(
           ipAddress,
@@ -8507,7 +9319,6 @@ if has_mod act_police; then echo "POLICE=1"; else echo "POLICE=0"; fi
           object: 'file',
           method: 'list',
           params: {'path': '/sys/module'},
-          context: mCtx,
         ).catchError((_) => null);
 
         final results = await Future.wait([
@@ -8550,7 +9361,6 @@ if has_mod act_police; then echo "POLICE=1"; else echo "POLICE=0"; fi
             object: 'file',
             method: 'list',
             params: {'path': '/lib/modules/$kernelVer'},
-            context: mCtx,
           ).catchError((_) => null);
           if (modListRes is List &&
               modListRes.length > 1 &&
@@ -8563,8 +9373,9 @@ if has_mod act_police; then echo "POLICE=1"; else echo "POLICE=0"; fi
                     (item is Map ? item['name']?.toString() : null) ?? '';
                 if (name.startsWith('sch_htb.ko')) modNames.add('sch_htb');
                 if (name.startsWith('cls_u32.ko')) modNames.add('cls_u32');
-                if (name.startsWith('act_police.ko'))
+                if (name.startsWith('act_police.ko')) {
                   modNames.add('act_police');
+                }
               }
             }
           }
@@ -8586,7 +9397,6 @@ if has_mod act_police; then echo "POLICE=1"; else echo "POLICE=0"; fi
             params: fileExecParams('/usr/libexec/package-manager-call', [
               'list-installed',
             ]),
-            context: mCtx,
           ).catchError((_) => null);
           if (pmcRes is List &&
               pmcRes.length > 1 &&
@@ -8629,7 +9439,6 @@ if has_mod act_police; then echo "POLICE=1"; else echo "POLICE=0"; fi
           object: 'uci',
           method: 'get',
           params: {'config': 'firewall'},
-          context: mCtx,
         ).catchError((_) => null),
       ]);
 
@@ -8701,11 +9510,8 @@ if has_mod act_police; then echo "POLICE=1"; else echo "POLICE=0"; fi
   Future<FlowOffloadingRuntimeProbe> probeFlowOffloadingRuntime(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
-    final mCtx = mountedContext(context);
-
+    bool useHttps,
+  ) async {
     const probeScript = r'''
 KVER=$(uname -r 2>/dev/null)
 if [ -d /sys/kernel/debug/ppe0 ] || [ -d /sys/kernel/debug/ppe1 ]; then echo "PPE=1"; else echo "PPE=0"; fi
@@ -8760,15 +9566,8 @@ echo "PPE_BND=$BND"
           object: 'luci',
           method: 'getFeatures',
           params: {},
-          context: mCtx,
         ).catchError((_) => null),
-        _runShellProbeWithFallback(
-          ipAddress,
-          sysauth,
-          useHttps,
-          probeScript,
-          context: mCtx,
-        ),
+        _runShellProbeWithFallback(ipAddress, sysauth, useHttps, probeScript),
       ]);
 
       final luciOffloading = parseLuciOffloading(results[0]);
@@ -8828,7 +9627,6 @@ echo "PPE_BND=$BND"
           object: 'file',
           method: 'stat',
           params: {'path': '/sys/kernel/debug/ppe0'},
-          context: mCtx,
         ).catchError((_) => null),
         callWithContext(
           ipAddress,
@@ -8837,7 +9635,6 @@ echo "PPE_BND=$BND"
           object: 'file',
           method: 'read',
           params: {'path': '/sys/module/mt7915e/parameters/wed_enable'},
-          context: mCtx,
         ).catchError((_) => null),
         callWithContext(
           ipAddress,
@@ -8846,7 +9643,6 @@ echo "PPE_BND=$BND"
           object: 'file',
           method: 'stat',
           params: {'path': '/etc/modules.d/nf-flow'},
-          context: mCtx,
         ).catchError((_) => null),
       ]);
 
@@ -8900,10 +9696,14 @@ echo "PPE_BND=$BND"
     required String macAddress,
     String? iface,
     int banTimeSeconds = 300,
-    BuildContext? context,
   }) async {
+    final routerId = '${useHttps ? "https" : "http"}://$ipAddress';
     // 1. Guard against banning managing device
-    final isSelf = await SelfDeviceGuard.isSelfDevice(macAddress);
+    final isSelf = await SelfDeviceGuard.isSelfDevice(
+      macAddress,
+      null,
+      routerId,
+    );
     if (isSelf) {
       Logger.warning(
         'SelfDeviceGuard aborted: cannot ban managing device ($macAddress)',
@@ -8919,7 +9719,6 @@ echo "PPE_BND=$BND"
       macAddress: macAddress,
       iface: iface,
       banTimeSeconds: banTimeSeconds,
-      context: context,
     );
 
     // 3. Enforce firewall block on the aggregated rule (for wired & network-level packet drop)
@@ -8928,7 +9727,6 @@ echo "PPE_BND=$BND"
       sysauth: sysauth,
       useHttps: useHttps,
       macAddress: macAddress,
-      context: context,
     );
 
     final results = await Future.wait([wifiFuture, fwFuture]);
@@ -8941,10 +9739,12 @@ echo "PPE_BND=$BND"
     String sysauth,
     bool useHttps, {
     required String macAddress,
-    BuildContext? context,
   }) async {
-    final macUpper = macAddress.toUpperCase().replaceAll('-', ':');
-    final macLower = macAddress.toLowerCase();
+    final macUpper = _normalizeValidMac(macAddress);
+    if (macUpper == null) return false;
+    final macLower = macUpper.toLowerCase();
+    final safeMacU = shellSingleQuote(macUpper);
+    final safeMacL = shellSingleQuote(macLower);
     bool ubusSuccess = false;
 
     // 1. Native ubus call to hostapd.* del_client with ban_time: 0 to immediately lift temporary ban
@@ -8954,7 +9754,6 @@ echo "PPE_BND=$BND"
         sysauth,
         useHttps,
         pattern: 'hostapd.*',
-        context: mountedContext(context),
       );
       for (final obj in hostapdObjects) {
         if (obj.startsWith('hostapd.')) {
@@ -8971,7 +9770,6 @@ echo "PPE_BND=$BND"
                 'deauth': false,
                 'ban_time': 0,
               },
-              context: mountedContext(context),
             );
             if (res is List && res.isNotEmpty && res[0] == 0) {
               ubusSuccess = true;
@@ -8986,8 +9784,8 @@ echo "PPE_BND=$BND"
     // 2. Non-blocking background script to remove hostapd_cli deny_acl and live firewall drop rules
     final unbanScript =
         '''
-MAC_U="$macUpper"
-MAC_L="$macLower"
+MAC_U=$safeMacU
+MAC_L=$safeMacL
 
 (
   for s in /var/run/hostapd/* /var/run/hostapd-*/*; do
@@ -9022,7 +9820,6 @@ exit 0
         object: 'file',
         method: 'exec',
         params: fileExecParams('/bin/sh', ['-c', unbanScript]),
-        context: mountedContext(context),
       );
     } catch (e) {
       Logger.warning('unbanWirelessClient script error: $e');
@@ -9035,14 +9832,12 @@ exit 0
         sysauth: sysauth,
         useHttps: useHttps,
         macAddress: macAddress,
-        context: context,
       ),
       _removeWirelessMacFilter(
         ipAddress: ipAddress,
         sysauth: sysauth,
         useHttps: useHttps,
         macAddress: macAddress,
-        context: context,
       ),
     ]);
 
@@ -9056,9 +9851,8 @@ exit 0
   fetchRestrictedAndBannedClientsLive(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     try {
       const script = '''
 DENY_MACS=""
@@ -9100,7 +9894,6 @@ echo "\$PAUSE_FW_UCI \$NFT_MACS \$IPT_MACS" | tr ' ' '\\n' | grep -vE "^00:00:00
             'command': '/bin/sh',
             'params': ['-c', script],
           },
-          context: mountedContext(context),
         );
       } catch (_) {}
 
@@ -9162,7 +9955,6 @@ echo "\$PAUSE_FW_UCI \$NFT_MACS \$IPT_MACS" | tr ' ' '\\n' | grep -vE "^00:00:00
             object: 'uci',
             method: 'get',
             params: {'config': 'wireless'},
-            context: mountedContext(context),
           );
           if (uciWire is List && uciWire.length > 1 && uciWire[0] == 0) {
             final values =
@@ -9215,7 +10007,6 @@ echo "\$PAUSE_FW_UCI \$NFT_MACS \$IPT_MACS" | tr ' ' '\\n' | grep -vE "^00:00:00
             object: 'uci',
             method: 'get',
             params: {'config': 'firewall'},
-            context: mountedContext(context),
           );
           if (uciFw is List && uciFw.length > 1 && uciFw[0] == 0) {
             final values =
@@ -9335,36 +10126,59 @@ echo "\$PAUSE_FW_UCI \$NFT_MACS \$IPT_MACS" | tr ' ' '\\n' | grep -vE "^00:00:00
     String? targetIp6,
     String? duid,
     String? leaseTime,
-    BuildContext? context,
   }) async {
     try {
-      final macUpper = macAddress.toUpperCase().replaceAll('-', ':');
+      final macUpper = _normalizeValidMac(macAddress);
       final cleanTargetIp = targetIp.trim();
+      final validTargetIp4 =
+          cleanTargetIp.isNotEmpty &&
+              cleanTargetIp != 'N/A' &&
+              _isValidIpLiteral(cleanTargetIp)
+          ? cleanTargetIp
+          : null;
+      final cleanTargetIp6 = targetIp6?.trim() ?? '';
+      final validTargetIp6 =
+          cleanTargetIp6.isNotEmpty &&
+              cleanTargetIp6 != 'N/A' &&
+              _isValidIpv6Literal(cleanTargetIp6)
+          ? cleanTargetIp6
+          : null;
+      final cleanDuid = duid?.trim().toUpperCase() ?? '';
+      final validDuid =
+          cleanDuid.isNotEmpty &&
+              cleanDuid != 'N/A' &&
+              _strictDuidRegex.hasMatch(cleanDuid)
+          ? cleanDuid
+          : null;
       final sanitizedLt = _sanitizeOpenWrtLeaseTime(leaseTime);
 
       final values = <String, String>{'name': hostname.trim()};
 
-      if (macUpper.isNotEmpty &&
-          macUpper != 'N/A' &&
-          !macUpper.startsWith('DUID:')) {
+      if (macUpper != null &&
+          !macAddress.trim().toUpperCase().startsWith('DUID:')) {
         values['mac'] = macUpper;
       }
-      if (cleanTargetIp.isNotEmpty && cleanTargetIp != 'N/A') {
-        values['ip'] = cleanTargetIp;
+      if (validTargetIp4 != null) {
+        values['ip'] = validTargetIp4;
       }
-      if (targetIp6 != null &&
-          targetIp6.trim().isNotEmpty &&
-          targetIp6.trim() != 'N/A') {
-        values['ip6addr'] = targetIp6.trim();
+      if (validTargetIp6 != null) {
+        values['ip6addr'] = validTargetIp6;
       }
-      if (duid != null && duid.trim().isNotEmpty && duid.trim() != 'N/A') {
-        values['duid'] = duid.trim().toUpperCase();
+      if (validDuid != null) {
+        values['duid'] = validDuid;
+      }
+      if (values.length <= 1) {
+        Logger.warning(
+          'addStaticLease aborted: no valid MAC, IP, IPv6, or DUID supplied',
+        );
+        return false;
       }
       if (sanitizedLt != null && sanitizedLt.isNotEmpty) {
         values['leasetime'] = sanitizedLt;
       }
 
-      // 1. Find all existing host sections matching MAC or IP to prevent duplicate dhcp-host entries
+      // 1. Find all existing host sections matching MAC, IP, IPv6, or DUID
+      // to prevent duplicate dhcp-host entries
       final matchingSections = <String>[];
       try {
         final getRes = await callWithContext(
@@ -9374,7 +10188,6 @@ echo "\$PAUSE_FW_UCI \$NFT_MACS \$IPT_MACS" | tr ' ' '\\n' | grep -vE "^00:00:00
           object: 'uci',
           method: 'get',
           params: {'config': 'dhcp'},
-          context: mountedContext(context),
         );
         if (getRes is List && getRes.length > 1 && getRes[0] == 0) {
           final uciData = getRes[1];
@@ -9385,17 +10198,30 @@ echo "\$PAUSE_FW_UCI \$NFT_MACS \$IPT_MACS" | tr ' ' '\\n' | grep -vE "^00:00:00
             if (val is Map && val['.type'] == 'host') {
               final macVal = val['mac'];
               final ipVal = val['ip']?.toString().trim();
+              final ip6Val = val['ip6addr']?.toString().trim();
+              final duidVal = val['duid']?.toString().trim().toUpperCase();
               bool isMatch = false;
 
-              if (ipVal == cleanTargetIp) {
+              if (validTargetIp4 != null && ipVal == validTargetIp4) {
                 isMatch = true;
-              } else if (macVal is String &&
-                  macVal.toUpperCase().replaceAll('-', ':') == macUpper) {
+              } else if (validTargetIp6 != null &&
+                  ip6Val != null &&
+                  ip6Val.toLowerCase() == validTargetIp6.toLowerCase()) {
                 isMatch = true;
-              } else if (macVal is List) {
+              } else if (validDuid != null &&
+                  duidVal != null &&
+                  duidVal == validDuid) {
+                isMatch = true;
+              } else if (macUpper != null && macVal is String) {
+                for (final part in macVal.split(RegExp(r'\s+'))) {
+                  if (_normalizeValidMac(part) == macUpper) {
+                    isMatch = true;
+                    break;
+                  }
+                }
+              } else if (macUpper != null && macVal is List) {
                 for (final item in macVal) {
-                  if (item.toString().toUpperCase().replaceAll('-', ':') ==
-                      macUpper) {
+                  if (_normalizeValidMac(item.toString()) == macUpper) {
                     isMatch = true;
                     break;
                   }
@@ -9427,7 +10253,6 @@ echo "\$PAUSE_FW_UCI \$NFT_MACS \$IPT_MACS" | tr ' ' '\\n' | grep -vE "^00:00:00
               object: 'uci',
               method: 'delete',
               params: {'config': 'dhcp', 'section': matchingSections[i]},
-              context: mountedContext(context),
             );
           } catch (_) {}
         }
@@ -9446,17 +10271,10 @@ echo "\$PAUSE_FW_UCI \$NFT_MACS \$IPT_MACS" | tr ' ' '\\n' | grep -vE "^00:00:00
             'section': matchingSections.first,
             'values': values,
           },
-          context: mountedContext(context),
         );
         addSuccess = setRes is List && setRes.isNotEmpty && setRes[0] == 0;
         if (addSuccess) {
-          await uciCommit(
-            ipAddress,
-            sysauth,
-            useHttps,
-            config: 'dhcp',
-            context: mountedContext(context),
-          );
+          await uciCommit(ipAddress, sysauth, useHttps, config: 'dhcp');
         }
       } else {
         // Create new host section via uci.add
@@ -9467,38 +10285,46 @@ echo "\$PAUSE_FW_UCI \$NFT_MACS \$IPT_MACS" | tr ' ' '\\n' | grep -vE "^00:00:00
           object: 'uci',
           method: 'add',
           params: {'config': 'dhcp', 'type': 'host', 'values': values},
-          context: mountedContext(context),
         );
         addSuccess = addRes is List && addRes.isNotEmpty && addRes[0] == 0;
         if (addSuccess) {
-          await uciCommit(
-            ipAddress,
-            sysauth,
-            useHttps,
-            config: 'dhcp',
-            context: mountedContext(context),
-          );
+          await uciCommit(ipAddress, sysauth, useHttps, config: 'dhcp');
         }
       }
 
       if (!addSuccess) {
-        // Fallback: Shell execution via /bin/sh - ensures duplicates are deleted and dnsmasq restarted
+        // Fallback: Shell execution via /bin/sh - ensures duplicates are deleted safely
         final safeName = shellSingleQuote(hostname.trim());
-        final safeMac = shellSingleQuote(macUpper);
-        final safeIp = shellSingleQuote(cleanTargetIp);
-        final cmdList = [
-          'for sec in \$(uci show dhcp 2>/dev/null | grep -iE "$macUpper|$cleanTargetIp" | cut -d. -f2 | sort -u); do uci delete dhcp.\$sec 2>/dev/null || true; done',
-          'SECNAME=\$(uci add dhcp host)',
-          'uci set dhcp.\$SECNAME.name=$safeName',
-          'uci set dhcp.\$SECNAME.mac=$safeMac',
-          'uci set dhcp.\$SECNAME.ip=$safeIp',
+        final matchTerms = <String>[
+          if (values.containsKey('mac')) _escapePosixEreLiteral(values['mac']!),
+          if (validTargetIp4 != null) _escapePosixEreLiteral(validTargetIp4),
+          if (validTargetIp6 != null) _escapePosixEreLiteral(validTargetIp6),
+          if (validDuid != null) _escapePosixEreLiteral(validDuid),
         ];
-        if (sanitizedLt != null && sanitizedLt.isNotEmpty) {
+        final cmdList = <String>[];
+        if (matchTerms.isNotEmpty) {
+          final erePattern = shellSingleQuote(
+            "(='?|[[:space:]])(${matchTerms.join('|')})('|[[:space:]]|\$)",
+          );
           cmdList.add(
-            'uci set dhcp.\$SECNAME.leasetime=${shellSingleQuote(sanitizedLt)}',
+            'for sec in \$(uci show dhcp 2>/dev/null | grep -E \'^dhcp\\.[^.]+\\.(mac|ip|ip6addr|duid)=\' | grep -iE -- $erePattern | cut -d. -f2 | sort -u); do [ "\$(uci get dhcp.\$sec 2>/dev/null)" = "host" ] && uci delete dhcp.\$sec 2>/dev/null || true; done',
           );
         }
-        cmdList.add('uci commit dhcp');
+        cmdList.addAll([
+          'SECNAME=\$(uci add dhcp host)',
+          'uci set dhcp.\$SECNAME.name=$safeName',
+          if (values.containsKey('mac'))
+            'uci set dhcp.\$SECNAME.mac=${shellSingleQuote(values['mac']!)}',
+          if (validTargetIp4 != null)
+            'uci set dhcp.\$SECNAME.ip=${shellSingleQuote(validTargetIp4)}',
+          if (validTargetIp6 != null)
+            'uci set dhcp.\$SECNAME.ip6addr=${shellSingleQuote(validTargetIp6)}',
+          if (validDuid != null)
+            'uci set dhcp.\$SECNAME.duid=${shellSingleQuote(validDuid)}',
+          if (sanitizedLt != null && sanitizedLt.isNotEmpty)
+            'uci set dhcp.\$SECNAME.leasetime=${shellSingleQuote(sanitizedLt)}',
+          'uci commit dhcp',
+        ]);
 
         final shellRes = await callWithContext(
           ipAddress,
@@ -9510,7 +10336,6 @@ echo "\$PAUSE_FW_UCI \$NFT_MACS \$IPT_MACS" | tr ' ' '\\n' | grep -vE "^00:00:00
             'command': '/bin/sh',
             'params': ['-c', cmdList.join(' && ')],
           },
-          context: mountedContext(context),
         );
         addSuccess = _execSucceeded(shellRes);
       }
@@ -9522,7 +10347,6 @@ echo "\$PAUSE_FW_UCI \$NFT_MACS \$IPT_MACS" | tr ' ' '\\n' | grep -vE "^00:00:00
         useHttps,
         serviceName: 'dnsmasq',
         action: 'reload',
-        context: mountedContext(context),
       );
 
       return addSuccess;
@@ -9541,7 +10365,6 @@ echo "\$PAUSE_FW_UCI \$NFT_MACS \$IPT_MACS" | tr ' ' '\\n' | grep -vE "^00:00:00
     String? targetIp,
     String? hostname,
     String? duid,
-    BuildContext? context,
   }) async {
     try {
       String normalizeMac(String mac) {
@@ -9594,7 +10417,6 @@ echo "\$PAUSE_FW_UCI \$NFT_MACS \$IPT_MACS" | tr ' ' '\\n' | grep -vE "^00:00:00
           object: 'uci',
           method: 'get',
           params: {'config': 'dhcp'},
-          context: mountedContext(context),
         );
 
         if (getRes is List && getRes.length > 1 && getRes[0] == 0) {
@@ -9676,20 +10498,13 @@ echo "\$PAUSE_FW_UCI \$NFT_MACS \$IPT_MACS" | tr ' ' '\\n' | grep -vE "^00:00:00
             object: 'uci',
             method: 'delete',
             params: {'config': 'dhcp', 'section': sec},
-            context: mountedContext(context),
           );
           if (delRes is List && delRes.isNotEmpty && delRes[0] == 0) {
             deleteSuccess = true;
           }
         }
         if (deleteSuccess) {
-          await uciCommit(
-            ipAddress,
-            sysauth,
-            useHttps,
-            config: 'dhcp',
-            context: mountedContext(context),
-          );
+          await uciCommit(ipAddress, sysauth, useHttps, config: 'dhcp');
         }
       }
 
@@ -9701,7 +10516,6 @@ echo "\$PAUSE_FW_UCI \$NFT_MACS \$IPT_MACS" | tr ' ' '\\n' | grep -vE "^00:00:00
           useHttps,
           serviceName: 'dnsmasq',
           action: 'reload',
-          context: mountedContext(context),
         );
 
         try {
@@ -9711,7 +10525,6 @@ echo "\$PAUSE_FW_UCI \$NFT_MACS \$IPT_MACS" | tr ' ' '\\n' | grep -vE "^00:00:00
             useHttps,
             serviceName: 'odhcpd',
             action: 'reload',
-            context: mountedContext(context),
           );
         } catch (_) {}
 
@@ -9724,7 +10537,6 @@ echo "\$PAUSE_FW_UCI \$NFT_MACS \$IPT_MACS" | tr ' ' '\\n' | grep -vE "^00:00:00
             object: 'luci',
             method: 'getProcessList',
             params: {},
-            context: mountedContext(context),
           );
           final pList = _extractProcessList(procRes);
           if (pList != null) {
@@ -9741,7 +10553,6 @@ echo "\$PAUSE_FW_UCI \$NFT_MACS \$IPT_MACS" | tr ' ' '\\n' | grep -vE "^00:00:00
                       object: 'file',
                       method: 'exec',
                       params: fileExecParams('/bin/kill', ['-1', pid]),
-                      context: mountedContext(context),
                     );
                   } catch (_) {}
                 }
@@ -9764,16 +10575,16 @@ echo "\$PAUSE_FW_UCI \$NFT_MACS \$IPT_MACS" | tr ' ' '\\n' | grep -vE "^00:00:00
     String sysauth,
     bool useHttps, {
     required String macAddress,
-    BuildContext? context,
   }) async {
     try {
-      final macUpper = macAddress.toUpperCase().replaceAll('-', ':');
-      final macLower = macAddress.toLowerCase().replaceAll('-', ':');
+      final macUpper = _normalizeValidMac(macAddress);
+      if (macUpper == null) return false;
+      final macLower = macUpper.toLowerCase();
 
       final script =
           '''
-MAC_U="$macUpper"
-MAC_L="$macLower"
+MAC_U=${shellSingleQuote(macUpper)}
+MAC_L=${shellSingleQuote(macLower)}
 
 # 1. Delete active DHCP lease records from all lease files
 for f in /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases; do
@@ -9814,7 +10625,6 @@ exit 0
         object: 'file',
         method: 'exec',
         params: fileExecParams('/bin/sh', ['-c', script]),
-        context: mountedContext(context),
       );
 
       return true;
@@ -9834,7 +10644,6 @@ exit 0
     String sysauth,
     bool useHttps, {
     required List<String> macsToFlush,
-    BuildContext? context,
   }) async {
     if (macsToFlush.isEmpty) return 0;
     try {
@@ -9847,7 +10656,6 @@ exit 0
           object: 'luci',
           method: 'getProcessList',
           params: {},
-          context: mountedContext(context),
         );
         final pList = _extractProcessList(procRes);
         if (pList != null) {
@@ -9866,7 +10674,6 @@ exit 0
                     object: 'file',
                     method: 'exec',
                     params: fileExecParams('/bin/kill', ['-1', pid]),
-                    context: mountedContext(context),
                   );
                 } catch (_) {}
               }
@@ -9884,38 +10691,41 @@ exit 0
           object: 'uci',
           method: 'commit',
           params: {'config': 'dhcp'},
-          context: mountedContext(context),
         );
       } catch (_) {}
 
       // 3. Fallback: attempt /bin/sh shell script if router allows full shell exec
-      try {
-        final macUpper = macsToFlush
-            .map((m) => m.toUpperCase().replaceAll('-', ':'))
-            .join('|');
-        final macLower = macsToFlush
-            .map((m) => m.toLowerCase().replaceAll('-', ':'))
-            .join('|');
-        final macPattern = '$macUpper|$macLower';
-        final script =
-            '''
+      final validMacsToFlush = macsToFlush
+          .map(_normalizeValidMac)
+          .whereType<String>()
+          .toSet()
+          .toList();
+      if (validMacsToFlush.isNotEmpty) {
+        try {
+          final macUpper = validMacsToFlush.join('|');
+          final macLower = validMacsToFlush
+              .map((m) => m.toLowerCase())
+              .join('|');
+          final safeMacPattern = shellSingleQuote('$macUpper|$macLower');
+          final script =
+              '''
 for f in /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/run/odhcpd.leases /tmp/odhcpd.leases /tmp/hosts/odhcpd; do
   if [ -f "\$f" ]; then
-    grep -vE "$macPattern" "\$f" > "\$f.tmp" 2>/dev/null && mv "\$f.tmp" "\$f" 2>/dev/null || true
+    grep -vE -- $safeMacPattern "\$f" > "\$f.tmp" 2>/dev/null && mv "\$f.tmp" "\$f" 2>/dev/null || true
   fi
 done
 exit 0
 ''';
-        await callWithContext(
-          ipAddress,
-          sysauth,
-          useHttps,
-          object: 'file',
-          method: 'exec',
-          params: fileExecParams('/bin/sh', ['-c', script]),
-          context: mountedContext(context),
-        );
-      } catch (_) {}
+          await callWithContext(
+            ipAddress,
+            sysauth,
+            useHttps,
+            object: 'file',
+            method: 'exec',
+            params: fileExecParams('/bin/sh', ['-c', script]),
+          );
+        } catch (_) {}
+      }
 
       return macsToFlush.length;
     } catch (e, stack) {
@@ -9928,9 +10738,8 @@ exit 0
   Future<Map<String, String?>> fetchPublicIps(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     String? publicV4;
     String? publicV6;
 
@@ -9951,7 +10760,6 @@ exit 0
           'command': '/bin/sh',
           'params': ['-c', cmd],
         },
-        context: mountedContext(context),
       );
 
       if (shellRes is List &&
@@ -9979,58 +10787,64 @@ exit 0
     }
 
     // 2. Client-side HTTP fallback if router execution returned null
-    if (publicV4 == null) {
+    if (publicV4 == null || publicV6 == null) {
+      final probeDio = Dio(
+        BaseOptions(
+          connectTimeout: const Duration(seconds: 3),
+          receiveTimeout: const Duration(seconds: 3),
+          sendTimeout: const Duration(seconds: 3),
+          responseType: ResponseType.plain,
+          validateStatus: (status) => status == 200,
+        ),
+      );
       try {
-        final res = await http
-            .get(Uri.parse('http://api.ipify.org'))
-            .timeout(const Duration(seconds: 3));
-        if (res.statusCode == 200) {
-          final body = res.body.trim();
-          if (_isValidIpv4Candidate(body)) {
-            publicV4 = body;
+        if (publicV4 == null) {
+          try {
+            final res = await probeDio.get<String>('http://api.ipify.org');
+            final body = (res.data ?? '').trim();
+            if (_isValidIpv4Candidate(body)) {
+              publicV4 = body;
+            }
+          } catch (e) {
+            Logger.debug('Client-side IPv4 lookup failed: $e');
           }
         }
-      } catch (e) {
-        Logger.debug('Client-side IPv4 lookup failed: $e');
-      }
-    }
 
-    if (publicV6 == null) {
-      try {
-        final res = await http
-            .get(Uri.parse('http://api6.ipify.org'))
-            .timeout(const Duration(seconds: 3));
-        if (res.statusCode == 200) {
-          final body = res.body.trim();
-          if (body.contains(':')) {
-            publicV6 = body;
+        if (publicV6 == null) {
+          try {
+            final res = await probeDio.get<String>('http://api6.ipify.org');
+            final body = (res.data ?? '').trim();
+            if (body.contains(':')) {
+              publicV6 = body;
+            }
+          } catch (e) {
+            Logger.debug('Client-side IPv6 lookup failed: $e');
           }
         }
-      } catch (e) {
-        Logger.debug('Client-side IPv6 lookup failed: $e');
+      } finally {
+        probeDio.close(force: true);
       }
     }
 
     return {'ipv4': publicV4, 'ipv6': publicV6};
   }
 
+  static final RegExp _ipv4CandidateRegex = RegExp(
+    r'^((25[0-5]|(2[0-4]|1\d|[1-9]|)\d)\.){3}(25[0-5]|(2[0-4]|1\d|[1-9]|)\d)$',
+  );
+
   @visibleForTesting
   static bool isValidIpv4Candidate(String ip) => _isValidIpv4Candidate(ip);
 
-  static bool _isValidIpv4Candidate(String ip) {
-    final reg = RegExp(
-      r'^((25[0-5]|(2[0-4]|1\d|[1-9]|)\d)\.){3}(25[0-5]|(2[0-4]|1\d|[1-9]|)\d)$',
-    );
-    return reg.hasMatch(ip);
-  }
+  static bool _isValidIpv4Candidate(String ip) =>
+      _ipv4CandidateRegex.hasMatch(ip);
 
   @override
   Future<bool> forceRefreshDhcpLeases(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     try {
       // 1. Resolve lease file location from UCI dhcp config
       String leasePath = '/tmp/dhcp.leases';
@@ -10042,7 +10856,6 @@ exit 0
           object: 'uci',
           method: 'get',
           params: {'config': 'dhcp'},
-          context: mountedContext(context),
         );
         if (execSucceeded(uciRes) &&
             uciRes is List &&
@@ -10056,7 +10869,10 @@ exit 0
                       k.toString().contains('dnsmasq'))) {
                 if (v['leasefile'] != null &&
                     v['leasefile'].toString().isNotEmpty) {
-                  leasePath = v['leasefile'].toString();
+                  final candidatePath = v['leasefile'].toString().trim();
+                  if (_strictSafePathRegex.hasMatch(candidatePath)) {
+                    leasePath = candidatePath;
+                  }
                 }
               }
             });
@@ -10075,7 +10891,6 @@ exit 0
           object: 'rc',
           method: 'init',
           params: {'name': 'dnsmasq', 'action': 'stop'},
-          context: mountedContext(context),
         );
         if (execSucceeded(stopDns)) executedAny = true;
       } catch (_) {}
@@ -10088,7 +10903,6 @@ exit 0
           object: 'rc',
           method: 'init',
           params: {'name': 'odhcpd', 'action': 'stop'},
-          context: mountedContext(context),
         );
       } catch (_) {}
 
@@ -10101,7 +10915,6 @@ exit 0
           object: 'luci',
           method: 'getProcessList',
           params: {},
-          context: mountedContext(context),
         );
         final pList = _extractProcessList(procRes);
         if (pList != null) {
@@ -10119,7 +10932,6 @@ exit 0
                     object: 'file',
                     method: 'exec',
                     params: fileExecParams('/bin/kill', ['-1', pid]),
-                    context: mountedContext(context),
                   );
                   executedAny = true;
                 } catch (_) {}
@@ -10130,9 +10942,10 @@ exit 0
       } catch (_) {}
 
       // 4. Shell purge fallback script if shell exec is permitted
+      final safeLeasePathArg = shellSingleQuote(leasePath);
       final purgeScript =
           '''
-rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/lib/misc/dnsmasq.leases /var/run/odhcpd.leases 2>/dev/null || > "$leasePath" 2>/dev/null || true
+rm -f $safeLeasePathArg /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/lib/misc/dnsmasq.leases /var/run/odhcpd.leases 2>/dev/null || : > $safeLeasePathArg 2>/dev/null || true
 ''';
       try {
         final shRes = await callWithContext(
@@ -10142,7 +10955,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
           object: 'file',
           method: 'exec',
           params: fileExecParams('/bin/sh', ['-c', purgeScript]),
-          context: mountedContext(context),
         );
         if (execSucceeded(shRes)) executedAny = true;
       } catch (_) {}
@@ -10156,7 +10968,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
           object: 'uci',
           method: 'commit',
           params: {'config': 'dhcp'},
-          context: mountedContext(context),
         );
         executedAny = true;
       } catch (_) {}
@@ -10170,7 +10981,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
           object: 'rc',
           method: 'init',
           params: {'name': 'dnsmasq', 'action': 'restart'},
-          context: mountedContext(context),
         );
         if (execSucceeded(startDns)) executedAny = true;
       } catch (_) {}
@@ -10183,7 +10993,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
           object: 'rc',
           method: 'init',
           params: {'name': 'odhcpd', 'action': 'restart'},
-          context: mountedContext(context),
         );
       } catch (_) {}
 
@@ -10195,7 +11004,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
           object: 'luci-rpc',
           method: 'setInitAction',
           params: {'name': 'dnsmasq', 'action': 'restart'},
-          context: mountedContext(context),
         );
       } catch (_) {}
 
@@ -10212,7 +11020,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
     String sysauth,
     bool useHttps, {
     required List<String> cronLines,
-    BuildContext? context,
   }) async {
     try {
       final sanitizedLines = cronLines
@@ -10231,7 +11038,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
         object: 'file',
         method: 'write',
         params: {'path': '/etc/crontabs/root', 'data': content},
-        context: mountedContext(context),
       );
 
       final success = execSucceeded(writeRes);
@@ -10245,7 +11051,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
             useHttps,
             serviceName: 'cron',
             action: 'restart',
-            context: mountedContext(context),
           );
         } catch (_) {}
       }
@@ -10263,7 +11068,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
     String sysauth,
     bool useHttps, {
     required DdnsInstance instance,
-    BuildContext? context,
   }) async {
     try {
       final setRes = await callWithContext(
@@ -10278,7 +11082,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
           'type': 'service',
           'values': instance.toUciParams(),
         },
-        context: mountedContext(context),
       );
 
       if (!execSucceeded(setRes)) return false;
@@ -10290,7 +11093,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
         object: 'uci',
         method: 'commit',
         params: {'config': 'ddns'},
-        context: mountedContext(context),
       );
 
       try {
@@ -10300,7 +11102,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
           useHttps,
           serviceName: 'ddns',
           action: 'reload',
-          context: mountedContext(context),
         );
       } catch (_) {}
 
@@ -10317,7 +11118,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
     String sysauth,
     bool useHttps, {
     required String instanceName,
-    BuildContext? context,
   }) async {
     try {
       final delRes = await callWithContext(
@@ -10327,7 +11127,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
         object: 'uci',
         method: 'delete',
         params: {'config': 'ddns', 'section': instanceName},
-        context: mountedContext(context),
       );
 
       if (!execSucceeded(delRes)) return false;
@@ -10339,7 +11138,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
         object: 'uci',
         method: 'commit',
         params: {'config': 'ddns'},
-        context: mountedContext(context),
       );
 
       try {
@@ -10349,7 +11147,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
           useHttps,
           serviceName: 'ddns',
           action: 'reload',
-          context: mountedContext(context),
         );
       } catch (_) {}
 
@@ -10366,7 +11163,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
     String sysauth,
     bool useHttps, {
     required DdnsInstance instance,
-    BuildContext? context,
   }) async {
     try {
       if (instance.lookupHost.isEmpty && instance.domain.isEmpty) {
@@ -10389,7 +11185,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
           'command': 'nslookup',
           'params': [hostToTest],
         },
-        context: mountedContext(context),
       );
 
       final execMap = (rpcRes is List && rpcRes.length > 1 && rpcRes[1] is Map)
@@ -10436,7 +11231,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
     String sysauth,
     bool useHttps, {
     required bool enable,
-    BuildContext? context,
   }) async {
     try {
       await callWithContext(
@@ -10451,7 +11245,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
           'type': 'global',
           'values': {'is_enabled': enable ? '1' : '0'},
         },
-        context: mountedContext(context),
       );
 
       await callWithContext(
@@ -10461,7 +11254,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
         object: 'uci',
         method: 'commit',
         params: {'config': 'ddns'},
-        context: mountedContext(context),
       );
 
       await manageServiceAction(
@@ -10470,7 +11262,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
         useHttps,
         serviceName: 'ddns',
         action: enable ? 'start' : 'stop',
-        context: mountedContext(context),
       );
 
       // Validate committed state from router
@@ -10482,7 +11273,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
           object: 'uci',
           method: 'get',
           params: {'config': 'ddns', 'section': 'global'},
-          context: mountedContext(context),
         );
         if (verifyRes is Map) {
           final values = verifyRes['values'] ?? verifyRes;
@@ -10514,7 +11304,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
     String sysauth,
     bool useHttps, {
     required SqmQueue queue,
-    BuildContext? context,
   }) async {
     try {
       var setRes = await callWithContext(
@@ -10529,7 +11318,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
           'type': 'queue',
           'values': queue.toUciParams(),
         },
-        context: mountedContext(context),
       );
 
       if (!_isUciSuccessful(setRes)) {
@@ -10546,7 +11334,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
             'name': queue.name,
             'values': queue.toUciParams(),
           },
-          context: mountedContext(context),
         );
 
         if (_isUciSuccessful(addRes)) {
@@ -10560,7 +11347,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
             object: 'uci',
             method: 'add',
             params: {'config': 'sqm', 'type': 'queue'},
-            context: mountedContext(context),
           );
 
           if (anonAddRes is List &&
@@ -10586,7 +11372,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
                   'type': 'queue',
                   'values': queue.toUciParams(),
                 },
-                context: mountedContext(context),
               );
             }
           }
@@ -10602,34 +11387,38 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
         object: 'uci',
         method: 'commit',
         params: {'config': 'sqm'},
-        context: mountedContext(context),
       );
 
       if (!_isUciSuccessful(commitRes)) return false;
 
+      bool enableOk = true;
       if (queue.enabled) {
-        try {
-          await manageServiceAction(
-            ipAddress,
-            sysauth,
-            useHttps,
-            serviceName: 'sqm',
-            action: 'enable',
-            context: mountedContext(context),
-          );
-        } catch (_) {}
-      }
-
-      try {
-        await manageServiceAction(
+        enableOk = await manageServiceAction(
           ipAddress,
           sysauth,
           useHttps,
           serviceName: 'sqm',
-          action: 'restart',
-          context: mountedContext(context),
+          action: 'enable',
         );
-      } catch (_) {}
+        if (!enableOk) {
+          Logger.warning(
+            'sqm enable returned false while saving ${queue.name}',
+          );
+        }
+      }
+
+      final restartOk = await manageServiceAction(
+        ipAddress,
+        sysauth,
+        useHttps,
+        serviceName: 'sqm',
+        action: 'restart',
+      );
+
+      if (!restartOk) {
+        Logger.warning('sqm restart failed after committing ${queue.name}');
+        return false;
+      }
 
       return true;
     } catch (e, stack) {
@@ -10644,7 +11433,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
     String sysauth,
     bool useHttps, {
     required String sectionName,
-    BuildContext? context,
   }) async {
     try {
       final delRes = await callWithContext(
@@ -10654,7 +11442,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
         object: 'uci',
         method: 'delete',
         params: {'config': 'sqm', 'section': sectionName},
-        context: mountedContext(context),
       );
 
       if (!_isUciSuccessful(delRes)) return false;
@@ -10666,23 +11453,23 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
         object: 'uci',
         method: 'commit',
         params: {'config': 'sqm'},
-        context: mountedContext(context),
       );
 
       if (!_isUciSuccessful(commitRes)) return false;
 
-      try {
-        await manageServiceAction(
-          ipAddress,
-          sysauth,
-          useHttps,
-          serviceName: 'sqm',
-          action: 'restart',
-          context: mountedContext(context),
-        );
-      } catch (_) {}
+      final restartOk = await manageServiceAction(
+        ipAddress,
+        sysauth,
+        useHttps,
+        serviceName: 'sqm',
+        action: 'restart',
+      );
 
-      return true;
+      if (!restartOk) {
+        Logger.warning('sqm restart failed after deleting $sectionName');
+      }
+
+      return restartOk;
     } catch (e, stack) {
       Logger.exception('deleteSqmQueue failed', e, stack);
       return false;
@@ -10695,28 +11482,31 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
     String sysauth,
     bool useHttps, {
     required bool enable,
-    BuildContext? context,
   }) async {
     try {
-      await manageServiceAction(
+      final bootOk = await manageServiceAction(
         ipAddress,
         sysauth,
         useHttps,
         serviceName: 'sqm',
         action: enable ? 'enable' : 'disable',
-        context: mountedContext(context),
       );
 
-      await manageServiceAction(
+      final runtimeOk = await manageServiceAction(
         ipAddress,
         sysauth,
         useHttps,
         serviceName: 'sqm',
         action: enable ? 'start' : 'stop',
-        context: mountedContext(context),
       );
 
-      return true;
+      if (!bootOk || !runtimeOk) {
+        Logger.warning(
+          'toggleSqmService(enable=$enable) partial/failed: bootOk=$bootOk, runtimeOk=$runtimeOk',
+        );
+      }
+
+      return enable ? (bootOk && runtimeOk) : bootOk;
     } catch (e, stack) {
       Logger.exception('toggleSqmService failed', e, stack);
       return false;
@@ -10728,9 +11518,8 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
     String sysauth,
     bool useHttps,
     String command,
-    List<String> args, {
-    BuildContext? context,
-  }) async {
+    List<String> args,
+  ) async {
     try {
       final res = await callWithContext(
         ipAddress,
@@ -10739,7 +11528,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
         object: 'file',
         method: 'exec',
         params: RealApiService.fileExecParams(command, args),
-        context: mountedContext(context),
       );
       if (res is List && res.length > 1 && res[0] == 0) {
         return res[1] as Map<String, dynamic>?;
@@ -10754,7 +11542,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
         object: 'file',
         method: 'exec',
         params: RealApiService.fileExecArgs(command, args),
-        context: mountedContext(context),
       );
       if (fallbackRes is List &&
           fallbackRes.length > 1 &&
@@ -10796,7 +11583,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
     int count = 3,
     int timeoutSec = 2,
     bool isIpv6 = false,
-    BuildContext? context,
   }) async {
     final cleanTarget = sanitizeHost(target);
     final effectiveIpv6 =
@@ -10811,7 +11597,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
       useHttps,
       bin,
       args,
-      context: context,
     );
 
     execResult ??= await _runDiagnosticFileExec(
@@ -10820,7 +11605,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
       useHttps,
       fallbackBin,
       args,
-      context: context,
     );
 
     // Some stripped BusyBox ping versions do not support -W; retry without -W if failed
@@ -10834,7 +11618,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
         useHttps,
         bin,
         ['-c', '$count', cleanTarget],
-        context: context,
       );
     }
 
@@ -10866,7 +11649,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
     int maxHops = 15,
     int timeoutSec = 1,
     bool isIpv6 = false,
-    BuildContext? context,
   }) async {
     final cleanTarget = sanitizeHost(target);
     final effectiveIpv6 =
@@ -10891,7 +11673,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
       useHttps,
       bin,
       args,
-      context: context,
     );
 
     execResult ??= await _runDiagnosticFileExec(
@@ -10900,7 +11681,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
       useHttps,
       fallbackBin,
       args,
-      context: context,
     );
 
     if (execResult == null) {
@@ -10930,7 +11710,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
     bool useHttps, {
     required String host,
     String? server,
-    BuildContext? context,
   }) async {
     final cleanHost = sanitizeHost(host);
     const bin = '/usr/bin/nslookup';
@@ -10945,7 +11724,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
       useHttps,
       bin,
       args,
-      context: context,
     );
 
     execResult ??= await _runDiagnosticFileExec(
@@ -10954,7 +11732,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
       useHttps,
       '/bin/nslookup',
       args,
-      context: context,
     );
 
     if (execResult == null) {
@@ -10980,9 +11757,8 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
   Future<InternetReachability> testInternetReachability(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     String? wanInterface;
     String? wanIp;
     String? gatewayIp;
@@ -10995,7 +11771,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
         useHttps,
         object: 'network.interface',
         method: 'dump',
-        context: mountedContext(context),
       );
       if (ifaceRes is List && ifaceRes.length > 1 && ifaceRes[0] == 0) {
         final list =
@@ -11039,12 +11814,7 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
     // Fallback: inspect kernel routing table if gateway not yet discovered
     if (gatewayIp == null) {
       try {
-        final routes = await fetchRoutingTable(
-          ipAddress,
-          sysauth,
-          useHttps,
-          context: context,
-        );
+        final routes = await fetchRoutingTable(ipAddress, sysauth, useHttps);
         for (final r in routes) {
           if (r.isDefault) {
             if (r.gateway != null && r.gateway!.isNotEmpty) {
@@ -11079,7 +11849,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
         target: gatewayIp,
         count: 2,
         timeoutSec: 2,
-        context: context,
       );
       gwOk = gwPing.isSuccess;
       gwLatency = gwPing.avgRttMs ?? gwPing.minRttMs;
@@ -11098,7 +11867,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
         target: target,
         count: 2,
         timeoutSec: 2,
-        context: context,
       );
       if (pubPing.isSuccess) {
         publicDnsOk = true;
@@ -11117,7 +11885,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
         count: 2,
         timeoutSec: 2,
         isIpv6: true,
-        context: context,
       );
       if (v6Ping.isSuccess) {
         publicDnsOk = true;
@@ -11135,7 +11902,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
         sysauth,
         useHttps,
         host: domain,
-        context: context,
       );
       if (dnsResult.isSuccess &&
           (dnsResult.ipv4Addresses.isNotEmpty ||
@@ -11201,16 +11967,14 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
   Future<List<RouteEntry>> fetchRoutingTable(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     final execResult = await _runDiagnosticFileExec(
       ipAddress,
       sysauth,
       useHttps,
       '/sbin/ip',
       ['-4', 'route', 'show', 'table', 'all'],
-      context: context,
     );
     final stdout = execResult?['stdout'] as String? ?? '';
     return RouteEntry.parseList(stdout);
@@ -11220,16 +11984,14 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
   Future<List<NeighborEntry>> fetchNeighborTable(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     final execResult = await _runDiagnosticFileExec(
       ipAddress,
       sysauth,
       useHttps,
       '/sbin/ip',
       ['-4', 'neigh', 'show'],
-      context: context,
     );
     final stdout = execResult?['stdout'] as String? ?? '';
     return NeighborEntry.parseList(stdout);
@@ -11239,9 +12001,8 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
   Future<ConntrackInfo?> fetchConntrackInfo(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     try {
       int count = 0;
       int max = 16384;
@@ -11253,7 +12014,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
         object: 'file',
         method: 'read',
         params: {'path': '/proc/sys/net/netfilter/nf_conntrack_count'},
-        context: mountedContext(context),
       );
       if (countRes is List && countRes.length > 1 && countRes[0] == 0) {
         final raw =
@@ -11268,7 +12028,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
         object: 'file',
         method: 'read',
         params: {'path': '/proc/sys/net/netfilter/nf_conntrack_max'},
-        context: mountedContext(context),
       );
       if (maxRes is List && maxRes.length > 1 && maxRes[0] == 0) {
         final raw =
@@ -11375,9 +12134,8 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
     String ipAddress,
     String sysauth,
     bool useHttps,
-    String path, {
-    BuildContext? context,
-  }) async {
+    String path,
+  ) async {
     try {
       final res = await callWithContext(
         ipAddress,
@@ -11386,7 +12144,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
         object: 'file',
         method: 'read',
         params: {'path': path},
-        context: mountedContext(context),
       );
       return _extractConntrackFileRead(res);
     } catch (_) {
@@ -11398,16 +12155,14 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
     String ipAddress,
     String sysauth,
     bool useHttps,
-    String path, {
-    BuildContext? context,
-  }) => _postDirectCgi(
+    String path,
+  ) => _postDirectCgi(
     ipAddress,
     sysauth,
     useHttps,
     command: '/bin/cat',
     params: [path],
     receiveTimeout: _conntrackCgiTimeout,
-    context: mountedContext(context),
   );
 
   Future<
@@ -11424,7 +12179,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
     bool useHttps,
     String path, {
     _ConntrackTransport? preferredMode,
-    BuildContext? context,
   }) async {
     final modes = preferredMode != null
         ? [preferredMode]
@@ -11445,7 +12199,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
           object: 'file',
           method: 'exec',
           params: params,
-          context: mountedContext(context),
         );
         final parsed = _extractFileExecOutput(res);
         if (parsed.ubusStatus == 8) {
@@ -11502,7 +12255,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
     String? partialFileReadData,
     bool skipCgi = false,
     bool allowFileExec = true,
-    BuildContext? context,
   }) async {
     // 1. Streaming CGI (/cgi-bin/cgi-exec /bin/cat <path>): bypasses rpcd page/size caps.
     if (!skipCgi) {
@@ -11511,7 +12263,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
         sysauth,
         useHttps,
         path,
-        context: context,
       );
       if (cgiOut != null && cgiOut.contains('src=')) {
         _cacheConntrackStrategy(cacheKey, path, _ConntrackTransport.cgiExec);
@@ -11526,7 +12277,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
         sysauth,
         useHttps,
         path,
-        context: context,
       );
       if (!execRes.permissionDenied &&
           !execRes.hitSizeLimit &&
@@ -11553,7 +12303,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
     String sysauth,
     bool useHttps, {
     required String cacheKey,
-    BuildContext? context,
     String? initialPath,
     bool skipCgi = false,
   }) async {
@@ -11563,7 +12312,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
       sysauth,
       useHttps,
       targetPath,
-      context: context,
     );
 
     // Legacy kernel fallback when /proc/net/nf_conntrack does not exist (status 4).
@@ -11574,7 +12322,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
         sysauth,
         useHttps,
         targetPath,
-        context: context,
       );
       if (readResult.statusCode == 4) {
         return null;
@@ -11607,7 +12354,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
       partialFileReadData: fileData,
       skipCgi: skipCgi,
       allowFileExec: readResult.statusCode != null,
-      context: context,
     );
   }
 
@@ -11617,7 +12363,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
     bool useHttps, {
     required String cacheKey,
     required _ConntrackCacheEntry cached,
-    BuildContext? context,
   }) async {
     switch (cached.mode) {
       case _ConntrackTransport.cgiExec:
@@ -11626,7 +12371,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
           sysauth,
           useHttps,
           cached.path,
-          context: context,
         );
         if (cgiOut != null && cgiOut.contains('src=')) {
           return ConntrackFlow.parseList(cgiOut);
@@ -11642,7 +12386,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
           cacheKey: cacheKey,
           initialPath: cached.path,
           skipCgi: true,
-          context: context,
         );
 
       case _ConntrackTransport.fileExecParams:
@@ -11653,7 +12396,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
           useHttps,
           cached.path,
           preferredMode: cached.mode,
-          context: context,
         );
         if (!execRes.permissionDenied &&
             !execRes.hitSizeLimit &&
@@ -11675,7 +12417,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
             cacheKey: cacheKey,
             path: cached.path,
             allowFileExec: false,
-            context: context,
           );
         }
         return _probeAndFetchConntrack(
@@ -11684,7 +12425,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
           useHttps,
           cacheKey: cacheKey,
           initialPath: cached.path,
-          context: context,
         );
 
       case _ConntrackTransport.fileRead:
@@ -11693,7 +12433,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
           sysauth,
           useHttps,
           cached.path,
-          context: context,
         );
         if (readResult.statusCode == 6 || readResult.statusCode == 4) {
           _conntrackStrategyCache.remove(cacheKey);
@@ -11717,7 +12456,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
           cacheKey: cacheKey,
           path: cached.path,
           partialFileReadData: data,
-          context: context,
         );
     }
   }
@@ -11726,10 +12464,8 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
   Future<List<ConntrackFlow>?> fetchConntrackFlows(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
-    final ctx = mountedContext(context);
+    bool useHttps,
+  ) async {
     final cacheKey = _conntrackCacheKey(ipAddress, useHttps);
 
     final cached = _conntrackStrategyCache[cacheKey];
@@ -11740,7 +12476,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
         useHttps,
         cacheKey: cacheKey,
         cached: cached,
-        context: ctx,
       );
     }
 
@@ -11749,7 +12484,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
       sysauth,
       useHttps,
       cacheKey: cacheKey,
-      context: ctx,
     );
   }
 
@@ -11757,9 +12491,8 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
   Future<DiagnosticReport> generateFullDiagnosticReport(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     // 1. Board Info
     String hostname = ipAddress;
     String model = 'OpenWrt Device';
@@ -11775,7 +12508,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
         useHttps,
         object: 'system',
         method: 'board',
-        context: mountedContext(context),
       );
       if (boardRes is List && boardRes.length > 1 && boardRes[0] == 0) {
         final b = boardRes[1] as Map<String, dynamic>?;
@@ -11808,37 +12540,25 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
         useHttps,
         object: 'system',
         method: 'info',
-        context: mountedContext(context),
       );
       if (sysInfoRes is List && sysInfoRes.length > 1 && sysInfoRes[0] == 0) {
         final s = sysInfoRes[1] as Map<String, dynamic>?;
         if (s != null) {
-          final upSecs = s['uptime'] as int? ?? 0;
-          final days = upSecs ~/ 86400;
-          final hours = (upSecs % 86400) ~/ 3600;
-          final mins = (upSecs % 3600) ~/ 60;
-          uptime = days > 0
-              ? '${days}d ${hours}h ${mins}m'
-              : '${hours}h ${mins}m';
-
-          final loads = s['load'] as List?;
-          if (loads != null && loads.length >= 3) {
-            final l1 = (loads[0] as num).toDouble() / 65535.0;
-            final l5 = (loads[1] as num).toDouble() / 65535.0;
-            final l15 = (loads[2] as num).toDouble() / 65535.0;
-            loadAverage =
-                '${l1.toStringAsFixed(2)}, ${l5.toStringAsFixed(2)}, ${l15.toStringAsFixed(2)}';
+          final metrics = SystemMetrics.fromSysInfo(s);
+          if (metrics.uptimeSeconds > 0 || s.containsKey('uptime')) {
+            uptime = metrics.formattedUptime;
           }
-
-          final mem = s['memory'] as Map<String, dynamic>?;
-          if (mem != null) {
-            final totalMb =
-                ((mem['total'] as num?)?.toDouble() ?? 0) / (1024 * 1024);
-            final freeMb =
-                ((mem['free'] as num?)?.toDouble() ?? 0) / (1024 * 1024);
-            final usedMb = totalMb - freeMb;
+          if (s.containsKey('load') ||
+              s.containsKey('sysload') ||
+              s.containsKey('cpu_load') ||
+              s.containsKey('loadavg')) {
+            loadAverage = metrics.formattedLoadAverage;
+          }
+          if (metrics.totalMemoryBytes > 0) {
+            final totalMb = metrics.totalMemoryBytes / (1024 * 1024);
+            final usedMb = metrics.usedMemoryBytes / (1024 * 1024);
             memorySummary =
-                '${usedMb.toStringAsFixed(1)} MB / ${totalMb.toStringAsFixed(1)} MB used (${totalMb > 0 ? ((usedMb / totalMb) * 100).toStringAsFixed(0) : 0}%)';
+                '${usedMb.toStringAsFixed(1)} MB / ${totalMb.toStringAsFixed(1)} MB used (${metrics.memoryUsagePercent.toStringAsFixed(0)}%)';
           }
         }
       }
@@ -11853,7 +12573,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
         useHttps,
         object: 'luci.temp-status',
         method: 'getSensors',
-        context: mountedContext(context),
       );
       if (tempRes is List && tempRes.length > 1 && tempRes[0] == 0) {
         final parsedTemp = RouterTemperature.parse(tempRes[1]);
@@ -11870,26 +12589,10 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
       ipAddress,
       sysauth,
       useHttps,
-      context: context,
     );
-    final futureRoutes = fetchRoutingTable(
-      ipAddress,
-      sysauth,
-      useHttps,
-      context: context,
-    );
-    final futureNeighbors = fetchNeighborTable(
-      ipAddress,
-      sysauth,
-      useHttps,
-      context: context,
-    );
-    final futureConntrack = fetchConntrackInfo(
-      ipAddress,
-      sysauth,
-      useHttps,
-      context: context,
-    );
+    final futureRoutes = fetchRoutingTable(ipAddress, sysauth, useHttps);
+    final futureNeighbors = fetchNeighborTable(ipAddress, sysauth, useHttps);
+    final futureConntrack = fetchConntrackInfo(ipAddress, sysauth, useHttps);
 
     // 5. Syslog & dmesg logs
     final futureSyslog = _runDiagnosticFileExec(
@@ -11898,7 +12601,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
       useHttps,
       '/usr/libexec/syslog-wrapper',
       [],
-      context: context,
     );
     final futureDmesg = _runDiagnosticFileExec(
       ipAddress,
@@ -11906,7 +12608,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
       useHttps,
       '/bin/dmesg',
       ['-r'],
-      context: context,
     );
 
     final results = await Future.wait([
@@ -11969,9 +12670,8 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
   Future<FlushDnsResult> flushDns(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     final flushed = <String>[];
     final logBuf = StringBuffer();
 
@@ -11983,7 +12683,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
         useHttps,
         object: 'rc',
         method: 'list',
-        context: mountedContext(context),
       );
 
       if (rcRes is List && rcRes.length > 1 && rcRes[0] == 0) {
@@ -11999,7 +12698,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
             object: 'rc',
             method: 'init',
             params: {'name': 'dnsmasq', 'action': 'reload'},
-            context: mountedContext(context),
           );
           if (res is List && res.isNotEmpty && res[0] == 0) {
             flushed.add('dnsmasq');
@@ -12016,7 +12714,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
             object: 'rc',
             method: 'init',
             params: {'name': 'unbound', 'action': 'reload'},
-            context: mountedContext(context),
           );
           if (res is List && res.isNotEmpty && res[0] == 0) {
             flushed.add('unbound');
@@ -12033,7 +12730,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
             object: 'rc',
             method: 'init',
             params: {'name': 'smartdns', 'action': 'reload'},
-            context: mountedContext(context),
           );
           if (res is List && res.isNotEmpty && res[0] == 0) {
             flushed.add('smartdns');
@@ -12050,7 +12746,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
             object: 'rc',
             method: 'init',
             params: {'name': 'adguardhome', 'action': 'restart'},
-            context: mountedContext(context),
           );
           if (res is List && res.isNotEmpty && res[0] == 0) {
             flushed.add('adguardhome');
@@ -12070,7 +12765,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
           object: 'rc',
           method: 'init',
           params: {'name': 'dnsmasq', 'action': 'reload'},
-          context: mountedContext(context),
         );
         if (res is List && res.isNotEmpty && res[0] == 0) {
           flushed.add('dnsmasq');
@@ -12088,7 +12782,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
           useHttps,
           '/bin/killall',
           ['-HUP', 'dnsmasq'],
-          context: context,
         );
         if (execRes != null &&
             (execRes['code'] == 0 || execRes['code'] == null)) {
@@ -12121,7 +12814,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
     bool useHttps, {
     required String mode,
     String? device,
-    BuildContext? context,
   }) async {
     try {
       final params = <String, dynamic>{'mode': mode};
@@ -12136,7 +12828,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
         object: 'luci',
         method: 'getRealtimeStats',
         params: params,
-        context: context,
       );
 
       final List<dynamic>? rawList;
@@ -12173,9 +12864,8 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
   Future<bool> checkNlbwmonInstalled(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     try {
       final res = await callWithContext(
         ipAddress,
@@ -12184,7 +12874,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
         object: 'file',
         method: 'stat',
         params: {'path': '/usr/libexec/nlbwmon-action'},
-        context: context,
       );
       if (res is List && res.isNotEmpty && res[0] == 0) {
         return true;
@@ -12197,7 +12886,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
         object: 'file',
         method: 'stat',
         params: {'path': '/usr/sbin/nlbwmon'},
-        context: context,
       );
       return binRes is List && binRes.isNotEmpty && binRes[0] == 0;
     } catch (_) {
@@ -12212,7 +12900,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
     bool useHttps, {
     String groupBy = 'mac',
     String? period,
-    BuildContext? context,
   }) async {
     final report = await _execNlbwmonDownload(
       ipAddress,
@@ -12220,7 +12907,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
       useHttps,
       groupBy: groupBy,
       period: period,
-      context: context,
     );
     if (report != null || groupBy == 'mac') {
       return report;
@@ -12232,7 +12918,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
       useHttps,
       groupBy: 'mac',
       period: period,
-      context: context,
     );
   }
 
@@ -12242,7 +12927,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
     bool useHttps, {
     required String groupBy,
     String? period,
-    BuildContext? context,
   }) async {
     try {
       final params = ['download', '-f', 'json', '-g', groupBy];
@@ -12257,7 +12941,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
         object: 'file',
         method: 'exec',
         params: fileExecParams('/usr/libexec/nlbwmon-action', params),
-        context: context,
       );
 
       String? stdout;
@@ -12275,7 +12958,7 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
       }
 
       if (stdout != null && stdout.trim().startsWith('{')) {
-        final decoded = jsonDecode(stdout.trim());
+        final decoded = await _decodeJsonIfStringAsync(stdout.trim());
         if (decoded is Map) {
           final parsed = Map<String, dynamic>.from(decoded);
           return NlbwmonReport.fromJson(parsed, period);
@@ -12291,9 +12974,8 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
   Future<List<String>> fetchNlbwmonPeriods(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     try {
       final res = await callWithContext(
         ipAddress,
@@ -12302,7 +12984,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
         object: 'file',
         method: 'exec',
         params: fileExecParams('/usr/libexec/nlbwmon-action', ['periods']),
-        context: context,
       );
 
       String? stdout;
@@ -12320,7 +13001,7 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
       }
 
       if (stdout != null && stdout.trim().startsWith('{')) {
-        final decoded = jsonDecode(stdout.trim());
+        final decoded = await _decodeJsonIfStringAsync(stdout.trim());
         if (decoded is Map) {
           final periods = decoded['periods'];
           if (periods is List) {
@@ -12339,9 +13020,8 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
     String ipAddress,
     String sysauth,
     bool useHttps,
-    String newHostname, {
-    BuildContext? context,
-  }) async {
+    String newHostname,
+  ) async {
     try {
       // 1. Get system config to find the section of type 'system'
       final systemConfig = await callWithContext(
@@ -12351,7 +13031,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
         object: 'uci',
         method: 'get',
         params: {'config': 'system'},
-        context: mountedContext(context),
       );
 
       String? targetSection;
@@ -12382,7 +13061,7 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
       targetSection ??= '@system[0]';
 
       // 2. Set the hostname in UCI system config
-      await callWithContext(
+      final setRes = await callWithContext(
         ipAddress,
         sysauth,
         useHttps,
@@ -12393,19 +13072,25 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
           'section': targetSection,
           'values': {'hostname': newHostname},
         },
-        context: mountedContext(context),
       );
+      if (setRes == null ||
+          (setRes is List && (setRes.isEmpty || setRes[0] != 0))) {
+        return false;
+      }
 
       // 3. Commit system config
-      await callWithContext(
+      final commitRes = await callWithContext(
         ipAddress,
         sysauth,
         useHttps,
         object: 'uci',
         method: 'commit',
         params: {'config': 'system'},
-        context: mountedContext(context),
       );
+      if (commitRes == null ||
+          (commitRes is List && (commitRes.isEmpty || commitRes[0] != 0))) {
+        return false;
+      }
 
       // 4. Reload system service and dnsmasq service to immediately apply
       try {
@@ -12416,7 +13101,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
           object: 'rc',
           method: 'init',
           params: {'name': 'system', 'action': 'reload'},
-          context: mountedContext(context),
         );
       } catch (e) {
         Logger.warning('rc.init system reload failed (non-critical): $e');
@@ -12430,7 +13114,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
           object: 'rc',
           method: 'init',
           params: {'name': 'dnsmasq', 'action': 'reload'},
-          context: mountedContext(context),
         );
       } catch (e) {
         Logger.warning('rc.init dnsmasq reload failed (non-critical): $e');
@@ -12445,9 +13128,12 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
           object: 'file',
           method: 'exec',
           params: fileExecParams('/sbin/reload_config', const []),
-          context: mountedContext(context),
         );
-      } catch (_) {}
+      } catch (e) {
+        Logger.debug(
+          'reload_config fallback invocation failed (non-critical): $e',
+        );
+      }
 
       return true;
     } catch (e, stack) {
@@ -12517,9 +13203,8 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
   Future<List<String>> getDnsmasqBlockedDomains(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     try {
       final getRes = await callWithContext(
         ipAddress,
@@ -12528,7 +13213,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
         object: 'uci',
         method: 'get',
         params: {'config': 'dhcp'},
-        context: mountedContext(context),
       );
       final sectionName = _findDnsmasqSection(getRes);
       if (sectionName == null) return [];
@@ -12553,10 +13237,8 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
     String ipAddress,
     String sysauth,
     bool useHttps,
-    String domain, {
-    BuildContext? context,
-  }) async {
-    final mCtx = mountedContext(context);
+    String domain,
+  ) async {
     final normalized = DomainValidator.normalize(domain);
     if (normalized == null || !DomainValidator.isValid(normalized)) {
       Logger.warning('addDnsmasqBlockedDomain: invalid domain "$domain"');
@@ -12571,7 +13253,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
         object: 'uci',
         method: 'get',
         params: {'config': 'dhcp'},
-        context: mCtx,
       );
       final sectionName = _findDnsmasqSection(getRes);
       if (sectionName == null) {
@@ -12603,16 +13284,9 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
           'section': sectionName,
           'values': {'address': updatedEntries},
         },
-        context: mCtx,
       );
       if (setRes is List && setRes.isNotEmpty && setRes[0] != 0) {
-        await uciRevert(
-          ipAddress,
-          sysauth,
-          useHttps,
-          config: 'dhcp',
-          context: mCtx,
-        );
+        await uciRevert(ipAddress, sysauth, useHttps, config: 'dhcp');
         return false;
       }
 
@@ -12624,13 +13298,7 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
         timeout: 30,
       );
       if (!applied) {
-        await uciRevert(
-          ipAddress,
-          sysauth,
-          useHttps,
-          config: 'dhcp',
-          context: mCtx,
-        );
+        await uciRevert(ipAddress, sysauth, useHttps, config: 'dhcp');
         return false;
       }
 
@@ -12641,19 +13309,12 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
         object: 'uci',
         method: 'get',
         params: {'config': 'dhcp'},
-        context: mCtx,
       );
       if (verifyRes is! List || verifyRes.length < 2 || verifyRes[0] != 0) {
         Logger.warning(
           'addDnsmasqBlockedDomain verification failed: RPC unreachable after apply',
         );
-        await uciRevert(
-          ipAddress,
-          sysauth,
-          useHttps,
-          config: 'dhcp',
-          context: mCtx,
-        );
+        await uciRevert(ipAddress, sysauth, useHttps, config: 'dhcp');
         return false;
       }
 
@@ -12671,13 +13332,7 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
         Logger.warning(
           'addDnsmasqBlockedDomain verification failed: domain not present in dnsmasq config',
         );
-        await uciRevert(
-          ipAddress,
-          sysauth,
-          useHttps,
-          config: 'dhcp',
-          context: mCtx,
-        );
+        await uciRevert(ipAddress, sysauth, useHttps, config: 'dhcp');
         return false;
       }
 
@@ -12691,13 +13346,7 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
     } catch (e, stack) {
       Logger.exception('addDnsmasqBlockedDomain failed', e, stack);
       try {
-        await uciRevert(
-          ipAddress,
-          sysauth,
-          useHttps,
-          config: 'dhcp',
-          context: mCtx,
-        );
+        await uciRevert(ipAddress, sysauth, useHttps, config: 'dhcp');
       } catch (_) {}
       return false;
     }
@@ -12708,10 +13357,8 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
     String ipAddress,
     String sysauth,
     bool useHttps,
-    String domain, {
-    BuildContext? context,
-  }) async {
-    final mCtx = mountedContext(context);
+    String domain,
+  ) async {
     final normalized = DomainValidator.normalize(domain);
     if (normalized == null || normalized.isEmpty) {
       Logger.warning('removeDnsmasqBlockedDomain: invalid domain "$domain"');
@@ -12726,7 +13373,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
         object: 'uci',
         method: 'get',
         params: {'config': 'dhcp'},
-        context: mCtx,
       );
       final sectionName = _findDnsmasqSection(getRes);
       if (sectionName == null) {
@@ -12762,16 +13408,9 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
             'section': sectionName,
             'option': 'address',
           },
-          context: mCtx,
         );
         if (delRes is List && delRes.isNotEmpty && delRes[0] != 0) {
-          await uciRevert(
-            ipAddress,
-            sysauth,
-            useHttps,
-            config: 'dhcp',
-            context: mCtx,
-          );
+          await uciRevert(ipAddress, sysauth, useHttps, config: 'dhcp');
           return false;
         }
       } else {
@@ -12786,16 +13425,9 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
             'section': sectionName,
             'values': {'address': updatedEntries},
           },
-          context: mCtx,
         );
         if (setRes is List && setRes.isNotEmpty && setRes[0] != 0) {
-          await uciRevert(
-            ipAddress,
-            sysauth,
-            useHttps,
-            config: 'dhcp',
-            context: mCtx,
-          );
+          await uciRevert(ipAddress, sysauth, useHttps, config: 'dhcp');
           return false;
         }
       }
@@ -12808,13 +13440,7 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
         timeout: 30,
       );
       if (!applied) {
-        await uciRevert(
-          ipAddress,
-          sysauth,
-          useHttps,
-          config: 'dhcp',
-          context: mCtx,
-        );
+        await uciRevert(ipAddress, sysauth, useHttps, config: 'dhcp');
         return false;
       }
 
@@ -12825,19 +13451,12 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
         object: 'uci',
         method: 'get',
         params: {'config': 'dhcp'},
-        context: mCtx,
       );
       if (verifyRes is! List || verifyRes.length < 2 || verifyRes[0] != 0) {
         Logger.warning(
           'removeDnsmasqBlockedDomain verification failed: RPC unreachable after apply',
         );
-        await uciRevert(
-          ipAddress,
-          sysauth,
-          useHttps,
-          config: 'dhcp',
-          context: mCtx,
-        );
+        await uciRevert(ipAddress, sysauth, useHttps, config: 'dhcp');
         return false;
       }
 
@@ -12855,13 +13474,7 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
         Logger.warning(
           'removeDnsmasqBlockedDomain verification failed: domain still present',
         );
-        await uciRevert(
-          ipAddress,
-          sysauth,
-          useHttps,
-          config: 'dhcp',
-          context: mCtx,
-        );
+        await uciRevert(ipAddress, sysauth, useHttps, config: 'dhcp');
         return false;
       }
 
@@ -12875,13 +13488,7 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
     } catch (e, stack) {
       Logger.exception('removeDnsmasqBlockedDomain failed', e, stack);
       try {
-        await uciRevert(
-          ipAddress,
-          sysauth,
-          useHttps,
-          config: 'dhcp',
-          context: mCtx,
-        );
+        await uciRevert(ipAddress, sysauth, useHttps, config: 'dhcp');
       } catch (_) {}
       return false;
     }
@@ -12891,10 +13498,8 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
   Future<DnsmasqServiceResult> reloadDnsmasq(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
-    final mCtx = mountedContext(context);
+    bool useHttps,
+  ) async {
     try {
       final res = await manageServiceAction(
         ipAddress,
@@ -12902,7 +13507,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
         useHttps,
         serviceName: 'dnsmasq',
         action: 'reload',
-        context: mCtx,
       );
       if (res) {
         return DnsmasqServiceResult.success();
@@ -12953,9 +13557,7 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
     bool useHttps, {
     required List<String> binaryCandidates,
     required List<String> args,
-    BuildContext? context,
   }) async {
-    final mCtx = mountedContext(context);
     dynamic lastException;
 
     for (final bin in binaryCandidates) {
@@ -12968,7 +13570,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
           object: 'file',
           method: 'exec',
           params: fileExecParams(bin, args),
-          context: mCtx,
         );
         final map = _unpackFileExecResponse(res);
         if (map != null) {
@@ -12991,7 +13592,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
           object: 'file',
           method: 'exec',
           params: fileExecArgs(bin, args),
-          context: mCtx,
         );
         final map = _unpackFileExecResponse(res);
         if (map != null) {
@@ -13018,9 +13618,7 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
     String sysauth,
     bool useHttps, {
     int lines = 200,
-    BuildContext? context,
   }) async {
-    final mCtx = mountedContext(context);
     try {
       // 1. Try logread with -l <lines>
       Map<String, dynamic>? map = await _execLogCommand(
@@ -13033,7 +13631,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
           'logread',
         ],
         args: ['-l', lines.toString()],
-        context: mCtx,
       );
 
       // If -l is unsupported or fails with non-zero code and empty stdout, fallback to bare logread
@@ -13051,7 +13648,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
             'logread',
           ],
           args: const [],
-          context: mCtx,
         );
       }
 
@@ -13106,9 +13702,7 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
     String sysauth,
     bool useHttps, {
     int lines = 200,
-    BuildContext? context,
   }) async {
-    final mCtx = mountedContext(context);
     try {
       // 1. Try dmesg with -r (raw records including priority prefix)
       Map<String, dynamic>? map = await _execLogCommand(
@@ -13117,7 +13711,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
         useHttps,
         binaryCandidates: const ['/bin/dmesg', '/usr/bin/dmesg', 'dmesg'],
         args: const ['-r'],
-        context: mCtx,
       );
 
       // If -r is unsupported or fails with non-zero code and empty stdout, fallback to bare dmesg
@@ -13131,7 +13724,6 @@ rm -f "$leasePath" /tmp/dhcp.leases /var/dhcp.leases /tmp/dnsmasq.leases /var/li
           useHttps,
           binaryCandidates: const ['/bin/dmesg', '/usr/bin/dmesg', 'dmesg'],
           args: const [],
-          context: mCtx,
         );
       }
 

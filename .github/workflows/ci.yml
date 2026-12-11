@@ -36,7 +36,7 @@ jobs:
       - name: Set Up Flutter
         uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
-          flutter-version: '3.47.1'
+          flutter-version: '3.50.2'
           channel: 'stable'
           cache: true
 
@@ -53,6 +53,12 @@ jobs:
         run: |
           python3 scripts/test_update_altstore_source.py
           python3 scripts/update_altstore_source.py --check
+
+      - name: Verify F-Droid Changelogs & Android Manifest
+        run: |
+          sh scripts/fdroid_changelog.sh --check
+          python3 scripts/test_verify_android_manifest.py
+          sh scripts/verify_android_manifest.sh --manifest android/app/src/main/AndroidManifest.xml --expected-target 37
 
       - name: Run Tests
         run: flutter test

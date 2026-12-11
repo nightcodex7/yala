@@ -7,7 +7,11 @@ import 'dart:io';
 
 import 'package:dio/dio.dart';
 import 'package:dio/io.dart';
+import 'package:yet_another_luci_app/config/feature_flags.dart';
+import 'package:yet_another_luci_app/services/local_network_permission_service.dart';
+import 'package:yet_another_luci_app/services/network_config_service.dart';
 import 'package:yet_another_luci_app/utils/gateway_utils.dart';
+import 'package:yet_another_luci_app/utils/http_client_manager.dart';
 
 /// Represents an OpenWrt / LuCI router discovered on the local network.
 class DiscoveredRouter {
@@ -57,6 +61,18 @@ class DiscoveryProgress {
   });
 }
 
+/// Terminal outcome classification for [RouterDiscoveryService.discoverRouters].
+enum DiscoveryScanStatus {
+  completed,
+  cancelled,
+  permissionBlocked,
+  permissionBridgeError,
+  permissionRevoked,
+  noActiveInterface,
+  notPrivateLan,
+  networkChanged,
+}
+
 /// Final outcome of a user-initiated LAN discovery scan.
 class DiscoveryScanResult {
   final String? localIp;
@@ -64,6 +80,10 @@ class DiscoveryScanResult {
   final bool cancelled;
   final bool hasActiveLanInterface;
   final bool isPrivateLan;
+  final DiscoveryScanStatus status;
+  final bool hasStalePartialResults;
+  final LocalNetworkPermissionStatus? permissionStatus;
+  final String? errorDetail;
 
   const DiscoveryScanResult({
     required this.localIp,
@@ -71,7 +91,19 @@ class DiscoveryScanResult {
     required this.cancelled,
     required this.hasActiveLanInterface,
     required this.isPrivateLan,
-  });
+    DiscoveryScanStatus? status,
+    this.hasStalePartialResults = false,
+    this.permissionStatus,
+    this.errorDetail,
+  }) : status =
+           status ??
+           (cancelled
+               ? DiscoveryScanStatus.cancelled
+               : !hasActiveLanInterface
+               ? DiscoveryScanStatus.noActiveInterface
+               : !isPrivateLan
+               ? DiscoveryScanStatus.notPrivateLan
+               : DiscoveryScanStatus.completed);
 }
 
 /// Cancellation handle for in-flight LAN discovery scans.
@@ -137,29 +169,46 @@ typedef TcpSocketConnector =
     Future<Socket> Function(String host, int port, Duration timeout);
 typedef DiscoveryHttpClientFactory = Dio Function(String ip, bool useHttps);
 typedef LocalIpv4Provider = Future<List<String>> Function();
+typedef NetworkInfoProvider = Future<DetectedNetworkInfo> Function();
+typedef DiscoveryPermissionChecker =
+    Future<LocalNetworkPermissionOutcome> Function();
 
 /// Safe, user-initiated two-phase OpenWrt / LuCI router discovery service.
 ///
-/// Phase 1: Bounded-concurrency TCP scan on ports 80 and 443 across the active RFC-1918 `/24` subnet.
+/// Phase 1: Bounded-concurrency TCP scan on ports 80 and 443 across the active RFC-1918 subnet.
 /// Phase 2: Sequential lightweight unauthenticated LuCI / rpcd fingerprinting per open host.
 class RouterDiscoveryService {
   static const int defaultMaxConcurrentSockets = 24;
+  static const int defaultMaxDiscoveryTargets = 1024;
   static const Duration defaultTcpTimeout = Duration(milliseconds: 400);
   static const Duration defaultProbeTimeout = Duration(milliseconds: 1500);
 
   final TcpSocketConnector _socketConnector;
   final DiscoveryHttpClientFactory? _httpClientFactory;
   final LocalIpv4Provider _localIpv4Provider;
+  final NetworkInfoProvider? _networkInfoProvider;
+  final DiscoveryPermissionChecker _permissionChecker;
+  final bool _hasCustomLocalIpv4Provider;
+  final bool _enableNativeDiscovery;
 
   RouterDiscoveryService({
     TcpSocketConnector? socketConnector,
     DiscoveryHttpClientFactory? httpClientFactory,
     LocalIpv4Provider? localIpv4Provider,
+    NetworkInfoProvider? networkInfoProvider,
+    DiscoveryPermissionChecker? permissionChecker,
+    bool enableNativeDiscovery = FeatureFlags.enableNativeNetworkDiscovery,
   }) : _socketConnector = socketConnector ?? _defaultSocketConnect,
        _httpClientFactory = httpClientFactory,
+       _hasCustomLocalIpv4Provider = localIpv4Provider != null,
        _localIpv4Provider =
            localIpv4Provider ??
-           (() => GatewayUtils.detectLocalLanIpv4s(onlyPrivateRfc1918: false));
+           (() => GatewayUtils.detectLocalLanIpv4s(onlyPrivateRfc1918: false)),
+       _networkInfoProvider = networkInfoProvider,
+       _permissionChecker =
+           permissionChecker ??
+           LocalNetworkPermissionService.checkPermissionDetailed,
+       _enableNativeDiscovery = enableNativeDiscovery;
 
   static Future<Socket> _defaultSocketConnect(
     String host,
@@ -197,6 +246,132 @@ class RouterDiscoveryService {
     return targets;
   }
 
+  /// Generates CIDR-bounded, deduplicated RFC-1918 IPv4 scan targets strictly inside
+  /// `(networkBase + 1 .. broadcast - 1)`, excluding network, broadcast, and [localIp],
+  /// capped at [maxTargets].
+  static List<String> buildDiscoveryTargets({
+    required String localIp,
+    int? prefixLength,
+    String? gatewayIp,
+    int maxTargets = defaultMaxDiscoveryTargets,
+  }) {
+    if (maxTargets <= 0 || !GatewayUtils.isRfc1918Ipv4(localIp)) {
+      return const [];
+    }
+    final selfInt = GatewayUtils.parseIpv4ToInt(localIp);
+    if (selfInt == null) return const [];
+
+    if (prefixLength == null) {
+      final legacy = buildSubnetScanTargets(localIp);
+      if (gatewayIp != null &&
+          GatewayUtils.isRfc1918Ipv4(gatewayIp) &&
+          gatewayIp != localIp) {
+        final combined = <String>[gatewayIp];
+        for (final ip in legacy) {
+          if (ip != gatewayIp) combined.add(ip);
+        }
+        return combined.take(maxTargets).toList();
+      }
+      return legacy.take(maxTargets).toList();
+    }
+
+    if (prefixLength == 0 || prefixLength >= 31 || prefixLength < 1) {
+      if (gatewayIp != null &&
+          GatewayUtils.isRfc1918Ipv4(gatewayIp) &&
+          gatewayIp != localIp) {
+        return [gatewayIp];
+      }
+      return const [];
+    }
+
+    final mask = ((-1 << (32 - prefixLength)) & 0xFFFFFFFF);
+    final networkBase = selfInt & mask;
+    final broadcast = (networkBase | (~mask & 0xFFFFFFFF)) & 0xFFFFFFFF;
+    final firstHost = networkBase + 1;
+    final lastHost = broadcast - 1;
+    if (firstHost > lastHost) return const [];
+
+    final seen = <int>{selfInt};
+    final targets = <String>[];
+
+    void addHostInt(int ipInt) {
+      final masked = ipInt & 0xFFFFFFFF;
+      if (masked < firstHost || masked > lastHost) return;
+      if (targets.length >= maxTargets) return;
+      if (!seen.add(masked)) return;
+      final formatted = GatewayUtils.intToIpv4(masked);
+      if (GatewayUtils.isRfc1918Ipv4(formatted)) {
+        targets.add(formatted);
+      }
+    }
+
+    int? validGatewayInt;
+    if (gatewayIp != null) {
+      final gwInt = GatewayUtils.parseIpv4ToInt(gatewayIp);
+      if (gwInt != null &&
+          gwInt >= firstHost &&
+          gwInt <= lastHost &&
+          gwInt != selfInt &&
+          GatewayUtils.isRfc1918Ipv4(GatewayUtils.intToIpv4(gwInt))) {
+        validGatewayInt = gwInt;
+        addHostInt(gwInt);
+      }
+    }
+
+    const priorityOctets = [1, 254, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    void addSlash24Block(int blockBase24, {bool priorityOnly = false}) {
+      if (targets.length >= maxTargets) return;
+      final normalizedBase = blockBase24 & 0xFFFFFF00;
+      for (final octet in priorityOctets) {
+        addHostInt(normalizedBase | octet);
+        if (targets.length >= maxTargets) return;
+      }
+      if (priorityOnly) return;
+      for (int octet = 0; octet <= 255; octet++) {
+        addHostInt(normalizedBase | octet);
+        if (targets.length >= maxTargets) return;
+      }
+    }
+
+    final List<int> seedBlocks = [
+      if (validGatewayInt != null) validGatewayInt & 0xFFFFFF00,
+      networkBase & 0xFFFFFF00,
+      selfInt & 0xFFFFFF00,
+    ];
+    for (final seed in seedBlocks) {
+      addSlash24Block(seed);
+      if (targets.length >= maxTargets) return targets;
+    }
+
+    if (prefixLength >= 22) {
+      // /22../30 spans at most 4 `/24` blocks (<= 1022 host addresses)
+      final startBlock = networkBase & 0xFFFFFF00;
+      final endBlock = broadcast & 0xFFFFFF00;
+      for (int blk = startBlock; blk <= endBlock; blk += 256) {
+        addSlash24Block(blk);
+        if (targets.length >= maxTargets) break;
+      }
+    } else {
+      // Wide subnets (/8../21): sweep common router octets systematically across key `/24` blocks
+      const commonRouterOctets = [1, 254, 2, 3, 253, 10];
+      final startBlock = networkBase & 0xFFFFFF00;
+      final endBlock = broadcast & 0xFFFFFF00;
+      final int totalBlocks = ((endBlock - startBlock) ~/ 256) + 1;
+      final int stepBlocks = totalBlocks <= 256
+          ? 1
+          : (totalBlocks / 256).ceil();
+      for (int idx = 0; idx < totalBlocks; idx += stepBlocks) {
+        final blk = startBlock + (idx * 256);
+        for (final octet in commonRouterOctets) {
+          addHostInt(blk | octet);
+          if (targets.length >= maxTargets) return targets;
+        }
+      }
+    }
+
+    return targets;
+  }
+
   static bool isPriorityRouterIp(String ipAddress) {
     final parts = ipAddress.split('.');
     if (parts.length != 4) return false;
@@ -226,8 +401,8 @@ class RouterDiscoveryService {
         final client = HttpClient();
         client.connectionTimeout = defaultProbeTimeout;
         client.badCertificateCallback = (cert, certHost, port) =>
-            GatewayUtils.isRfc1918Ipv4(certHost) ||
-            GatewayUtils.isRfc1918Ipv4(ipAddress);
+            HttpClientManager.isLocalOrPrivateHost(certHost) ||
+            HttpClientManager.isLocalOrPrivateHost(ipAddress);
         return client;
       };
       dio.httpClientAdapter = adapter;
@@ -343,22 +518,23 @@ class RouterDiscoveryService {
       statusCode == 307 ||
       statusCode == 308;
 
+  static final RegExp _titleTagRegex = RegExp(
+    r'<title[^>]*>([^<]{1,80})</title>',
+    caseSensitive: false,
+  );
+  static final RegExp _titleSuffixRegex = RegExp(
+    r'\s*[-|]\s*(LuCI|Overview|Login).*$',
+    caseSensitive: false,
+  );
+
   static String? _extractCleanTitleLabel(String body) {
-    final match = RegExp(
-      r'<title[^>]*>([^<]{1,80})</title>',
-      caseSensitive: false,
-    ).firstMatch(body);
+    final match = _titleTagRegex.firstMatch(body);
     if (match == null) return null;
     var title = match.group(1)?.trim() ?? '';
     if (title.isEmpty) return null;
 
     // Strip trailing LuCI / page suffixes so router hostname displays cleanly.
-    title = title
-        .replaceAll(
-          RegExp(r'\s*[-|]\s*(LuCI|Overview|Login).*$', caseSensitive: false),
-          '',
-        )
-        .trim();
+    title = title.replaceAll(_titleSuffixRegex, '').trim();
     final lower = title.toLowerCase();
     if (title.isEmpty ||
         lower == 'luci' ||
@@ -410,6 +586,11 @@ class RouterDiscoveryService {
     return false;
   }
 
+  static final RegExp _luciTitleRegex = RegExp(
+    r'<title[^>]*>[^<]*luci[^<]*</title>',
+    caseSensitive: false,
+  );
+
   Future<({bool isLuci, bool redirectToHttps, String? label})> _probeProtocol(
     String ipAddress,
     bool useHttps,
@@ -419,8 +600,27 @@ class RouterDiscoveryService {
       return (isLuci: false, redirectToHttps: false, label: null);
     }
 
-    final scheme = useHttps ? 'https' : 'http';
     final dio = _createProbeClient(ipAddress, useHttps);
+    try {
+      return await _probeProtocolWithClient(
+        ipAddress,
+        useHttps,
+        dio,
+        cancelToken,
+      );
+    } finally {
+      dio.close(force: true);
+    }
+  }
+
+  Future<({bool isLuci, bool redirectToHttps, String? label})>
+  _probeProtocolWithClient(
+    String ipAddress,
+    bool useHttps,
+    Dio dio,
+    DiscoveryCancelToken? cancelToken,
+  ) async {
+    final scheme = useHttps ? 'https' : 'http';
 
     // Probe 1: Lightweight GET /cgi-bin/luci/ (no redirects followed)
     bool shouldRunProbe2 = false;
@@ -458,10 +658,7 @@ class RouterDiscoveryService {
       final hasSysauthCookie = _hasSysauthCookie(response);
       final hasLuciLocation = locationLower.contains('/cgi-bin/luci');
       final hasUhttpdServer = serverHeader.contains('uhttpd');
-      final hasLuciTitle = RegExp(
-        r'<title[^>]*>[^<]*luci[^<]*</title>',
-        caseSensitive: false,
-      ).hasMatch(body);
+      final hasLuciTitle = _luciTitleRegex.hasMatch(body);
       final hasLuciBodyMarkers =
           body.contains('/luci-static/') ||
           body.contains('name="luci_username"') ||
@@ -632,41 +829,179 @@ class RouterDiscoveryService {
     Duration tcpTimeout = defaultTcpTimeout,
   }) async {
     final token = cancelToken ?? DiscoveryCancelToken();
-    final localIps = await _localIpv4Provider();
 
-    if (localIps.isEmpty) {
+    // Non-prompting preflight: abort before issuing any socket or interface work if blocked/broken.
+    final preflight = await _permissionChecker();
+    if (preflight.isBridgeError) {
+      return DiscoveryScanResult(
+        localIp: null,
+        routers: const [],
+        cancelled: false,
+        hasActiveLanInterface: false,
+        isPrivateLan: false,
+        status: DiscoveryScanStatus.permissionBridgeError,
+        permissionStatus: preflight.status,
+        errorDetail: preflight.detail,
+      );
+    }
+    if (!preflight.isAllowed) {
+      return DiscoveryScanResult(
+        localIp: null,
+        routers: const [],
+        cancelled: false,
+        hasActiveLanInterface: false,
+        isPrivateLan: false,
+        status: DiscoveryScanStatus.permissionBlocked,
+        permissionStatus: preflight.status,
+        errorDetail: preflight.detail,
+      );
+    }
+
+    if (token.isCancelled) {
+      return const DiscoveryScanResult(
+        localIp: null,
+        routers: [],
+        cancelled: true,
+        hasActiveLanInterface: false,
+        isPrivateLan: false,
+        status: DiscoveryScanStatus.cancelled,
+      );
+    }
+
+    String? detectedLocalIp;
+    int? detectedPrefixLength;
+    String? detectedGatewayIp;
+    String? detectedInterfaceName;
+
+    if (_enableNativeDiscovery &&
+        (_networkInfoProvider != null || !_hasCustomLocalIpv4Provider)) {
+      final detected = _networkInfoProvider != null
+          ? await _networkInfoProvider()
+          : await GatewayUtils.detectNetworkInfo(
+              enableNativeDiscovery: _enableNativeDiscovery,
+            );
+      detectedLocalIp = detected.localIp;
+      detectedPrefixLength = detected.prefixLength;
+      detectedGatewayIp = detected.gatewayIp;
+      detectedInterfaceName = detected.interfaceName;
+    } else {
+      final localIps = await _localIpv4Provider();
+      if (localIps.isEmpty) {
+        return DiscoveryScanResult(
+          localIp: null,
+          routers: const [],
+          cancelled: token.isCancelled,
+          hasActiveLanInterface: false,
+          isPrivateLan: false,
+          status: token.isCancelled
+              ? DiscoveryScanStatus.cancelled
+              : DiscoveryScanStatus.noActiveInterface,
+        );
+      }
+      final priv = localIps.firstWhere(
+        GatewayUtils.isRfc1918Ipv4,
+        orElse: () => '',
+      );
+      detectedLocalIp = priv.isNotEmpty ? priv : localIps.first;
+    }
+
+    if (detectedLocalIp == null || detectedLocalIp.isEmpty) {
       return DiscoveryScanResult(
         localIp: null,
         routers: const [],
         cancelled: token.isCancelled,
         hasActiveLanInterface: false,
         isPrivateLan: false,
+        status: token.isCancelled
+            ? DiscoveryScanStatus.cancelled
+            : DiscoveryScanStatus.noActiveInterface,
       );
     }
 
-    final privateIp = localIps.firstWhere(
-      GatewayUtils.isRfc1918Ipv4,
-      orElse: () => '',
-    );
-    if (privateIp.isEmpty) {
+    if (!GatewayUtils.isRfc1918Ipv4(detectedLocalIp)) {
       return DiscoveryScanResult(
-        localIp: localIps.first,
+        localIp: detectedLocalIp,
         routers: const [],
         cancelled: token.isCancelled,
         hasActiveLanInterface: true,
         isPrivateLan: false,
+        status: token.isCancelled
+            ? DiscoveryScanStatus.cancelled
+            : DiscoveryScanStatus.notPrivateLan,
       );
     }
 
-    final targets = buildSubnetScanTargets(privateIp);
-    final priorityTargets = targets.where(isPriorityRouterIp).toList();
+    final targets =
+        (_enableNativeDiscovery &&
+            (detectedPrefixLength != null || detectedGatewayIp != null))
+        ? buildDiscoveryTargets(
+            localIp: detectedLocalIp,
+            prefixLength: detectedPrefixLength,
+            gatewayIp: detectedGatewayIp,
+          )
+        : buildSubnetScanTargets(detectedLocalIp);
+    final priorityTargets = targets
+        .where((ip) => ip == detectedGatewayIp || isPriorityRouterIp(ip))
+        .toList();
     final remainingTargets = targets
-        .where((ip) => !isPriorityRouterIp(ip))
+        .where((ip) => ip != detectedGatewayIp && !isPriorityRouterIp(ip))
         .toList();
 
     final discovered = <DiscoveredRouter>[];
     final seenIps = <String>{};
     int completedHosts = 0;
+    DiscoveryScanStatus? checkpointTermination;
+    LocalNetworkPermissionStatus? checkpointPermStatus;
+    String? checkpointDetail;
+
+    Future<bool> validateBoundaryCheckpoint() async {
+      if (checkpointTermination != null) return false;
+      if (token.isCancelled) return false;
+
+      final perm = await _permissionChecker();
+      if (perm.isBridgeError) {
+        checkpointTermination = DiscoveryScanStatus.permissionBridgeError;
+        checkpointPermStatus = perm.status;
+        checkpointDetail = perm.detail;
+        token.cancel();
+        return false;
+      }
+      if (!perm.isAllowed) {
+        checkpointTermination = DiscoveryScanStatus.permissionRevoked;
+        checkpointPermStatus = perm.status;
+        checkpointDetail = perm.detail;
+        token.cancel();
+        return false;
+      }
+
+      if (_enableNativeDiscovery &&
+          (_networkInfoProvider != null || !_hasCustomLocalIpv4Provider)) {
+        String? currentIp;
+        String? currentIface;
+        if (_networkInfoProvider != null) {
+          final current = await _networkInfoProvider();
+          currentIp = current.localIp;
+          currentIface = current.interfaceName;
+        } else {
+          final snap = await NetworkConfigService.getActiveLanInfo();
+          if (snap != null) {
+            currentIp = snap.localIp;
+            currentIface = snap.interfaceName;
+          }
+        }
+        final ipChanged = currentIp != null && currentIp != detectedLocalIp;
+        final ifaceChanged =
+            detectedInterfaceName != null &&
+            currentIface != null &&
+            currentIface != detectedInterfaceName;
+        if (ipChanged || ifaceChanged) {
+          checkpointTermination = DiscoveryScanStatus.networkChanged;
+          token.cancel();
+          return false;
+        }
+      }
+      return true;
+    }
 
     void notifyProgress() {
       onProgress?.call(
@@ -711,16 +1046,33 @@ class RouterDiscoveryService {
 
     // Scan high-probability gateway/AP addresses (.1, .254, .2..10) first for fast UI feedback.
     await runWave(priorityTargets);
-    if (!token.isCancelled) {
+    if (await validateBoundaryCheckpoint() && remainingTargets.isNotEmpty) {
       await runWave(remainingTargets);
     }
+    await validateBoundaryCheckpoint();
+
+    final finalStatus =
+        checkpointTermination ??
+        (token.isCancelled
+            ? DiscoveryScanStatus.cancelled
+            : DiscoveryScanStatus.completed);
+    final stale =
+        discovered.isNotEmpty &&
+        (finalStatus == DiscoveryScanStatus.permissionRevoked ||
+            finalStatus == DiscoveryScanStatus.permissionBridgeError ||
+            finalStatus == DiscoveryScanStatus.networkChanged ||
+            finalStatus == DiscoveryScanStatus.cancelled);
 
     return DiscoveryScanResult(
-      localIp: privateIp,
+      localIp: detectedLocalIp,
       routers: List.unmodifiable(discovered),
       cancelled: token.isCancelled,
       hasActiveLanInterface: true,
       isPrivateLan: true,
+      status: finalStatus,
+      hasStalePartialResults: stale,
+      permissionStatus: checkpointPermStatus ?? preflight.status,
+      errorDetail: checkpointDetail,
     );
   }
 }

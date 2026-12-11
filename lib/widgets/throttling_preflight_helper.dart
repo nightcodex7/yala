@@ -5,8 +5,10 @@ import 'package:flutter/material.dart';
 import 'package:yet_another_luci_app/design/luci_design_system.dart';
 import 'package:yet_another_luci_app/l10n/app_localizations.dart';
 import 'package:yet_another_luci_app/models/client_speed_limit.dart';
+import 'package:yet_another_luci_app/models/rpc_result.dart';
 import 'package:yet_another_luci_app/modules/core/luci_module_registry.dart';
 import 'package:yet_another_luci_app/state/app_state.dart';
+import 'package:yet_another_luci_app/widgets/biometric_gate_helper.dart';
 import 'package:yet_another_luci_app/widgets/luci_toast.dart';
 import 'package:yet_another_luci_app/widgets/package_install_dialog.dart';
 
@@ -47,44 +49,94 @@ Future<bool> showThrottlingPackageInstallFlow(
 
   if (confirmed != true || !context.mounted) return false;
 
+  if (appState.biometricPreferences.requireForPackageChanges) {
+    final gate = await BiometricGateHelper.verify(
+      context,
+      appState: appState,
+      localizedReason:
+          l10n?.biometricPromptReasonPackageChanges ??
+          'Authenticate to install or uninstall router packages',
+    );
+    if (!context.mounted || !gate.isVerified) return false;
+  }
+
   const actionKey = 'throttling_package_install';
+  final installingTitle = l10n?.pkgInstallingToast(pkg) ?? 'Installing $pkg...';
+  final successTitle =
+      l10n?.pkgInstalledSuccess(pkg) ?? '$pkg installed successfully.';
+  final failTitle = l10n?.modSqmInstallFailedTitle ?? 'Installation Failed';
+
   context.showToastLoading(
-    l10n?.pkgInstallingToast(pkg) ?? 'Installing $pkg...',
+    installingTitle,
     actionKey: actionKey,
+    timeout: const Duration(seconds: 120),
   );
 
-  final res = await appState.installBandwidthThrottlingPackages(
-    routerId: routerId,
-    onUpdatingPackageLists: () {
-      if (context.mounted) {
-        context.showToastLoading(
-          'Updating package lists...',
-          actionKey: actionKey,
-        );
-      }
-    },
-    onInstallingPackage: () {
-      if (context.mounted) {
-        context.showToastLoading(
-          l10n?.pkgInstallingToast(pkg) ?? 'Installing $pkg...',
-          actionKey: actionKey,
-        );
-      }
-    },
-  );
+  late final RpcResult<String> res;
+  try {
+    res = await appState.installBandwidthThrottlingPackages(
+      routerId: routerId,
+      onUpdatingPackageLists: () {
+        if (context.mounted) {
+          context.showToastLoading(
+            'Updating package lists...',
+            actionKey: actionKey,
+            timeout: const Duration(seconds: 120),
+          );
+        }
+      },
+      onInstallingPackage: () {
+        if (context.mounted) {
+          context.showToastLoading(
+            installingTitle,
+            actionKey: actionKey,
+            timeout: const Duration(seconds: 120),
+          );
+        }
+      },
+    );
+  } catch (e) {
+    LuciToastManager.dismissAllLoading();
+    LuciToastManager.safeShowError(
+      context.mounted ? context : null,
+      failTitle,
+      subtitle: LuciToastManager.parseErrorReason(e),
+      actionKey: actionKey,
+    );
+    return false;
+  }
 
-  if (!context.mounted) return res.isSuccess;
+  if (!context.mounted) {
+    LuciToastManager.dismissAllLoading();
+    if (res.isSuccess) {
+      LuciToastManager.safeShowSuccess(
+        null,
+        successTitle,
+        actionKey: actionKey,
+      );
+    } else {
+      LuciToastManager.safeShowError(
+        null,
+        failTitle,
+        subtitle: res.userFriendlyPackageError,
+        actionKey: actionKey,
+      );
+    }
+    return res.isSuccess;
+  }
 
   if (res.isSuccess) {
-    context.showToastSuccess(
-      l10n?.pkgInstalledSuccess(pkg) ?? '$pkg installed successfully.',
+    LuciToastManager.safeShowSuccess(
+      context,
+      successTitle,
       actionKey: actionKey,
     );
     return true;
   }
 
-  context.showToastError(
-    l10n?.modSqmInstallFailedTitle ?? 'Installation Failed',
+  LuciToastManager.safeShowError(
+    context,
+    failTitle,
     subtitle: res.userFriendlyPackageError,
     actionKey: actionKey,
   );

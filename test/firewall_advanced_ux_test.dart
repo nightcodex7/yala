@@ -1063,8 +1063,19 @@ void main() {
         );
         expect(isLuciRisk, isTrue);
 
-        // DROP rule on custom SSH port 2222
+        // DROP rule on custom SSH port 2222 targeting device input
         final isSshRisk = await SelfDeviceGuard.isManagementLockoutRisk(
+          target: 'REJECT',
+          srcZone: 'lan',
+          destZone: '',
+          destPort: '2222',
+          proto: 'tcp',
+          routerId: testRouterId,
+        );
+        expect(isSshRisk, isTrue);
+
+        // Intra-zone lan -> lan drop without router destIp does not block router input
+        final isIntraLanSafe = await SelfDeviceGuard.isManagementLockoutRisk(
           target: 'REJECT',
           srcZone: 'lan',
           destZone: 'lan',
@@ -1072,7 +1083,21 @@ void main() {
           proto: 'tcp',
           routerId: testRouterId,
         );
-        expect(isSshRisk, isTrue);
+        expect(isIntraLanSafe, isFalse);
+
+        // Intra-zone drop explicitly targeting router IP IS blocked
+        final isExplicitRouterIpRisk =
+            await SelfDeviceGuard.isManagementLockoutRisk(
+              target: 'REJECT',
+              srcZone: 'lan',
+              destZone: 'lan',
+              destIp: '192.168.1.1',
+              destPort: '2222',
+              proto: 'tcp',
+              routerId: testRouterId,
+              targetRouterIp: '192.168.1.1',
+            );
+        expect(isExplicitRouterIpRisk, isTrue);
 
         // FirewallValidator.checkManagementPortSafety also detects custom management ports
         const forwardToCustomLuci = FirewallPortForwarding(
@@ -1391,15 +1416,29 @@ void main() {
 
         // Clear only routerA
         SelfDeviceGuard.clearDiscoveredManagementPorts(routerA);
-        // routerA now has standard ports, routerB still has its custom port
+        // routerA now has standard ports, routerB still has its custom port (no bleed)
         expect(
           SelfDeviceGuard.getDiscoveredManagementPorts(routerA),
           isNot(contains(8443)),
         );
         expect(
+          SelfDeviceGuard.getDiscoveredManagementPorts(routerA),
+          isNot(contains(9443)),
+        );
+        expect(
           SelfDeviceGuard.getDiscoveredManagementPorts(routerB),
           contains(9443),
         );
+
+        // FirewallCustomRule missing 'dest' parses as '' (Device input) and omits 'dest' in UCI
+        final inputRule = FirewallCustomRule.fromJson('r_input', {
+          '.name': 'r_input',
+          'name': 'Allow-DNS',
+          'src': 'lan',
+          'target': 'ACCEPT',
+        });
+        expect(inputRule.destZone, equals(''));
+        expect(inputRule.toUciValues().containsKey('dest'), isFalse);
 
         // Global clear
         SelfDeviceGuard.clearDiscoveredManagementPorts();

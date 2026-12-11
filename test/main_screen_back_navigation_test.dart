@@ -23,6 +23,10 @@ void main() {
       appState.markReviewerNoticeShown();
     });
 
+    tearDown(() {
+      AppState.instance.cancelThroughputTimer();
+    });
+
     testWidgets(
       'Pressing back on a secondary tab returns to Dashboard tab without closing app',
       (WidgetTester tester) async {
@@ -112,6 +116,16 @@ void main() {
         await tester.binding.handlePopRoute();
         await tester.pumpAndSettle();
         expect(find.text('Exit Yala?'), findsOneWidget);
+
+        AppState.instance.cancelThroughputTimer();
+        await tester.pumpWidget(const SizedBox.shrink());
+        for (var i = 0; i < 6; i++) {
+          await tester.pump(const Duration(milliseconds: 350));
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+        }
+        await tester.pump(const Duration(milliseconds: 350));
       },
     );
 

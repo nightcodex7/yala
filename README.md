@@ -26,13 +26,17 @@
     <a href="https://github.com/nightcodex7/yala/releases/tag/v2.8.14-beta-ipa">
       <b>iOS Beta IPA Available on GitHub Releases</b>
     </a>
+    &nbsp;•&nbsp;
+    <a href="docs/ALTSTORE_SIDESTORE.md">
+      <b>Install via AltStore &amp; SideStore</b>
+    </a>
   </p>
 
   <p>
     <a href="#key-features">Features</a> •
     <a href="#supported-devices--compatibility">Compatibility</a> •
     <a href="#screenshots">Screenshots</a> •
-    <a href="#router-requirements--setup">Router Setup</a> •
+    <a href="#router-requirements--setup">Router Setup</a>
     <!-- <a href="#building--running">Build from Source</a> •
     <a href="PRIVACY_POLICY.md">Privacy Policy</a> -->
   </p>
@@ -63,7 +67,7 @@ Use YALA on your home LAN or over VPN to watch live wired and wireless client tr
 
 ### Mobile & Tablet Form Factors
 
-- **Phones:** Android (7.0 Nougat through Android 16) and iPhone (iOS 15.0+).
+- **Phones:** Android (7.0 Nougat through Android 17) and iPhone (iOS 15.0+).
 - **Tablets & iPads:** Multi-column adaptive layouts for Android tablets and iPadOS split views.
 - **Foldables & ChromeOS:** Hinge/fold-aware layouts for foldable phones and Chromebook Android runtimes, plus Android XR support.
 
@@ -386,6 +390,7 @@ yala/
 │   ├── images/                # Brand graphics & logos
 │   ├── mock/                  # Mock diagnostic data for reviewer mode
 │   └── screenshots/           # Phone and Tab/ tablet screenshots
+├── docs/                      # AltStore & SideStore installation guide
 ├── fastlane/                  # Google Play & F-Droid store metadata and changelogs
 ├── fdroid-metadata/           # F-Droid build metadata
 ├── ios/                       # iOS/iPadOS runner & Podfile configurations
@@ -424,9 +429,10 @@ yala/
 │   ├── utils/                 # Security guardrails, HTTP client managers & platform utilities
 │   ├── widgets/               # Shared UI widgets, gauges, preflight dialogs & charts
 │   └── main.dart              # Application entry point & LicenseRegistry setup
-├── scripts/                   # F-Droid changelog sync & release scripts
+├── scripts/                   # F-Droid changelog sync, AltStore/SideStore & release scripts
 ├── store-badges/              # Store and release download badges
 ├── test/                      # Unit, widget, and integration tests
+├── altstore.json              # AltStore & SideStore compatible source manifest
 ├── pubspec.yaml               # Flutter package specification & dependencies
 ├── CHANGELOG.md               # Version history
 ├── CONTRIBUTING.md            # Contributor guidelines
@@ -452,8 +458,12 @@ YALA connects directly to your OpenWrt router over HTTP or HTTPS. Most stock Ope
 ```bash
 opkg update
 opkg install luci-mod-rpc rpcd-mod-luci rpcd-mod-iwinfo luci-mod-status
+[ -x /etc/init.d/uhttpd ] && opkg install uhttpd-mod-ubus && /etc/init.d/uhttpd restart
 /etc/init.d/rpcd restart
 ```
+
+> [!NOTE]
+> OpenWrt 19.07 and minimal custom builds may omit `uhttpd-mod-ubus`, which exposes the `/ubus` HTTP JSON-RPC endpoint that YALA uses (skip `uhttpd-mod-ubus` on `nginx`-based firmware). If `/ubus` is missing during login, YALA detects it automatically and offers a one-click SSH installer.
 
 ### OpenWrt 24.10, 25.x & Snapshots (APK)
 
@@ -488,10 +498,10 @@ apk add rpcd-mod-luci rpcd-mod-iwinfo luci-mod-status
 
 ### Prerequisites
 
-- **Flutter SDK:** 3.47.1+ (minimum 3.32.0+ for Dart `^3.8.1`)
-- **Dart SDK:** 3.8.1+
+- **Flutter SDK:** 3.50.2+ (minimum 3.32.0+ for Dart `^3.8.1`; `3.50.2+` required for Android 17)
+- **Dart SDK:** 3.14.2+ (`^3.8.1` in `pubspec.yaml`)
 - **JDK:** OpenJDK 21 (17+ supported)
-- **Android SDK:** API level 36/37 (`compileSdk 37`, `targetSdk 36`)
+- **Android SDK:** API level 37 (`compileSdk 37`, `targetSdk 37`)
 - **Xcode:** 15.0+ (optional, for macOS/iOS builds)
 
 ### Quick Local Run
@@ -521,13 +531,13 @@ flutter run
   ```bash
   flutter build apk --release --split-per-abi --flavor community
   ```
-  *(Outputs architecture-specific APKs for `arm64-v8a`, `armeabi-v7a`, and `x86_64`; pass `--dart-define=FDROID_BUILD=true` for an F-Droid-style FOSS build without GitHub update checks.)*
+  *(Outputs architecture-specific APKs for `arm64-v8a`, `armeabi-v7a`, and `x86_64`. Standard Community builds query GitHub Releases when checking for updates; pass `--dart-define=FDROID_BUILD=true` for an F-Droid build, which disables GitHub update checks and instead queries the official F-Droid API (`https://f-droid.org/api/v1/packages/com.nightcode.luci`) so F-Droid users receive updates directly from their F-Droid distribution channel.)*
 
-- **iOS Unsigned IPA (Local / CI):**
+- **iOS Unsigned IPA (Local / CI & AltStore / SideStore):**
   ```bash
   flutter build ios --no-codesign --release
   ```
-  *(Or run the manual `.github/workflows/build-ipa.yml` workflow. Pre-built test IPAs are published on [GitHub Releases](https://github.com/nightcodex7/yala/releases/tag/v2.8.14-beta-ipa).)*
+  *(Or run `.github/workflows/build-ipa.yml` — set `publish_release: true` or push a `v*-beta-ipa` tag to attach the IPA to GitHub Releases and auto-update [`altstore.json`](altstore.json). Users can add `https://raw.githubusercontent.com/nightcodex7/yala/main/altstore.json` in AltStore or SideStore; see [docs/ALTSTORE_SIDESTORE.md](docs/ALTSTORE_SIDESTORE.md) for full instructions, or download IPAs directly from [GitHub Releases](https://github.com/nightcodex7/yala/releases/tag/v2.8.14-beta-ipa).)*
 
 </details>
 
@@ -539,13 +549,17 @@ flutter run
 <summary><b>Show Contribution Guidelines &amp; Workflow</b></summary>
 <br>
 
-Contributions, bug reports, and suggestions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) before submitting pull requests.
+Contributions, bug reports, and suggestions are welcome via [GitHub Issues](https://github.com/nightcodex7/yala/issues)!
 
+> [!NOTE]
+> **Pull Requests Currently Closed:** Pull requests are currently closed and will be enabled soon. In the meantime, please use GitHub Issues to report bugs or suggest features — see [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
+
+<!--
 1. Fork this repository on GitHub (`nightcodex7/yala`).
 2. Create your feature branch (`git checkout -b feature/your-feature-name`).
 3. Commit your changes (`git commit -m 'feat: description of change'`).
 4. Push to the branch (`git push origin feature/your-feature-name`).
-5. Open a Pull Request.
+5. Open a Pull Request. -->
 
 </details>
 

@@ -68,6 +68,22 @@ class RpcResult<T> {
         lower.contains('satisfy constraints');
   }
 
+  /// Returns true if the RPC error indicates the overlay / root filesystem is read-only.
+  bool get isReadOnlyFilesystem {
+    if (errorMessage == null) return false;
+    return errorMessage!.toLowerCase().contains('read-only file system');
+  }
+
+  /// Returns true when a package install failed solely due to a missing/stale
+  /// feed index and can safely be retried after running `updatePackageLists()`.
+  bool get shouldRetryAfterFeedUpdate =>
+      !isSuccess &&
+      !isInsufficientStorage &&
+      !isMemoryExhausted &&
+      !isPermissionDenied &&
+      !isReadOnlyFilesystem &&
+      isMissingPackageIndex;
+
   /// Extracts a clean, concise, human-readable error reason for any failed action (service toggle,
   /// SSID change, client ban, backup restore, etc.).
   ///

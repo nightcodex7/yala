@@ -4,6 +4,7 @@
 
 import 'package:flutter/material.dart';
 import 'package:yet_another_luci_app/design/luci_design_system.dart';
+import 'package:yet_another_luci_app/design/luci_theme.dart';
 import 'package:yet_another_luci_app/l10n/app_localizations.dart';
 
 class LuciAppBar extends StatelessWidget implements PreferredSizeWidget {
@@ -41,11 +42,24 @@ class LuciAppBar extends StatelessWidget implements PreferredSizeWidget {
     final canPop = ModalRoute.of(context)?.canPop ?? false;
     final effectiveShowBack = showBack ?? canPop;
 
+    final tokens = theme.extension<LuciAppearanceTokens>();
+    final isAmoled = tokens?.isAmoled ?? false;
+    final resolvedBackgroundColor =
+        backgroundColor ?? theme.colorScheme.surface;
+    final overlayStyle = LuciTheme.overlayStyleForBackground(
+      topBackground: resolvedBackgroundColor,
+      bottomBackground: theme.brightness == Brightness.dark
+          ? Colors.black
+          : Colors.white,
+      scaffoldFallback:
+          tokens?.scaffoldBackground ?? theme.scaffoldBackgroundColor,
+    );
+
     return AppBar(
       automaticallyImplyLeading: false,
-      backgroundColor: backgroundColor ?? theme.colorScheme.surface,
+      backgroundColor: resolvedBackgroundColor,
       elevation: effectiveElevation,
-      scrolledUnderElevation: effectiveScrolledElevation,
+      scrolledUnderElevation: isAmoled ? 0.0 : effectiveScrolledElevation,
       centerTitle: effectiveCenterTitle,
       titleSpacing: effectiveShowBack ? null : 16.0,
       leading: effectiveShowBack
@@ -73,15 +87,12 @@ class LuciAppBar extends StatelessWidget implements PreferredSizeWidget {
                 )
               : null),
       actions: actions,
-      shadowColor: theme.shadowColor,
-      surfaceTintColor: theme.colorScheme.surfaceTint,
-      systemOverlayStyle: Theme.of(context).brightness == Brightness.dark
-          ? Theme.of(context).appBarTheme.systemOverlayStyle?.copyWith(
-              statusBarBrightness: Brightness.dark,
-            )
-          : Theme.of(context).appBarTheme.systemOverlayStyle?.copyWith(
-              statusBarBrightness: Brightness.light,
-            ),
+      shadowColor: isAmoled ? Colors.transparent : theme.shadowColor,
+      surfaceTintColor: isAmoled
+          ? Colors.transparent
+          : (theme.appBarTheme.surfaceTintColor ??
+                theme.colorScheme.surfaceTint),
+      systemOverlayStyle: overlayStyle,
     );
   }
 

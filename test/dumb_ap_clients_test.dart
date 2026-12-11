@@ -2,7 +2,6 @@
 // Copyright (C) 2025-2026 cogwheel0
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import 'package:flutter/material.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:yet_another_luci_app/models/client.dart';
@@ -24,9 +23,8 @@ class _FakeAggregationApiService implements IApiService {
     String ipAddress,
     String username,
     String password,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     return AuthResult.success('fake-token', actualUseHttps: useHttps);
   }
 
@@ -36,7 +34,6 @@ class _FakeAggregationApiService implements IApiService {
     required String ipAddress,
     required String sysauth,
     required bool useHttps,
-    BuildContext? context,
   }) async {
     return wirelessStationsByIp[ipAddress] ??
         <String, List<Map<String, dynamic>>>{};
@@ -50,7 +47,6 @@ class _FakeAggregationApiService implements IApiService {
     required String object,
     required String method,
     Map<String, dynamic>? params,
-    BuildContext? context,
   }) async {
     if (method == 'getDHCPLeases') {
       return [
@@ -66,7 +62,6 @@ class _FakeAggregationApiService implements IApiService {
     required String ipAddress,
     required String sysauth,
     required bool useHttps,
-    BuildContext? context,
   }) async {
     return hostHintsByIp[ipAddress] ?? <String, Map<String, dynamic>>{};
   }

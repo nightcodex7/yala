@@ -2,16 +2,24 @@
 // Copyright (C) 2025-2026 cogwheel0
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:yet_another_luci_app/models/client.dart';
 import 'package:yet_another_luci_app/models/dashboard_preferences.dart';
 import 'package:yet_another_luci_app/models/router.dart' as model;
+import 'package:yet_another_luci_app/modules/charting/services/metrics_chart_engine.dart';
+import 'package:yet_another_luci_app/modules/diagnostics/controllers/diagnostics_controller.dart';
+import 'package:yet_another_luci_app/modules/diagnostics/controllers/dns_benchmark_controller.dart';
+import 'package:yet_another_luci_app/modules/diagnostics/controllers/speed_test_controller.dart';
+import 'package:yet_another_luci_app/modules/network_diagnostic/controllers/network_diagnostic_controller.dart';
 import 'package:yet_another_luci_app/services/interfaces/api_service_interface.dart';
 import 'package:yet_another_luci_app/services/interfaces/auth_service_interface.dart';
 import 'package:yet_another_luci_app/services/router_service.dart';
 import 'package:yet_another_luci_app/services/secure_storage_service.dart';
 import 'package:yet_another_luci_app/services/throughput_service.dart';
+import 'package:yet_another_luci_app/state/app_state.dart';
 import 'package:yet_another_luci_app/state/controllers/client_controller.dart';
 import 'package:yet_another_luci_app/state/controllers/dashboard_controller.dart';
 import 'package:yet_another_luci_app/state/controllers/session_controller.dart';
@@ -87,7 +95,6 @@ class MockApiService implements IApiService {
     required String object,
     required String method,
     Map<String, dynamic>? params,
-    dynamic context,
   }) async {
     callCount++;
     final key = '$object.$method';
@@ -137,7 +144,6 @@ class MockApiService implements IApiService {
     required String ipAddress,
     required String sysauth,
     required bool useHttps,
-    dynamic context,
   }) async => {};
 
   @override
@@ -146,7 +152,6 @@ class MockApiService implements IApiService {
     required String sysauth,
     required bool useHttps,
     required String interface,
-    dynamic context,
   }) async => null;
 
   @override
@@ -352,5 +357,113 @@ void main() {
       await sessionController.selectRouter(router.id);
       expect(sessionResetCount, greaterThan(initialResets));
     });
+  });
+
+  group('Session Epoch & Scoped Provider Reset Tests', () {
+    setUp(() async {
+      FlutterSecureStorage.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues({});
+      await AppState.instance.initializationFuture;
+      AppState.instance.setDashboardTabActive(false);
+      AppState.instance.cancelThroughputTimer();
+      AppState.instance.setApiServiceForTesting(MockApiService());
+      AppState.instance.setAuthServiceForTesting(MockAuthService());
+    });
+
+    tearDown(() async {
+      final appState = AppState.instance;
+      appState.setDashboardTabActive(false);
+      appState.cancelThroughputTimer();
+      await appState.logout();
+    });
+
+    test(
+      'selectRouter and logout bump sessionEpoch and recreate all diagnostics/charting providers',
+      () async {
+        final appState = AppState.instance;
+        final routerA = model.Router(
+          id: 'scope_router_a',
+          ipAddress: '192.168.10.1',
+          username: 'root',
+          password: 'pwA',
+          useHttps: false,
+          name: 'Router A',
+        );
+        final routerB = model.Router(
+          id: 'scope_router_b',
+          ipAddress: '192.168.20.1',
+          username: 'root',
+          password: 'pwB',
+          useHttps: false,
+          name: 'Router B',
+        );
+        await appState.routerService?.addRouter(routerA);
+        await appState.routerService?.addRouter(routerB);
+        await appState.selectRouter(routerA.id);
+
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
+
+        final initialEpoch = appState.sessionEpoch;
+        expect(appState.activeRouterSessionScope, endsWith(':scope_router_a'));
+
+        final diag1 = container.read(diagnosticsControllerProvider.notifier);
+        final netDiag1 = container.read(
+          networkDiagnosticControllerProvider.notifier,
+        );
+        final dns1 = container.read(dnsBenchmarkControllerProvider.notifier);
+        final speed1 = container.read(speedTestControllerProvider.notifier);
+        final chart1 = container.read(metricsChartEngineProvider.notifier);
+
+        chart1.addSample(cpuUsage: 45, ramUsage: 60, rxRate: 1200, txRate: 300);
+        expect(chart1.state.cpuBuffer, isNotEmpty);
+
+        // Selecting the same router ID must NOT spuriously bump sessionEpoch.
+        await appState.selectRouter(routerA.id);
+        appState.cancelThroughputTimer();
+        expect(appState.sessionEpoch, equals(initialEpoch));
+        expect(
+          identical(
+            chart1,
+            container.read(metricsChartEngineProvider.notifier),
+          ),
+          isTrue,
+        );
+
+        // Switching to Router B must bump sessionEpoch and recreate all scoped controllers.
+        await appState.selectRouter(routerB.id);
+        appState.cancelThroughputTimer();
+        expect(appState.sessionEpoch, equals(initialEpoch + 1));
+        expect(
+          appState.activeRouterSessionScope,
+          equals('${appState.sessionEpoch}:scope_router_b'),
+        );
+
+        final diag2 = container.read(diagnosticsControllerProvider.notifier);
+        final netDiag2 = container.read(
+          networkDiagnosticControllerProvider.notifier,
+        );
+        final dns2 = container.read(dnsBenchmarkControllerProvider.notifier);
+        final speed2 = container.read(speedTestControllerProvider.notifier);
+        final chart2 = container.read(metricsChartEngineProvider.notifier);
+
+        expect(identical(diag1, diag2), isFalse);
+        expect(identical(netDiag1, netDiag2), isFalse);
+        expect(identical(dns1, dns2), isFalse);
+        expect(identical(speed1, speed2), isFalse);
+        expect(identical(chart1, chart2), isFalse);
+        expect(chart2.state.cpuBuffer, isEmpty);
+
+        // Logging out must also bump sessionEpoch and reset scoped controllers.
+        final epochBeforeLogout = appState.sessionEpoch;
+        await appState.logout();
+        expect(appState.sessionEpoch, greaterThan(epochBeforeLogout));
+
+        final diag3 = container.read(diagnosticsControllerProvider.notifier);
+        final chart3 = container.read(metricsChartEngineProvider.notifier);
+        expect(identical(diag2, diag3), isFalse);
+        expect(identical(chart2, chart3), isFalse);
+      },
+    );
   });
 }

@@ -640,4 +640,136 @@ void main() {
       },
     );
   });
+
+  group('Release A CIDR-Bounded Discovery & Feature Flag', () {
+    test(
+      'RouterDiscoveryService buildDiscoveryTargets satisfies CIDR invariants across /8 to /30',
+      () {
+        for (final entry
+            in <({String ip, int? prefix, String? gw, int expectedMax})>[
+              (ip: '10.10.20.42', prefix: 8, gw: '10.0.0.1', expectedMax: 1024),
+              (
+                ip: '172.16.5.42',
+                prefix: 16,
+                gw: '172.16.0.1',
+                expectedMax: 1024,
+              ),
+              (
+                ip: '192.168.12.50',
+                prefix: 20,
+                gw: '192.168.0.1',
+                expectedMax: 1024,
+              ),
+              (
+                ip: '192.168.5.50',
+                prefix: 22,
+                gw: '192.168.4.1',
+                expectedMax: 1021,
+              ),
+              (
+                ip: '192.168.1.90',
+                prefix: 26,
+                gw: '192.168.1.65',
+                expectedMax: 61,
+              ),
+              (
+                ip: '192.168.1.6',
+                prefix: 30,
+                gw: '192.168.1.5',
+                expectedMax: 1,
+              ),
+            ]) {
+          final targets = RouterDiscoveryService.buildDiscoveryTargets(
+            localIp: entry.ip,
+            prefixLength: entry.prefix,
+            gatewayIp: entry.gw,
+            maxTargets: 1024,
+          );
+          expect(targets, isNotEmpty);
+          expect(targets.length, lessThanOrEqualTo(entry.expectedMax));
+          expect(targets.length, equals(targets.toSet().length));
+          expect(targets, contains(entry.gw));
+          expect(targets, isNot(contains(entry.ip)));
+
+          for (final target in targets) {
+            expect(GatewayUtils.isRfc1918Ipv4(target), isTrue);
+            expect(
+              GatewayUtils.isIpInSubnet(target, entry.ip, entry.prefix),
+              isTrue,
+              reason:
+                  '$target should lie strictly inside ${entry.ip}/${entry.prefix}',
+            );
+          }
+        }
+
+        // /30 specific checks: 192.168.1.4/30 valid hosts are .5 and .6 (self is .6 -> only .5)
+        expect(
+          RouterDiscoveryService.buildDiscoveryTargets(
+            localIp: '192.168.1.6',
+            prefixLength: 30,
+            gatewayIp: '192.168.1.5',
+          ),
+          equals(['192.168.1.5']),
+        );
+
+        // /0, /31, /32 mean no CIDR scan (only valid non-self gatewayIp if supplied)
+        expect(
+          RouterDiscoveryService.buildDiscoveryTargets(
+            localIp: '192.168.1.42',
+            prefixLength: 32,
+          ),
+          isEmpty,
+        );
+        expect(
+          RouterDiscoveryService.buildDiscoveryTargets(
+            localIp: '192.168.1.42',
+            prefixLength: 31,
+            gatewayIp: '192.168.1.43',
+          ),
+          equals(['192.168.1.43']),
+        );
+      },
+    );
+
+    test(
+      'discoverRouters honors enableNativeDiscovery=false fallback and /16 CIDR gateway priority',
+      () async {
+        final scannedTargets = <String>[];
+        final disabledService = RouterDiscoveryService(
+          enableNativeDiscovery: false,
+          localIpv4Provider: () async => ['172.16.5.42'],
+          networkInfoProvider: () async => const DetectedNetworkInfo(
+            localIp: '172.16.5.42',
+            gatewayIp: '172.16.0.1',
+            prefixLength: 16,
+          ),
+          socketConnector: (host, port, _) async {
+            scannedTargets.add(host);
+            throw const SocketException('closed');
+          },
+        );
+        await disabledService.discoverRouters(maxConcurrentSockets: 8);
+        expect(scannedTargets.toSet(), hasLength(253));
+        expect(scannedTargets, contains('172.16.5.1'));
+        expect(scannedTargets, isNot(contains('172.16.0.1')));
+
+        final probedNativeTargets = <String>[];
+        final cidrService = RouterDiscoveryService(
+          enableNativeDiscovery: true,
+          networkInfoProvider: () async => const DetectedNetworkInfo(
+            localIp: '172.16.5.42',
+            gatewayIp: '172.16.0.1',
+            prefixLength: 16,
+          ),
+          socketConnector: (host, port, _) async {
+            probedNativeTargets.add(host);
+            throw const SocketException('closed');
+          },
+        );
+        await cidrService.discoverRouters(maxConcurrentSockets: 8);
+        expect(probedNativeTargets, contains('172.16.0.1'));
+        expect(probedNativeTargets.toSet().length, lessThanOrEqualTo(1024));
+      },
+    );
+  });
 }

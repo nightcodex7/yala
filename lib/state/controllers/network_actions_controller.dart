@@ -612,7 +612,6 @@ heal_dns() {
       _useHttps,
       serviceName: serviceName,
       action: action,
-      context: context,
     );
     if (success) {
       unawaited(_refreshDashboard());
@@ -641,7 +640,6 @@ heal_dns() {
         config: 'firewall',
         section: sectionKey,
         values: {'enabled': enabled ? '1' : '0'},
-        context: context,
       );
       if (setRes is List && setRes.isNotEmpty && setRes[0] != 0) return false;
 
@@ -650,7 +648,6 @@ heal_dns() {
         sysauth,
         _useHttps,
         config: 'firewall',
-        context: (context != null && context.mounted) ? context : null,
       );
       if (commitRes is List && commitRes.isNotEmpty && commitRes[0] != 0) {
         return false;
@@ -662,7 +659,6 @@ heal_dns() {
         _useHttps,
         serviceName: 'firewall',
         action: 'reload',
-        context: (context != null && context.mounted) ? context : null,
       );
       return true;
     } catch (e, stack) {
@@ -702,7 +698,6 @@ heal_dns() {
         config: 'firewall',
         section: sectionKey,
         values: values,
-        context: context,
       );
       if (setRes is List && setRes.isNotEmpty && setRes[0] != 0) return false;
 
@@ -711,7 +706,6 @@ heal_dns() {
         sysauth,
         _useHttps,
         config: 'firewall',
-        context: (context != null && context.mounted) ? context : null,
       );
       if (commitRes is List && commitRes.isNotEmpty && commitRes[0] != 0) {
         return false;
@@ -723,7 +717,6 @@ heal_dns() {
         _useHttps,
         serviceName: 'firewall',
         action: 'reload',
-        context: (context != null && context.mounted) ? context : null,
       );
       unawaited(_refreshDashboard());
       return true;
@@ -758,7 +751,6 @@ heal_dns() {
         config: 'network',
         section: interfaceName,
         values: {'disabled': enabled ? '0' : '1'},
-        context: context,
       );
       if (setRes is List && setRes.isNotEmpty && setRes[0] != 0) return false;
 
@@ -767,7 +759,6 @@ heal_dns() {
         sysauth,
         _useHttps,
         config: 'network',
-        context: (context != null && context.mounted) ? context : null,
       );
       if (commitRes is List && commitRes.isNotEmpty && commitRes[0] != 0) {
         return false;
@@ -779,7 +770,6 @@ heal_dns() {
         _useHttps,
         serviceName: 'network',
         action: 'reload',
-        context: (context != null && context.mounted) ? context : null,
       );
       return true;
     } catch (e, stack) {
@@ -813,7 +803,6 @@ heal_dns() {
         config: 'wireless',
         section: sectionKey,
         values: {'disabled': enabled ? '0' : '1'},
-        context: context,
       );
       if (setRes is List && setRes.isNotEmpty && setRes[0] != 0) return false;
 
@@ -822,7 +811,6 @@ heal_dns() {
         sysauth,
         _useHttps,
         config: 'wireless',
-        context: (context != null && context.mounted) ? context : null,
       );
       if (commitRes is List && commitRes.isNotEmpty && commitRes[0] != 0) {
         return false;
@@ -833,7 +821,6 @@ heal_dns() {
         sysauth,
         _useHttps,
         command: 'wifi reload',
-        context: (context != null && context.mounted) ? context : null,
       );
       return true;
     } catch (e, stack) {
@@ -878,7 +865,6 @@ heal_dns() {
         sectionName: sectionName,
         values: newValues,
         deleteOptions: deleteOptions,
-        context: (context != null && context.mounted) ? context : null,
       );
     }
 
@@ -916,7 +902,6 @@ heal_dns() {
         sectionName: sectionName,
         values: newValues,
         deleteOptions: deleteOptions,
-        context: (context != null && context.mounted) ? context : null,
       );
     }
 
@@ -952,7 +937,6 @@ heal_dns() {
         key: key,
         network: network,
         extraOptions: extraOptions,
-        context: (context != null && context.mounted) ? context : null,
       );
     }
 
@@ -978,7 +962,6 @@ heal_dns() {
         sysauth,
         _useHttps,
         sectionName: sectionName,
-        context: (context != null && context.mounted) ? context : null,
       );
     }
 
@@ -1006,7 +989,6 @@ heal_dns() {
         _useHttps,
         interface: interface,
         values: values,
-        context: (context != null && context.mounted) ? context : null,
       );
     }
 
@@ -1086,7 +1068,6 @@ heal_dns() {
         wds: wds,
         macfilter: macfilter,
         maclist: maclist,
-        context: (context != null && context.mounted) ? context : null,
       );
     }
 
@@ -1109,7 +1090,6 @@ heal_dns() {
         ipAddress: ip,
         sysauth: sysauth,
         useHttps: _useHttps,
-        context: (context != null && context.mounted) ? context : null,
       );
     }
     return ['lan', 'wan', 'guest'];
@@ -1137,7 +1117,6 @@ heal_dns() {
         _useHttps,
         maclistByIface: newMaclistByIface,
         macfilterByIface: newMacfilterByIface,
-        context: (context != null && context.mounted) ? context : null,
       );
     }
 
@@ -1211,7 +1190,6 @@ heal_dns() {
             _useHttps,
             sectionName: _pendingSectionName!,
             priorValues: _priorValuesSnapshot,
-            context: (context != null && context.mounted) ? context : null,
           );
         } else {
           success = await _apiService!.revertWifiAccessControl(
@@ -1220,7 +1198,6 @@ heal_dns() {
             _useHttps,
             maclistByIface: _priorMaclistSnapshot,
             macfilterByIface: _priorMacfilterSnapshot,
-            context: (context != null && context.mounted) ? context : null,
           );
         }
 
@@ -1271,22 +1248,22 @@ heal_dns() {
     return success;
   }
 
-  Future<bool> autoFixPermissions({BuildContext? context}) async {
+  Future<bool> autoFixPermissions({
+    BuildContext? context,
+    bool redetectOnSuccess = true,
+  }) async {
     if (_isReviewerMode) {
-      await _redetectCapabilities();
+      if (redetectOnSuccess) {
+        await _redetectCapabilities();
+      }
       return true;
     }
     final ip = _ip;
     final sysauth = _sysauth;
     if (ip == null || sysauth == null || _apiService == null) return false;
 
-    final res = await _apiService!.autoFixPermissions(
-      ip,
-      sysauth,
-      _useHttps,
-      context: context,
-    );
-    if (res) {
+    final res = await _apiService!.autoFixPermissions(ip, sysauth, _useHttps);
+    if (res && redetectOnSuccess) {
       await _redetectCapabilities();
     }
     return res;
@@ -1319,7 +1296,6 @@ heal_dns() {
       macAddress: macAddress,
       iface: iface,
       banTimeSeconds: banTimeSeconds,
-      context: context,
     );
     if (res) {
       if (banTimeSeconds > 0) {
@@ -1356,7 +1332,6 @@ heal_dns() {
       _useHttps,
       macAddress: macAddress,
       pause: pause,
-      context: context,
     );
     if (res) {
       if (pause) {
@@ -1390,7 +1365,6 @@ heal_dns() {
       profileId: profileId,
       macAddresses: macAddresses,
       dnsServers: dnsServers,
-      context: context,
     );
     if (res) {
       _notifyListeners();
@@ -1405,12 +1379,7 @@ heal_dns() {
     final sysauth = _sysauth;
     if (ip == null || sysauth == null || _apiService == null) return [];
 
-    return await _apiService!.fetchParentalProfiles(
-      ip,
-      sysauth,
-      _useHttps,
-      context: context,
-    );
+    return await _apiService!.fetchParentalProfiles(ip, sysauth, _useHttps);
   }
 
   Future<bool> saveParentalProfile({
@@ -1426,7 +1395,6 @@ heal_dns() {
       sysauth,
       _useHttps,
       profile: profile,
-      context: context,
     );
   }
 
@@ -1443,7 +1411,6 @@ heal_dns() {
       sysauth,
       _useHttps,
       profileId: profileId,
-      context: context,
     );
   }
 
@@ -1540,7 +1507,6 @@ heal_dns() {
       targetIp6: targetIp6,
       duid: duid,
       leaseTime: leaseTime,
-      context: context,
     );
     if (res) {
       final dashboardData = _dashboardDataRef();
@@ -1723,7 +1689,6 @@ heal_dns() {
       targetIp: targetIp,
       hostname: hostname,
       duid: duid,
-      context: context,
     );
     if (res) {
       final dashboardData = _dashboardDataRef();
@@ -1825,7 +1790,6 @@ heal_dns() {
       sysauth,
       _useHttps,
       macAddress: macUpper,
-      context: context,
     );
     if (res) {
       unawaited(_refreshDashboard());
@@ -1912,7 +1876,6 @@ heal_dns() {
       sysauth,
       _useHttps,
       macsToFlush: targetMacs,
-      context: context,
     );
     if (count > 0) {
       unawaited(_refreshDashboard());
@@ -1946,7 +1909,6 @@ heal_dns() {
       macAddress: macAddress,
       iface: iface,
       banTimeSeconds: banTimeSeconds,
-      context: context,
     );
     if (res) {
       if (banTimeSeconds > 0) {
@@ -1980,7 +1942,6 @@ heal_dns() {
       sysauth,
       _useHttps,
       macAddress: macAddress,
-      context: context,
     );
     if (res) {
       _bannedWirelessMacs.remove(macUpper);
@@ -2006,7 +1967,6 @@ heal_dns() {
       ip,
       sysauth,
       _useHttps,
-      context: context,
     );
     if (res) {
       unawaited(_refreshDashboard());
@@ -2099,7 +2059,6 @@ heal_dns() {
       sysauth,
       _useHttps,
       trimmed,
-      context: context,
     );
 
     if (success) {

@@ -109,6 +109,49 @@ void main() {
           expect(l10n.updateNoBetaReleasesFound.isNotEmpty, isTrue);
           expect(l10n.updateUpToDateIosDesc('2.5.1').isNotEmpty, isTrue);
           expect(l10n.updateNoBetaUpdateRequired('2.5.1').isNotEmpty, isTrue);
+          expect(l10n.loginErrorTlsHandshake.isNotEmpty, isTrue);
+          expect(l10n.loginErrorTlsCertificateRejected.isNotEmpty, isTrue);
+          expect(l10n.loginErrorTlsCurveUnsupported.isNotEmpty, isTrue);
+          expect(l10n.loginErrorTlsKeyUsage.isNotEmpty, isTrue);
+          expect(l10n.loginErrorProxy.isNotEmpty, isTrue);
+          expect(l10n.loginErrorTimeout.isNotEmpty, isTrue);
+          expect(l10n.loginErrorServer.isNotEmpty, isTrue);
+          expect(l10n.loginErrorConnectionRefused.isNotEmpty, isTrue);
+          expect(l10n.loginErrorBlockedHint.isNotEmpty, isTrue);
+          expect(l10n.loginErrorHostUnreachable.isNotEmpty, isTrue);
+          expect(l10n.loginErrorRedirectCrossHost.isNotEmpty, isTrue);
+          expect(l10n.loginErrorRedirectDowngrade.isNotEmpty, isTrue);
+          expect(l10n.loginErrorRedirectTooManyHops.isNotEmpty, isTrue);
+          expect(l10n.loginErrorUnsafeRedirect.isNotEmpty, isTrue);
+          expect(l10n.loginHttpsToggleLabel.isNotEmpty, isTrue);
+          expect(l10n.loginHttpsToggleOnHint.isNotEmpty, isTrue);
+          expect(l10n.loginHttpsToggleOffHint.isNotEmpty, isTrue);
+          expect(l10n.loginErrorHttpsRequired.isNotEmpty, isTrue);
+          expect(l10n.appearanceDisplayGroup.isNotEmpty, isTrue);
+          expect(l10n.appearancePaletteGroup.isNotEmpty, isTrue);
+          expect(l10n.appearanceCustomizationGroup.isNotEmpty, isTrue);
+          expect(l10n.themesMenuTitle.isNotEmpty, isTrue);
+          expect(l10n.appearanceSummaryTwo('A', 'B').isNotEmpty, isTrue);
+          expect(l10n.paletteAmberLabel.isNotEmpty, isTrue);
+          expect(l10n.paletteMaterialYouLabel.isNotEmpty, isTrue);
+          expect(l10n.paletteLuciBootstrapLabel.isNotEmpty, isTrue);
+          expect(l10n.paletteLuciBootstrapDesc.isNotEmpty, isTrue);
+          expect(l10n.accentColorTitle.isNotEmpty, isTrue);
+          expect(l10n.accentPaletteDefault.isNotEmpty, isTrue);
+          expect(l10n.accentCustomSummary('#185FA7').isNotEmpty, isTrue);
+          expect(l10n.accentLockedForPalette('YALA Amber').isNotEmpty, isTrue);
+          expect(l10n.accentPickerRequiresMaterialYou.isNotEmpty, isTrue);
+          expect(
+            l10n.appearancePalettePreviewSemantics('YALA Amber').isNotEmpty,
+            isTrue,
+          );
+          expect(l10n.editRouterProfileSubtitle.isNotEmpty, isTrue);
+          expect(l10n.amoledPitchBlackTitle.isNotEmpty, isTrue);
+          expect(l10n.amoledPitchBlackDesc.isNotEmpty, isTrue);
+          expect(l10n.accentPickerTitle.isNotEmpty, isTrue);
+          expect(l10n.accentPickerHexLabel.isNotEmpty, isTrue);
+          expect(l10n.accentPickerHexErrorInvalid.isNotEmpty, isTrue);
+          expect(l10n.accentPickerUseDefaultAction.isNotEmpty, isTrue);
         }
       },
     );

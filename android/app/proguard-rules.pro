@@ -38,6 +38,15 @@
 -dontwarn androidx.window.**
 -dontwarn androidx.core.**
 -dontwarn androidx.security.**
+-dontwarn androidx.biometric.**
+-dontwarn androidx.appcompat.**
+-dontwarn androidx.fragment.**
+
+# Preserve AndroidX Biometric, AppCompat, Fragment, and local_auth_android classes under R8 full mode
+-keep class io.flutter.plugins.localauth.** { *; }
+-keep class androidx.biometric.** { *; }
+-keep public class * extends androidx.fragment.app.Fragment { *; }
+-keep public class * extends androidx.fragment.app.FragmentActivity { *; }
 
 # Strip verbose, debug, and info logs in production release bytecode
 -assumenosideeffects class android.util.Log {

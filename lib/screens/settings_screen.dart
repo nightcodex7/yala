@@ -2,6 +2,7 @@
 // Copyright (C) 2025-2026 cogwheel0
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:url_launcher/url_launcher_string.dart';
@@ -14,6 +15,8 @@ import 'package:yet_another_luci_app/design/luci_theme.dart';
 import 'package:yet_another_luci_app/widgets/luci_app_bar.dart';
 import 'package:yet_another_luci_app/widgets/luci_toast.dart';
 import 'package:yet_another_luci_app/screens/dashboard_settings_list_screen.dart';
+import 'package:yet_another_luci_app/screens/appearance_settings_screen.dart';
+import 'package:yet_another_luci_app/screens/biometric_security_screen.dart';
 import 'package:yet_another_luci_app/screens/manage_routers_screen.dart';
 import 'package:yet_another_luci_app/services/update_checker_service.dart';
 import 'package:yet_another_luci_app/widgets/theme_router_logo.dart';
@@ -34,6 +37,37 @@ class SettingsScreen extends ConsumerStatefulWidget {
 
 class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   bool _isRedetecting = false;
+  AppUpdateChannel? _resolvedUpdateChannel;
+
+  @override
+  void initState() {
+    super.initState();
+    _initUpdateChannel();
+  }
+
+  void _initUpdateChannel() {
+    if (!AppConfig.isCommunityFlavor) {
+      _resolvedUpdateChannel = AppUpdateChannel.playStore;
+      return;
+    }
+    if (AppConfig.isFdroidBuild) {
+      _resolvedUpdateChannel = AppUpdateChannel.fdroid;
+      return;
+    }
+    if (AppConfig.isIpaBuild) {
+      _resolvedUpdateChannel = AppUpdateChannel.githubIosBeta;
+      return;
+    }
+    unawaited(_resolveUpdateChannelAsync());
+  }
+
+  Future<void> _resolveUpdateChannelAsync() async {
+    final channel = await UpdateCheckerService.resolveUpdateChannel();
+    if (!mounted) return;
+    setState(() {
+      _resolvedUpdateChannel = channel;
+    });
+  }
 
   void _showReviewerModeResetDialog(BuildContext context, WidgetRef ref) {
     final appState = ref.read(appStateProvider);
@@ -67,7 +101,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               final rootNav = Navigator.of(context, rootNavigator: true);
               rootNav.pop();
               await appState.setReviewerMode(false);
-              rootNav.pushNamedAndRemoveUntil('/login', (route) => false);
+              unawaited(
+                rootNav.pushNamedAndRemoveUntil('/login', (route) => false),
+              );
             },
             child: Text(l10n?.settingsExitReviewerBtn ?? 'Exit'),
           ),
@@ -117,9 +153,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             Icons.palette_outlined,
           ),
           const SizedBox(height: 8),
-          _buildThemeSegmentedSelector(context, appState),
-          const SizedBox(height: 12),
-          _buildPaletteSelector(context, appState),
+          _buildAppearanceTile(context, appState),
           const SizedBox(height: 12),
           _buildLanguageSelector(context, appState),
           const SizedBox(height: 24),
@@ -154,6 +188,16 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           _buildCapabilitiesTile(context, appState),
           const SizedBox(height: 24),
 
+          // Biometric & App Security Section
+          _buildSectionHeader(
+            context,
+            l10n?.biometricSecuritySection ?? 'SECURITY & BIOMETRICS',
+            Icons.fingerprint_rounded,
+          ),
+          const SizedBox(height: 8),
+          _buildBiometricSecurityTile(context, appState),
+          const SizedBox(height: 24),
+
           // Router Security & Access Section
           if (activeRouter != null) ...[
             _buildSectionHeader(
@@ -166,8 +210,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             const SizedBox(height: 24),
           ],
 
-          // App Updates (if community flavor and not F-Droid build)
-          if (AppConfig.isCommunityFlavor && !AppConfig.isFdroidBuild) ...[
+          // App Updates (shown for Community/F-Droid builds, hidden for Play Store)
+          if (AppConfig.isCommunityFlavor) ...[
             _buildSectionHeader(
               context,
               l10n?.appUpdatesSection ?? 'APP UPDATES',
@@ -236,7 +280,11 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   Widget _buildActiveRouterBanner(BuildContext context, AppState appState) {
     final l10n = AppLocalizations.of(context);
     final router = appState.selectedRouter!;
-    final colorScheme = Theme.of(context).colorScheme;
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    final tokens = theme.extension<LuciAppearanceTokens>();
+    final isEnhanced = tokens?.isEnhancedPath ?? false;
+    final isAmoled = tokens?.isAmoled ?? false;
     final hostname = router.lastKnownHostname?.isNotEmpty == true
         ? router.lastKnownHostname!
         : router.ipAddress;
@@ -245,29 +293,41 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
         appState.dashboardData?['system']?['model'] as String? ??
         'OpenWrt Router';
 
+    final startStop = isEnhanced
+        ? colorScheme.primaryContainer
+        : colorScheme.primaryContainer.withValues(alpha: 0.7);
+    final endStop = isEnhanced
+        ? (isAmoled
+              ? colorScheme.surfaceContainer
+              : colorScheme.surfaceContainerHighest)
+        : colorScheme.surfaceContainerHighest.withValues(alpha: 0.9);
+
     return Container(
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
         gradient: LinearGradient(
-          colors: [
-            colorScheme.primaryContainer.withValues(alpha: 0.7),
-            colorScheme.surfaceContainerHighest.withValues(alpha: 0.9),
-          ],
+          colors: [startStop, endStop],
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
         ),
         borderRadius: LuciCardStyles.standardRadius,
         border: Border.all(
-          color: colorScheme.primary.withValues(alpha: 0.25),
-          width: 1,
+          color: isEnhanced
+              ? ((tokens!.highContrast || isAmoled)
+                    ? tokens.controlOutline
+                    : colorScheme.primary.withValues(alpha: 0.35))
+              : colorScheme.primary.withValues(alpha: 0.25),
+          width: (tokens?.highContrast ?? false) ? 1.5 : 1,
         ),
-        boxShadow: [
-          BoxShadow(
-            color: colorScheme.shadow.withValues(alpha: 0.08),
-            blurRadius: 10,
-            offset: const Offset(0, 4),
-          ),
-        ],
+        boxShadow: isAmoled
+            ? null
+            : [
+                BoxShadow(
+                  color: colorScheme.shadow.withValues(alpha: 0.08),
+                  blurRadius: 10,
+                  offset: const Offset(0, 4),
+                ),
+              ],
       ),
       child: Row(
         children: [
@@ -347,247 +407,78 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     );
   }
 
-  Widget _buildThemeSegmentedSelector(BuildContext context, AppState appState) {
-    final colorScheme = Theme.of(context).colorScheme;
-    final currentMode = appState.themeMode;
-    final l10n = AppLocalizations.of(context);
-
-    final options = [
-      (
-        mode: ThemeMode.system,
-        label: l10n?.themeModeSystem ?? 'System',
-        icon: Icons.brightness_auto_rounded,
-      ),
-      (
-        mode: ThemeMode.light,
-        label: l10n?.themeModeLight ?? 'Light',
-        icon: Icons.light_mode_rounded,
-      ),
-      (
-        mode: ThemeMode.dark,
-        label: l10n?.themeModeDark ?? 'Dark',
-        icon: Icons.dark_mode_rounded,
-      ),
-    ];
-
-    return Container(
-      padding: const EdgeInsets.all(4),
-      decoration: BoxDecoration(
-        color: colorScheme.surfaceContainerHighest.withValues(alpha: 0.5),
-        borderRadius: LuciCardStyles.standardRadius,
-        border: Border.all(
-          color: colorScheme.outlineVariant.withValues(alpha: 0.3),
-        ),
-      ),
-      child: Row(
-        children: options.map((opt) {
-          final isSelected = currentMode == opt.mode;
-          return Expanded(
-            child: GestureDetector(
-              onTap: () => appState.setThemeMode(opt.mode),
-              child: AnimatedContainer(
-                duration: LuciAnimations.fast,
-                curve: LuciAnimations.easeOut,
-                padding: const EdgeInsets.symmetric(vertical: 12),
-                decoration: BoxDecoration(
-                  color: isSelected ? colorScheme.primary : Colors.transparent,
-                  borderRadius: BorderRadius.circular(12),
-                  boxShadow: isSelected
-                      ? [
-                          BoxShadow(
-                            color: colorScheme.primary.withValues(alpha: 0.3),
-                            blurRadius: 6,
-                            offset: const Offset(0, 2),
-                          ),
-                        ]
-                      : null,
-                ),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Icon(
-                      opt.icon,
-                      size: 18,
-                      color: isSelected
-                          ? colorScheme.onPrimary
-                          : colorScheme.onSurfaceVariant,
-                    ),
-                    const SizedBox(width: 8),
-                    Text(
-                      opt.label,
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: isSelected
-                            ? FontWeight.bold
-                            : FontWeight.w500,
-                        color: isSelected
-                            ? colorScheme.onPrimary
-                            : colorScheme.onSurfaceVariant,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          );
-        }).toList(),
-      ),
-    );
-  }
-
-  Widget _buildPaletteSelector(BuildContext context, AppState appState) {
+  Widget _buildAppearanceTile(BuildContext context, AppState appState) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
-    final isDark = theme.brightness == Brightness.dark;
-    final currentPalette = appState.themePalette;
     final l10n = AppLocalizations.of(context);
+    final appearance = appState.appearance;
 
-    String getPaletteSubtitle(AppThemePalette p) {
-      switch (p) {
-        case AppThemePalette.amber:
-          return l10n?.paletteAmberDesc ?? p.subtitle;
-        case AppThemePalette.dynamicTheme:
-          return l10n?.paletteMaterialYouDesc ?? p.subtitle;
-      }
+    final modeLabel = switch (appearance.themeMode) {
+      ThemeMode.system => l10n?.themeModeSystem ?? 'System',
+      ThemeMode.light => l10n?.themeModeLight ?? 'Light',
+      ThemeMode.dark => l10n?.themeModeDark ?? 'Dark',
+    };
+    final paletteLabel = switch (appearance.palette) {
+      AppThemePalette.amber => l10n?.paletteAmberLabel ?? 'YALA Amber',
+      AppThemePalette.dynamicTheme =>
+        l10n?.paletteMaterialYouLabel ?? 'Material You',
+      AppThemePalette.openWrtMainline =>
+        l10n?.paletteLuciBootstrapLabel ?? 'LuCI Bootstrap',
+    };
+    var summary =
+        l10n?.appearanceSummaryTwo(modeLabel, paletteLabel) ??
+        '$modeLabel · $paletteLabel';
+    final activeCustomHex = appearance.effectiveCustomAccentHex;
+    if (activeCustomHex != null) {
+      final accentSummary =
+          l10n?.accentCustomSummary('\u2066$activeCustomHex\u2069') ??
+          'Custom · \u2066$activeCustomHex\u2069';
+      summary =
+          l10n?.appearanceSummaryTwo(summary, accentSummary) ??
+          '$summary · $accentSummary';
+    }
+    if (appearance.amoledPitchBlack) {
+      final amoledLabel = l10n?.amoledPitchBlackTitle ?? 'AMOLED pitch black';
+      summary =
+          l10n?.appearanceSummaryTwo(summary, amoledLabel) ??
+          '$summary · $amoledLabel';
     }
 
     return Container(
       decoration: LuciCardStyles.standardCard(context),
-      clipBehavior: Clip.antiAlias,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 14, 16, 10),
-            child: Row(
-              children: [
-                Icon(
-                  Icons.palette_outlined,
-                  size: 18,
-                  color: colorScheme.primary,
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    AppLocalizations.of(context)?.colorPalette ??
-                        'Color Palette',
-                    style: TextStyle(
-                      fontSize: 14,
-                      fontWeight: FontWeight.w600,
-                      color: colorScheme.onSurface,
-                    ),
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Text(
-                  currentPalette.label,
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w500,
-                    color: colorScheme.primary,
-                  ),
-                ),
-              ],
-            ),
+      child: Material(
+        color: Colors.transparent,
+        borderRadius: LuciCardStyles.standardRadius,
+        child: ListTile(
+          key: const ValueKey('settings_appearance_tile'),
+          minTileHeight: 56,
+          contentPadding: const EdgeInsets.symmetric(
+            horizontal: 16,
+            vertical: 4,
           ),
-          Divider(
-            height: 1,
-            thickness: 1,
-            color: colorScheme.outlineVariant.withValues(alpha: 0.2),
+          leading: Icon(Icons.palette_outlined, color: colorScheme.primary),
+          title: Text(
+            l10n?.themesMenuTitle ?? 'Themes',
+            style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 15),
           ),
-          ...AppThemePalette.values.map((palette) {
-            final isSelected = currentPalette == palette;
-            final dynamicPrimary = isDark
-                ? appState.preloadedDarkDynamic?.primary
-                : appState.preloadedLightDynamic?.primary;
-            final swatch =
-                (palette == AppThemePalette.dynamicTheme &&
-                    dynamicPrimary != null)
-                ? dynamicPrimary
-                : palette.swatchColor(isDark);
-
-            return Material(
-              color: Colors.transparent,
-              child: InkWell(
-                onTap: () => appState.setThemePalette(palette),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 16,
-                    vertical: 10,
-                  ),
-                  child: Row(
-                    children: [
-                      Container(
-                        width: 32,
-                        height: 32,
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          color: swatch.withValues(alpha: isDark ? 0.22 : 0.15),
-                          border: Border.all(color: swatch, width: 2),
-                        ),
-                        child: Icon(palette.icon, size: 16, color: swatch),
-                      ),
-                      const SizedBox(width: 14),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Text(
-                              palette.label,
-                              style: TextStyle(
-                                fontSize: 13,
-                                fontWeight: isSelected
-                                    ? FontWeight.bold
-                                    : FontWeight.w500,
-                                color: colorScheme.onSurface,
-                              ),
-                            ),
-                            Text(
-                              getPaletteSubtitle(palette),
-                              style: TextStyle(
-                                fontSize: 11,
-                                color: colorScheme.onSurfaceVariant,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      AnimatedContainer(
-                        duration: LuciAnimations.fast,
-                        width: 22,
-                        height: 22,
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          color: isSelected
-                              ? colorScheme.primary
-                              : Colors.transparent,
-                          border: Border.all(
-                            color: isSelected
-                                ? colorScheme.primary
-                                : colorScheme.outlineVariant.withValues(
-                                    alpha: 0.5,
-                                  ),
-                            width: 1.5,
-                          ),
-                        ),
-                        child: isSelected
-                            ? Icon(
-                                Icons.check,
-                                size: 14,
-                                color: colorScheme.onPrimary,
-                              )
-                            : null,
-                      ),
-                    ],
-                  ),
-                ),
+          subtitle: Text(
+            summary,
+            style: TextStyle(fontSize: 12, color: colorScheme.onSurfaceVariant),
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+          ),
+          trailing: Icon(
+            Icons.chevron_right_rounded,
+            color: colorScheme.onSurfaceVariant,
+          ),
+          onTap: () {
+            Navigator.of(context).push(
+              MaterialPageRoute(
+                builder: (context) => const AppearanceSettingsScreen(),
               ),
             );
-          }),
-        ],
+          },
+        ),
       ),
     );
   }
@@ -895,13 +786,13 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                     _buildCapabilityChip(
                       context,
                       'RPC Status',
-                      caps.isRpcComplete ? 'READY' : 'SETUP REQUIRED',
-                      caps.isRpcComplete
+                      caps.isRpcVerified ? 'READY' : 'SETUP REQUIRED',
+                      caps.isRpcVerified
                           ? Icons.verified_user_outlined
                           : Icons.warning_amber_rounded,
-                      valueColor: caps.isRpcComplete
-                          ? Colors.teal
-                          : Colors.amber.shade800,
+                      valueColor: caps.isRpcVerified
+                          ? LuciStatusColors.successText(context)
+                          : LuciStatusColors.warningText(context),
                     ),
                   ],
                 ),
@@ -918,71 +809,82 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                       vertical: 8,
                     ),
                     decoration: BoxDecoration(
-                      color:
-                          (caps.isRpcComplete
-                                  ? colorScheme.surfaceContainerHighest
-                                  : Colors.amber.shade700)
-                              .withValues(
-                                alpha: caps.isRpcComplete ? 0.35 : 0.12,
-                              ),
+                      color: caps.isRpcVerified
+                          ? colorScheme.surfaceContainerHighest.withValues(
+                              alpha:
+                                  Theme.of(context)
+                                          .extension<LuciAppearanceTokens>()
+                                          ?.isEnhancedPath ==
+                                      true
+                                  ? 1.0
+                                  : 0.35,
+                            )
+                          : LuciStatusColors.warningBg(context),
                       borderRadius: BorderRadius.circular(8),
                       border: Border.all(
-                        color:
-                            (caps.isRpcComplete
-                                    ? colorScheme.outlineVariant
-                                    : Colors.amber.shade700)
-                                .withValues(alpha: 0.3),
+                        color: caps.isRpcVerified
+                            ? (Theme.of(context)
+                                          .extension<LuciAppearanceTokens>()
+                                          ?.isEnhancedPath ==
+                                      true
+                                  ? Theme.of(context)
+                                        .extension<LuciAppearanceTokens>()!
+                                        .subtleBorder
+                                  : colorScheme.outlineVariant.withValues(
+                                      alpha: 0.3,
+                                    ))
+                            : LuciStatusColors.warningBorder(context),
                       ),
                     ),
                     child: Row(
                       children: [
                         Icon(
-                          caps.isRpcComplete
+                          caps.isRpcVerified
                               ? Icons.admin_panel_settings_outlined
                               : Icons.build_circle_outlined,
                           size: 16,
-                          color: caps.isRpcComplete
+                          color: caps.isRpcVerified
                               ? colorScheme.primary
-                              : Colors.amber.shade800,
+                              : LuciStatusColors.warningText(context),
                         ),
                         const SizedBox(width: 8),
                         Expanded(
                           child: Text(
-                            caps.isRpcComplete
+                            caps.isRpcVerified
                                 ? (l10n?.rpcPermissionsVerified ??
                                       'RPC permissions & execution modules verified')
                                 : (l10n?.rpcPermissionsMissingWarning ??
                                       'Missing RPC permissions may restrict advanced router management features'),
                             style: TextStyle(
                               fontSize: 11,
-                              fontWeight: caps.isRpcComplete
+                              fontWeight: caps.isRpcVerified
                                   ? FontWeight.normal
                                   : FontWeight.w600,
-                              color: caps.isRpcComplete
+                              color: caps.isRpcVerified
                                   ? colorScheme.onSurfaceVariant
-                                  : Colors.amber.shade900,
+                                  : LuciStatusColors.warningText(context),
                             ),
                           ),
                         ),
                         const SizedBox(width: 6),
                         Text(
-                          caps.isRpcComplete
+                          caps.isRpcVerified
                               ? (l10n?.actionManage ?? 'Manage')
                               : (l10n?.actionAutoFix ?? 'Auto-Fix'),
                           style: TextStyle(
                             fontSize: 11,
                             fontWeight: FontWeight.bold,
-                            color: caps.isRpcComplete
+                            color: caps.isRpcVerified
                                 ? colorScheme.primary
-                                : Colors.amber.shade900,
+                                : LuciStatusColors.warningText(context),
                           ),
                         ),
                         Icon(
                           Icons.chevron_right_rounded,
                           size: 14,
-                          color: caps.isRpcComplete
+                          color: caps.isRpcVerified
                               ? colorScheme.primary
-                              : Colors.amber.shade900,
+                              : LuciStatusColors.warningText(context),
                         ),
                       ],
                     ),
@@ -990,6 +892,77 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                 ),
               ],
             ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildBiometricSecurityTile(BuildContext context, AppState appState) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    final l10n = AppLocalizations.of(context);
+
+    return Container(
+      decoration: LuciCardStyles.standardCard(context),
+      child: Material(
+        color: Colors.transparent,
+        borderRadius: LuciCardStyles.standardRadius,
+        child: InkWell(
+          borderRadius: LuciCardStyles.standardRadius,
+          onTap: () {
+            Navigator.of(context).push(
+              MaterialPageRoute(
+                builder: (_) => const BiometricSecurityScreen(),
+              ),
+            );
+          },
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+            child: Row(
+              children: [
+                Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: colorScheme.primaryContainer,
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Icon(
+                    Icons.fingerprint_rounded,
+                    color: colorScheme.onPrimaryContainer,
+                    size: 22,
+                  ),
+                ),
+                const SizedBox(width: 14),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        l10n?.biometricSecurityTitle ??
+                            'Biometric & App Security',
+                        style: theme.textTheme.titleMedium?.copyWith(
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        l10n?.biometricSecuritySubtitle ??
+                            'Require fingerprint, Face ID, or device lock to log in and view secrets',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Icon(
+                  Icons.chevron_right_rounded,
+                  color: colorScheme.onSurfaceVariant,
+                ),
+              ],
+            ),
           ),
         ),
       ),
@@ -1117,11 +1090,31 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   }
 
   Widget _buildUpdatesTile(BuildContext context) {
-    if (AppConfig.isFdroidBuild) {
+    if (!AppConfig.isCommunityFlavor) {
       return const SizedBox.shrink();
     }
     final colorScheme = Theme.of(context).colorScheme;
     final l10n = AppLocalizations.of(context);
+    final channel = _resolvedUpdateChannel;
+    final String subtitleText;
+    if (channel == AppUpdateChannel.fdroid || AppConfig.isFdroidBuild) {
+      subtitleText =
+          l10n?.checkForUpdatesSubtitleFdroid ??
+          'Check for new releases on F-Droid';
+    } else if (channel == AppUpdateChannel.githubIosBeta ||
+        AppConfig.isIpaBuild) {
+      subtitleText =
+          l10n?.checkForUpdatesSubtitleIpa ??
+          'Check for new iOS beta release builds on GitHub';
+    } else if (channel == null) {
+      subtitleText =
+          l10n?.checkForUpdatesSubtitleNeutral ??
+          'Check for new release updates';
+    } else {
+      subtitleText =
+          l10n?.checkForUpdatesSubtitle ??
+          'Check for new release builds on GitHub';
+    }
     return Container(
       decoration: LuciCardStyles.standardCard(context),
       child: Material(
@@ -1149,8 +1142,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
           ),
           subtitle: Text(
-            l10n?.checkForUpdatesSubtitle ??
-                'Check for new release builds on GitHub',
+            subtitleText,
             style: TextStyle(fontSize: 12, color: colorScheme.onSurfaceVariant),
           ),
           trailing: Icon(
@@ -1193,7 +1185,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   ? Icons.verified_user_rounded
                   : Icons.gpp_maybe_rounded,
               color: isOfficial
-                  ? LuciStatusColors.connected
+                  ? LuciStatusColors.successText(context)
                   : colorScheme.onErrorContainer,
               size: 24,
             ),
@@ -1226,8 +1218,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                 : Icons.warning_amber_rounded,
             size: 22,
             color: isOfficial
-                ? LuciStatusColors.connectedColor(context)
-                : LuciStatusColors.warningColor(context),
+                ? LuciStatusColors.successText(context)
+                : LuciStatusColors.warningText(context),
           ),
           onTap: () {
             showDialog(
@@ -1242,8 +1234,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                           ? Icons.verified_rounded
                           : Icons.warning_amber_rounded,
                       color: isOfficial
-                          ? LuciStatusColors.connectedColor(context)
-                          : LuciStatusColors.warningColor(context),
+                          ? LuciStatusColors.successText(context)
+                          : LuciStatusColors.warningText(context),
                     ),
                     const SizedBox(width: 8),
                     Expanded(
@@ -1275,8 +1267,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                             : '• ${l10n?.settingsBuildSelfCompiled ?? "Unofficial / Self-Compiled Build"}',
                         style: TextStyle(
                           color: isOfficial
-                              ? LuciStatusColors.connected
-                              : Colors.orange.shade800,
+                              ? LuciStatusColors.successText(context)
+                              : LuciStatusColors.warningText(context),
                           fontWeight: FontWeight.w600,
                         ),
                       ),

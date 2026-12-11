@@ -22,7 +22,6 @@ class TestableRealApiService extends RealApiService {
     required String object,
     required String method,
     Map<String, dynamic>? params,
-    dynamic context,
     bool isRetry = false,
   }) async {
     if (onCall != null) {

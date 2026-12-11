@@ -114,6 +114,7 @@ final dnsBenchmarkServiceProvider = Provider<IDnsBenchmarkService>((ref) {
 
 final dnsBenchmarkControllerProvider =
     StateNotifierProvider<DnsBenchmarkController, DnsBenchmarkState>((ref) {
+      ref.watch(appStateProvider.select((s) => s.activeRouterSessionScope));
       final service = ref.watch(dnsBenchmarkServiceProvider);
       return DnsBenchmarkController(ref, service);
     });
@@ -253,6 +254,7 @@ class DnsBenchmarkController extends StateNotifier<DnsBenchmarkState> {
         cachedDashboardData: _appState.dashboardData,
       );
 
+      if (!mounted) return;
       final routerProvider = DnsProviderRegistry.createRouterDnsProvider(
         routerIp: ip,
         config: cfg,
@@ -274,6 +276,12 @@ class DnsBenchmarkController extends StateNotifier<DnsBenchmarkState> {
     }
   }
 
+  @override
+  void dispose() {
+    _service.cancel();
+    super.dispose();
+  }
+
   Future<void> startBenchmark({int sampleCount = 3}) async {
     // Single flight lock
     if (state.isRunning) return;
@@ -284,6 +292,7 @@ class DnsBenchmarkController extends StateNotifier<DnsBenchmarkState> {
     // Discover router config if not present
     if (state.routerDnsConfig == null) {
       await discoverRouterDns();
+      if (!mounted) return;
     }
 
     final effectiveRouterConfig =
@@ -350,13 +359,14 @@ class DnsBenchmarkController extends StateNotifier<DnsBenchmarkState> {
       );
     }
 
+    if (!mounted) return;
     state = state.copyWith(routerResult: routerFinal);
 
     // 2. Benchmark Public & Custom Providers sequentially (stable pre-test ordering while running)
     final runningResults = List<DnsBenchmarkResult>.from(preTestList);
 
     for (int i = 0; i < runningResults.length; i++) {
-      if (!state.isRunning) break; // cancelled
+      if (!mounted || !state.isRunning) break; // cancelled or disposed
 
       final item = runningResults[i];
       state = state.copyWith(activeProviderId: item.provider.id);
@@ -382,10 +392,12 @@ class DnsBenchmarkController extends StateNotifier<DnsBenchmarkState> {
           errorMessage: e.toString(),
         );
       }
+      if (!mounted) return;
 
       runningResults[i] = measured;
       state = state.copyWith(publicResults: List.unmodifiable(runningResults));
     }
+    if (!mounted) return;
 
     // 3. Post-Test Sorting: Rank by ascending median latency (lowest latency first)
     final sortedAscending = DnsBenchmarkResult.sortByAscendingLatency(

@@ -394,8 +394,8 @@ class _ChangeRouterPasswordDialogState
                   suffixIcon: IconButton(
                     icon: Icon(
                       _obscureCurrent
-                          ? Icons.visibility_outlined
-                          : Icons.visibility_off_outlined,
+                          ? Icons.visibility_off_outlined
+                          : Icons.visibility_outlined,
                       size: 20,
                     ),
                     onPressed: () {
@@ -419,8 +419,8 @@ class _ChangeRouterPasswordDialogState
                   suffixIcon: IconButton(
                     icon: Icon(
                       _obscureNew
-                          ? Icons.visibility_outlined
-                          : Icons.visibility_off_outlined,
+                          ? Icons.visibility_off_outlined
+                          : Icons.visibility_outlined,
                       size: 20,
                     ),
                     onPressed: () {
@@ -516,8 +516,8 @@ class _ChangeRouterPasswordDialogState
                   suffixIcon: IconButton(
                     icon: Icon(
                       _obscureConfirm
-                          ? Icons.visibility_outlined
-                          : Icons.visibility_off_outlined,
+                          ? Icons.visibility_off_outlined
+                          : Icons.visibility_outlined,
                       size: 20,
                     ),
                     onPressed: () {

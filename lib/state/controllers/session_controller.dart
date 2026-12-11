@@ -14,11 +14,15 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:yet_another_luci_app/config/app_config.dart';
 import 'package:yet_another_luci_app/design/luci_theme.dart';
 import 'package:yet_another_luci_app/l10n/app_localizations.dart';
+import 'package:yet_another_luci_app/models/biometric_preferences.dart';
 import 'package:yet_another_luci_app/models/dashboard_preferences.dart';
 import 'package:yet_another_luci_app/models/router.dart' as model;
 import 'package:yet_another_luci_app/services/interfaces/api_service_interface.dart';
 import 'package:yet_another_luci_app/services/interfaces/auth_service_interface.dart';
+import 'package:yet_another_luci_app/services/interfaces/biometric_auth_service_interface.dart';
+import 'package:yet_another_luci_app/services/auth_service.dart';
 import 'package:yet_another_luci_app/services/router_service.dart';
+import 'package:yet_another_luci_app/services/screen_security_service.dart';
 import 'package:yet_another_luci_app/services/secure_storage_service.dart';
 import 'package:yet_another_luci_app/services/local_network_permission_service.dart';
 import 'package:yet_another_luci_app/services/service_factory.dart';
@@ -27,6 +31,7 @@ import 'package:yet_another_luci_app/services/operation_queue.dart';
 import 'package:yet_another_luci_app/utils/http_client_manager.dart';
 import 'package:yet_another_luci_app/utils/logger.dart';
 import 'package:yet_another_luci_app/utils/os_platform_integration.dart';
+import 'package:yet_another_luci_app/utils/self_device_guard.dart';
 
 /// Progress states during router password modification.
 enum ChangePasswordStatus {
@@ -75,11 +80,15 @@ class SessionController {
     bool initialReviewerMode = false,
     ThemeMode initialThemeMode = ThemeMode.system,
     AppThemePalette initialThemePalette = AppThemePalette.amber,
+    String? initialCustomAccentHex,
+    bool initialAmoledPitchBlack = false,
     Locale? initialLocale,
     bool initialClientsAggregateAllRouters = true,
     DashboardPreferences? initialDashboardPreferences,
+    BiometricPreferences? initialBiometricPreferences,
     required IApiService? Function() apiServiceRef,
     required IAuthService? Function() authServiceRef,
+    IBiometricAuthService? Function()? biometricAuthServiceRef,
     required RouterService? Function() routerServiceRef,
     required SecureStorageService Function() secureStorageServiceRef,
     required HttpClientManager Function() httpClientManagerRef,
@@ -92,15 +101,26 @@ class SessionController {
     required void Function(String? error) setErrorState,
     required VoidCallback notifyListeners,
     VoidCallback? onSessionReset,
+    VoidCallback? onInvalidateSshAll,
+    void Function(String routerId)? onInvalidateSshRouter,
   }) : _reviewerModeEnabled = initialReviewerMode,
-       _themeMode = initialThemeMode,
-       _themePalette = initialThemePalette,
+       _appearance = AppAppearanceSettings(
+         themeMode: initialThemeMode,
+         palette: initialThemePalette,
+         customAccentHex: AppearanceHexCodec.tryParseCanonical(
+           initialCustomAccentHex,
+         ),
+         amoledPitchBlack: initialAmoledPitchBlack,
+       ),
        _locale = initialLocale,
        _clientsAggregateAllRouters = initialClientsAggregateAllRouters,
        _dashboardPreferences =
            initialDashboardPreferences ?? DashboardPreferences(),
+       _biometricPreferences =
+           initialBiometricPreferences ?? const BiometricPreferences(),
        _apiServiceRef = apiServiceRef,
        _authServiceRef = authServiceRef,
+       _biometricAuthServiceRef = biometricAuthServiceRef,
        _routerServiceRef = routerServiceRef,
        _secureStorageServiceRef = secureStorageServiceRef,
        _httpClientManagerRef = httpClientManagerRef,
@@ -112,10 +132,13 @@ class SessionController {
        _setLoadingState = setLoadingState,
        _setErrorState = setErrorState,
        _notifyListeners = notifyListeners,
-       _onSessionReset = onSessionReset;
+       _onSessionReset = onSessionReset,
+       _onInvalidateSshAll = onInvalidateSshAll,
+       _onInvalidateSshRouter = onInvalidateSshRouter;
 
   final IApiService? Function() _apiServiceRef;
   final IAuthService? Function() _authServiceRef;
+  final IBiometricAuthService? Function()? _biometricAuthServiceRef;
   final RouterService? Function() _routerServiceRef;
   final SecureStorageService Function() _secureStorageServiceRef;
   final HttpClientManager Function() _httpClientManagerRef;
@@ -128,9 +151,13 @@ class SessionController {
   final void Function(String? error) _setErrorState;
   final VoidCallback _notifyListeners;
   final VoidCallback? _onSessionReset;
+  final VoidCallback? _onInvalidateSshAll;
+  final void Function(String routerId)? _onInvalidateSshRouter;
 
   IApiService? get _apiService => _apiServiceRef();
   IAuthService? get _authService => _authServiceRef();
+  IBiometricAuthService? get _biometricAuthService =>
+      _biometricAuthServiceRef?.call();
   RouterService? get _routerService => _routerServiceRef();
   SecureStorageService get _secureStorageService => _secureStorageServiceRef();
   HttpClientManager get _httpClientManager => _httpClientManagerRef();
@@ -140,35 +167,567 @@ class SessionController {
   bool _reviewerModeEnabled = false;
   bool get reviewerModeEnabled => _reviewerModeEnabled;
 
+  AuthResult? _lastAuthResult;
+  AuthResult? get lastAuthResult => _lastAuthResult;
+  AuthStatus? get lastAuthStatus => _lastAuthResult?.status;
+
+  void debugSetLastAuthResult(AuthResult? result) {
+    _lastAuthResult = result;
+    _notifyListeners();
+  }
+
+  void clearLastAuthResult() {
+    _lastAuthResult = null;
+  }
+
+  @visibleForTesting
+  static bool? isIosOverrideForTesting;
+
+  static bool get _isIosPlatform =>
+      !kIsWeb && (isIosOverrideForTesting ?? Platform.isIOS);
+
+  static String? _formatSanitizedSuffix(AuthResult? result) {
+    final detail = result?.sanitizedTechnicalDetail;
+    return detail != null && detail.isNotEmpty ? ' ($detail)' : null;
+  }
+
+  /// Maps an explicit permission block or bridge failure to a localized message.
+  static String resolvePermissionBlockedMessage({
+    AppLocalizations? l10n,
+    LocalNetworkPermissionOutcome? outcome,
+  }) {
+    if (outcome?.isBridgeError == true) {
+      return 'Could not verify Android Local Network permission status. Please retry or check app permissions.';
+    }
+    if (_isIosPlatform) {
+      return l10n?.localNetworkPermissionRequiredIos ??
+          'Local network permission required. Please allow access in iOS Settings > Yet Another LuCI App.';
+    }
+    return l10n?.localNetworkPermissionRequiredAndroid ??
+        'Local network permission required. Please allow access in Android Settings > Apps > Yet Another LuCI App > Permissions.';
+  }
+
+  /// Resolves an [AuthResult] (or `null` unknown failure) across every
+  /// [AuthStatus] enum value into a sanitized localized diagnostic message.
+  ///
+  /// Strictly enforces Amendment 2: `"Local network permission required..."` is
+  /// emitted **ONLY** when [LocalNetworkPermissionService.isGranted] returns
+  /// `false`, while OS socket `errno` is used solely for non-permission hint text.
+  static Future<String> resolveAuthFailureMessage(
+    AuthResult? result,
+    AppLocalizations? l10n,
+  ) async {
+    final status = result?.status ?? AuthStatus.unknownError;
+    switch (status) {
+      case AuthStatus.success:
+        return '';
+      case AuthStatus.missingUbusEndpoint:
+        return result?.errorMessage ??
+            'LuCI login succeeded, but no HTTP /ubus RPC endpoint was found. Install the "uhttpd-mod-ubus" package on the router.';
+      case AuthStatus.invalidCredentials:
+        return l10n?.loginInvalidCredentials ??
+            'Login Failed: Invalid credentials or host unreachable.';
+      case AuthStatus.tlsError:
+        final String base = switch (result?.errorHint ?? AuthErrorHint.none) {
+          AuthErrorHint.tlsCertificateUntrusted =>
+            l10n?.loginErrorTlsCertificateRejected ??
+                'The router HTTPS certificate was rejected or changed and requires approval before connecting.',
+          AuthErrorHint.tlsUnsupportedCurve =>
+            l10n?.loginErrorTlsCurveUnsupported ??
+                'HTTPS TLS handshake failed because the router certificate curve or cipher is not supported by this device (for example ECDSA P-521).',
+          AuthErrorHint.tlsKeyUsage =>
+            l10n?.loginErrorTlsKeyUsage ??
+                'HTTPS TLS handshake failed because the router certificate key usage flags are incompatible with TLS client verification.',
+          _ =>
+            result?.failureCause == AuthFailureCause.tlsCertificateRejected
+                ? (l10n?.loginErrorTlsCertificateRejected ??
+                      'The router HTTPS certificate was rejected or changed and requires approval before connecting.')
+                : (l10n?.loginErrorTlsHandshake ??
+                      'Secure HTTPS connection failed during the TLS handshake. Check router TLS settings or try HTTP on your local network.'),
+        };
+        final suffix = _formatSanitizedSuffix(result);
+        return suffix != null ? '$base$suffix' : base;
+      case AuthStatus.unreachable:
+        final hasPermission = await LocalNetworkPermissionService.isGranted();
+        if (!hasPermission) {
+          if (_isIosPlatform) {
+            return l10n?.localNetworkPermissionRequiredIos ??
+                'Local network permission required. Please allow access in iOS Settings > Yet Another LuCI App.';
+          }
+          return l10n?.localNetworkPermissionRequiredAndroid ??
+              'Local network permission required. Please allow access in Android Settings > Apps > Yet Another LuCI App > Permissions.';
+        }
+
+        final String unreachableBase = switch (result?.failureCause ??
+            AuthFailureCause.hostUnreachable) {
+          AuthFailureCause.httpsRequired =>
+            l10n?.loginErrorHttpsRequired ??
+                'Router requires HTTPS (HTTP redirected to HTTPS). Enable the HTTPS toggle under the Router IP field and try again.',
+          AuthFailureCause.unsafeRedirect => switch (result?.errorHint ??
+              AuthErrorHint.none) {
+            AuthErrorHint.unsafeRedirectCrossHost =>
+              l10n?.loginErrorRedirectCrossHost ??
+                  'Login stopped safely because the router redirected to a different host.',
+            AuthErrorHint.unsafeRedirectDowngrade =>
+              l10n?.loginErrorRedirectDowngrade ??
+                  'Login stopped safely because an insecure HTTPS-to-HTTP redirect was rejected.',
+            AuthErrorHint.unsafeRedirectTooManyHops =>
+              l10n?.loginErrorRedirectTooManyHops ??
+                  'Login stopped because the router exceeded the maximum of 3 redirects.',
+            _ =>
+              l10n?.loginErrorUnsafeRedirect ??
+                  'Login stopped safely due to an unsafe router redirect.',
+          },
+          AuthFailureCause.proxyError =>
+            l10n?.loginErrorProxy ??
+                'An HTTP proxy or intermediary blocked the connection to your router.',
+          AuthFailureCause.serverError =>
+            l10n?.loginErrorServer ??
+                'The router returned an internal HTTP server error. Check uhttpd/rpcd status and try again.',
+          AuthFailureCause.timeout =>
+            l10n?.loginErrorTimeout ??
+                'Connection timed out while contacting the router. Verify power, Wi-Fi/LAN link, and router address.',
+          _ => switch (result?.errorHint ?? AuthErrorHint.none) {
+            AuthErrorHint.connectionRefused =>
+              l10n?.loginErrorConnectionRefused ??
+                  'Router refused the connection. Check HTTP/HTTPS protocol and router port.',
+            AuthErrorHint.permissionBlocked =>
+              l10n?.loginErrorBlockedHint ??
+                  'Connection to the router was blocked by the OS firewall, VPN routing, or local network policy.',
+            _ =>
+              l10n?.loginErrorHostUnreachable ??
+                  'Router unreachable. Check your Wi-Fi or Ethernet connection and router address.',
+          },
+        };
+        final suffix = _formatSanitizedSuffix(result);
+        return suffix != null ? '$unreachableBase$suffix' : unreachableBase;
+      case AuthStatus.unknownError:
+        final rawMsg = result?.errorMessage?.trim();
+        if (rawMsg != null && rawMsg.isNotEmpty) {
+          return AuthDiagnosticsSanitizer.redactSensitiveText(rawMsg);
+        }
+        return l10n?.loginInvalidCredentials ??
+            'Login Failed: Invalid credentials or host unreachable.';
+    }
+  }
+
   SharedPreferences? _prefs;
 
-  // Pre-hydrated Monet dynamic color schemes (Android 12+)
-  ColorScheme? _preloadedLightDynamic;
-  ColorScheme? _preloadedDarkDynamic;
-  ColorScheme? get preloadedLightDynamic => _preloadedLightDynamic;
-  ColorScheme? get preloadedDarkDynamic => _preloadedDarkDynamic;
+  // Canonical dynamic color pair & availability
+  DynamicColorPair _dynamicColorPair = const DynamicColorPair();
+  DynamicColorPair get dynamicColorPair => _dynamicColorPair;
+  DynamicColorAvailability get dynamicColorAvailability =>
+      _dynamicColorPair.availability;
+  ColorScheme? get preloadedLightDynamic => _dynamicColorPair.light;
+  ColorScheme? get preloadedDarkDynamic => _dynamicColorPair.dark;
+
+  int _dynamicLifecycleGeneration = 0;
+  int _activeDynamicProbeGen = -1;
+  Future<void>? _activeDynamicProbeFuture;
+  final Set<Timer> _activeDynamicTimers = <Timer>{};
+
+  @visibleForTesting
+  Future<({ColorScheme light, ColorScheme dark})?> Function()?
+  getCorePaletteOverrideForTesting;
+
+  @visibleForTesting
+  Future<Color?> Function()? getAccentColorOverrideForTesting;
+
+  @visibleForTesting
+  Duration dynamicColorFirstFrameWaitForTesting = const Duration(
+    milliseconds: 120,
+  );
+
+  @visibleForTesting
+  Duration dynamicColorProbeTimeoutForTesting = const Duration(seconds: 2);
+
+  @visibleForTesting
+  Future<SharedPreferences> Function()? sharedPreferencesGetterForTesting;
+
+  @visibleForTesting
+  void disposeDynamicColorTimersForTesting() {
+    for (final timer in List<Timer>.of(_activeDynamicTimers)) {
+      timer.cancel();
+    }
+    _activeDynamicTimers.clear();
+  }
+
+  @visibleForTesting
+  void resetAppearanceForTesting() {
+    disposeDynamicColorTimersForTesting();
+    _prefs = null;
+    _appearance = const AppAppearanceSettings();
+    _dynamicColorPair = const DynamicColorPair();
+    _dynamicLifecycleGeneration++;
+    _activeDynamicProbeFuture = null;
+    _activeDynamicProbeGen = -1;
+    _appearanceMutationEpoch++;
+    _startupReadSeq++;
+    _unverifiedPrefKeys.clear();
+    _hasCompletedInitialAppearanceRead = false;
+    _inFlightStartupAppearanceRead = null;
+    _inFlightStartupPrefsArg = null;
+    _customAccentSaveInProgress = false;
+    _lastCustomAccentSaveFailed = false;
+    _failedCustomAccentHex = null;
+  }
 
   void setPreloadedDynamicColorSchemes({
     ColorScheme? light,
     ColorScheme? dark,
+    DynamicColorAvailability? availability,
   }) {
-    _preloadedLightDynamic = light;
-    _preloadedDarkDynamic = dark;
+    final resolvedAvailability =
+        availability ??
+        ((light != null && dark != null)
+            ? DynamicColorAvailability.available
+            : DynamicColorAvailability.unknown);
+    _dynamicColorPair = DynamicColorPair(
+      light: light,
+      dark: dark,
+      availability: resolvedAvailability,
+    );
   }
 
-  // Theme mode state
-  ThemeMode _themeMode = ThemeMode.system;
-  ThemeMode get themeMode => _themeMode;
+  // Canonical appearance settings and serialized write coordination
   static const String _themeModeKey = 'themeMode';
-
-  // Theme palette state
-  AppThemePalette _themePalette = AppThemePalette.amber;
-  AppThemePalette get themePalette => _themePalette;
   static const String _themePaletteKey = 'appThemePalette';
-
-  // Dynamic theme state (Material You)
-  bool get useDynamicTheme => _themePalette == AppThemePalette.dynamicTheme;
   static const String _dynamicThemeKey = 'useDynamicTheme';
+  static const String _customAccentHexKey = 'customAccentHex';
+  static const String _amoledPitchBlackKey = 'amoledPitchBlack';
+  static const Set<String> _retiredPaletteIds = <String>{
+    'emerald',
+    'teal',
+    'indigo',
+  };
+
+  AppAppearanceSettings _appearance = const AppAppearanceSettings();
+  AppAppearanceSettings get appearance => _appearance;
+
+  ThemeMode get themeMode => _appearance.themeMode;
+  AppThemePalette get themePalette => _appearance.palette;
+  bool get useDynamicTheme => _appearance.useDynamicTheme;
+  String? get customAccentHex => _appearance.customAccentHex;
+  Color? get customAccentColor => _appearance.customAccentColor;
+  bool get amoledPitchBlack => _appearance.amoledPitchBlack;
+
+  // Custom accent save coordination when leaving picker mid-flight
+  bool _customAccentSaveInProgress = false;
+  bool _lastCustomAccentSaveFailed = false;
+  String? _failedCustomAccentHex;
+  bool get customAccentSaveInProgress => _customAccentSaveInProgress;
+  bool get lastCustomAccentSaveFailed => _lastCustomAccentSaveFailed;
+  String? get failedCustomAccentHex => _failedCustomAccentHex;
+
+  void clearCustomAccentSaveError() {
+    if (_lastCustomAccentSaveFailed || _failedCustomAccentHex != null) {
+      _lastCustomAccentSaveFailed = false;
+      _failedCustomAccentHex = null;
+      _notifyListeners();
+    }
+  }
+
+  int _appearanceMutationEpoch = 0;
+  int _startupReadSeq = 0;
+  bool _appearanceWriteLocked = false;
+  final List<Completer<void>> _appearanceWriteWaiters = <Completer<void>>[];
+  final Set<String> _unverifiedPrefKeys = <String>{};
+
+  Future<void>? _inFlightStartupAppearanceRead;
+  SharedPreferences? _inFlightStartupPrefsArg;
+  bool _hasCompletedInitialAppearanceRead = false;
+
+  Future<T> _serializeAppearanceWrite<T>(Future<T> Function() action) async {
+    if (_appearanceWriteLocked) {
+      final waiter = Completer<void>();
+      _appearanceWriteWaiters.add(waiter);
+      await waiter.future;
+    }
+    _appearanceWriteLocked = true;
+    try {
+      return await action();
+    } finally {
+      if (_appearanceWriteWaiters.isNotEmpty) {
+        final next = _appearanceWriteWaiters.removeAt(0);
+        if (!next.isCompleted) {
+          next.complete();
+        }
+      } else {
+        _appearanceWriteLocked = false;
+      }
+    }
+  }
+
+  Future<SharedPreferences?> _resolvePrefs({
+    SharedPreferences? explicit,
+  }) async {
+    if (explicit != null) {
+      _prefs = explicit;
+      return explicit;
+    }
+    if (_prefs != null) {
+      return _prefs;
+    }
+    final getter =
+        sharedPreferencesGetterForTesting ?? SharedPreferences.getInstance;
+    final obtained = await getter();
+    _prefs = obtained;
+    return obtained;
+  }
+
+  static ThemeMode? _parseThemeModeRaw(Object? raw) {
+    if (raw is! String) return null;
+    return switch (raw) {
+      'system' => ThemeMode.system,
+      'light' => ThemeMode.light,
+      'dark' => ThemeMode.dark,
+      _ => null,
+    };
+  }
+
+  static AppThemePalette? _parseRecognizedPaletteRaw(Object? raw) {
+    if (raw is! String) return null;
+    for (final p in AppThemePalette.values) {
+      if (p.name == raw) return p;
+    }
+    return null;
+  }
+
+  Object? _safePrefGet(SharedPreferences? prefs, String key) {
+    if (prefs == null) return null;
+    try {
+      return prefs.get(key);
+    } catch (e, stack) {
+      Logger.exception('Failed reading preference key $key', e, stack);
+      return null;
+    }
+  }
+
+  ({bool ok, Object? value}) _safePrefReadWithError(
+    SharedPreferences? prefs,
+    String key,
+  ) {
+    if (prefs == null) return (ok: false, value: null);
+    try {
+      return (ok: true, value: prefs.get(key));
+    } catch (e, stack) {
+      Logger.exception('Failed reading preference key $key', e, stack);
+      return (ok: false, value: null);
+    }
+  }
+
+  Future<
+    ({
+      AppAppearanceSettings settings,
+      bool backfillSpPalette,
+      bool backfillSpDynamic,
+      bool backfillSpMode,
+    })
+  >
+  _readAppearanceFromStores(SharedPreferences? prefs) async {
+    // 1. Palette resolution
+    var palette = AppThemePalette.amber;
+    var backfillSpPalette = false;
+    var backfillSpDynamic = false;
+
+    final spPaletteRead = _safePrefReadWithError(prefs, _themePaletteKey);
+    if (spPaletteRead.ok && spPaletteRead.value != null) {
+      final spRaw = spPaletteRead.value;
+      final recognized = _parseRecognizedPaletteRaw(spRaw);
+      if (recognized != null) {
+        palette = recognized;
+      } else if (spRaw is String && _retiredPaletteIds.contains(spRaw)) {
+        palette = AppThemePalette.amber;
+        backfillSpPalette = true;
+        backfillSpDynamic = true;
+      } else {
+        // Malformed, wrong-type, or unrecognized future ID in SP:
+        // preserve raw value and do not fall back to lower-priority storage.
+        palette = AppThemePalette.amber;
+      }
+    } else if (spPaletteRead.ok && spPaletteRead.value == null) {
+      final secPalette = await _secureStorageService.readValueWithStatus(
+        _themePaletteKey,
+      );
+      if (secPalette.status == SecureStorageReadStatus.found) {
+        final rawSec = secPalette.value!;
+        final recognized = _parseRecognizedPaletteRaw(rawSec);
+        if (recognized != null) {
+          palette = recognized;
+          backfillSpPalette = true;
+          backfillSpDynamic = true;
+        } else if (_retiredPaletteIds.contains(rawSec)) {
+          palette = AppThemePalette.amber;
+          backfillSpPalette = true;
+          backfillSpDynamic = true;
+        } else {
+          // Unknown/malformed secure value: fall back in memory, leave SP empty,
+          // and preserve raw secure key.
+          palette = AppThemePalette.amber;
+        }
+      } else if (secPalette.status == SecureStorageReadStatus.missing) {
+        // Both explicit palettes absent: consult legacy dynamic flag (SP ahead of secure).
+        final spDynRead = _safePrefReadWithError(prefs, _dynamicThemeKey);
+        if (spDynRead.ok && spDynRead.value != null) {
+          final spDynRaw = spDynRead.value;
+          if (spDynRaw is bool) {
+            palette = spDynRaw
+                ? AppThemePalette.dynamicTheme
+                : AppThemePalette.amber;
+            backfillSpPalette = true;
+          } else {
+            palette = AppThemePalette.amber;
+          }
+        } else if (spDynRead.ok && spDynRead.value == null) {
+          final secDyn = await _secureStorageService.readValueWithStatus(
+            _dynamicThemeKey,
+          );
+          if (secDyn.status == SecureStorageReadStatus.found) {
+            if (secDyn.value == 'true') {
+              palette = AppThemePalette.dynamicTheme;
+              backfillSpPalette = true;
+              backfillSpDynamic = true;
+            } else if (secDyn.value == 'false') {
+              palette = AppThemePalette.amber;
+              backfillSpPalette = true;
+              backfillSpDynamic = true;
+            } else {
+              palette = AppThemePalette.amber;
+            }
+          }
+        }
+      }
+    }
+
+    // 2. Theme mode resolution
+    var mode = ThemeMode.system;
+    var backfillSpMode = false;
+    final spModeRead = _safePrefReadWithError(prefs, _themeModeKey);
+    if (spModeRead.ok && spModeRead.value != null) {
+      mode = _parseThemeModeRaw(spModeRead.value) ?? ThemeMode.system;
+    } else if (spModeRead.ok && spModeRead.value == null) {
+      final secMode = await _secureStorageService.readValueWithStatus(
+        _themeModeKey,
+      );
+      if (secMode.status == SecureStorageReadStatus.found) {
+        final parsed = _parseThemeModeRaw(secMode.value);
+        if (parsed != null) {
+          mode = parsed;
+          backfillSpMode = true;
+        }
+      }
+    }
+
+    // 3. Custom accent hex resolution (SharedPreferences only)
+    String? accentHex;
+    final spAccentRead = _safePrefReadWithError(prefs, _customAccentHexKey);
+    if (spAccentRead.ok && spAccentRead.value is String) {
+      accentHex = AppearanceHexCodec.tryParseCanonical(
+        spAccentRead.value as String,
+      );
+    }
+
+    // 4. AMOLED pitch-black resolution (SharedPreferences only)
+    var amoled = false;
+    final spAmoledRead = _safePrefReadWithError(prefs, _amoledPitchBlackKey);
+    if (spAmoledRead.ok && spAmoledRead.value is bool) {
+      amoled = spAmoledRead.value as bool;
+    }
+
+    return (
+      settings: AppAppearanceSettings(
+        themeMode: mode,
+        palette: palette,
+        customAccentHex: accentHex,
+        amoledPitchBlack: amoled,
+      ),
+      backfillSpPalette: backfillSpPalette,
+      backfillSpDynamic: backfillSpDynamic,
+      backfillSpMode: backfillSpMode,
+    );
+  }
+
+  Future<void> _runStartupAppearanceRead({SharedPreferences? prefs}) async {
+    if (_inFlightStartupAppearanceRead != null &&
+        (prefs == null || identical(_inFlightStartupPrefsArg, prefs))) {
+      await _inFlightStartupAppearanceRead;
+      return;
+    }
+    if (prefs == null && _hasCompletedInitialAppearanceRead) {
+      return;
+    }
+
+    final readSeq = ++_startupReadSeq;
+    final completer = Completer<void>();
+    _inFlightStartupAppearanceRead = completer.future;
+    _inFlightStartupPrefsArg = prefs;
+
+    try {
+      SharedPreferences? resolvedPrefs;
+      try {
+        resolvedPrefs = await _resolvePrefs(explicit: prefs);
+      } catch (e, stack) {
+        Logger.exception('Failed resolving SharedPreferences', e, stack);
+      }
+
+      final readEpoch = _appearanceMutationEpoch;
+      final readOutcome = await _readAppearanceFromStores(resolvedPrefs);
+
+      await _serializeAppearanceWrite(() async {
+        if (_appearanceMutationEpoch != readEpoch ||
+            _startupReadSeq != readSeq) {
+          return;
+        }
+        _appearance = readOutcome.settings;
+        _hasCompletedInitialAppearanceRead = true;
+        final prefsToUse = resolvedPrefs;
+        if (prefsToUse != null) {
+          _prefs = prefsToUse;
+          if (readOutcome.backfillSpPalette) {
+            try {
+              await prefsToUse.setString(
+                _themePaletteKey,
+                readOutcome.settings.palette.name,
+              );
+            } catch (_) {}
+          }
+          if (readOutcome.backfillSpDynamic) {
+            try {
+              await prefsToUse.setBool(
+                _dynamicThemeKey,
+                readOutcome.settings.useDynamicTheme,
+              );
+            } catch (_) {}
+          }
+          if (readOutcome.backfillSpMode) {
+            try {
+              await prefsToUse.setString(
+                _themeModeKey,
+                readOutcome.settings.themeMode.name,
+              );
+            } catch (_) {}
+          }
+        }
+      });
+    } finally {
+      if (!completer.isCompleted) {
+        completer.complete();
+      }
+      if (identical(_inFlightStartupAppearanceRead, completer.future)) {
+        _inFlightStartupAppearanceRead = null;
+        _inFlightStartupPrefsArg = null;
+      }
+    }
+  }
+
+  /// Ensures appearance preferences are hydrated once across pre-hydration and
+  /// controller initialization paths without overriding newer user writes.
+  Future<void> ensureStartupPreferencesHydrated({bool notify = false}) async {
+    await _runStartupAppearanceRead();
+    if (notify) {
+      _notifyListeners();
+    }
+  }
 
   // Locale state (null = System default)
   Locale? _locale;
@@ -186,89 +745,70 @@ class SessionController {
     }
   }
 
-  /// Synchronously or fast-asynchronously pre-hydrates user UI preferences
-  /// (Theme Palette, Theme Mode, Locale, Dynamic Color) prior to building Frame 1.
-  /// Eliminates the split-second theme flicker (FOUC) from default Amber to Material You.
+  /// Pre-hydrates user UI preferences (Appearance, Locale, Biometrics, and bounded
+  /// Dynamic Color lookup) prior to Frame 1 so splash/login match immediately.
   Future<void> preHydratePreferences({SharedPreferences? prefs}) async {
+    // 1. Appearance Preferences (force fresh read when explicit prefs are provided)
     try {
-      _prefs = prefs ?? await SharedPreferences.getInstance();
+      await _runStartupAppearanceRead(prefs: prefs);
+    } catch (e, stack) {
+      Logger.exception(
+        'SessionController.preHydratePreferences appearance read failed',
+        e,
+        stack,
+      );
+    }
 
-      final corePalette = await DynamicColorPlugin.getCorePalette();
-      if (corePalette != null) {
-        _preloadedLightDynamic = corePalette.toColorScheme(
-          brightness: Brightness.light,
-        );
-        _preloadedDarkDynamic = corePalette.toColorScheme(
-          brightness: Brightness.dark,
-        );
-      }
-
-      // 1. Theme Palette Pre-Hydration
-      final cachedPalette = _prefs?.getString(_themePaletteKey);
-      if (cachedPalette != null) {
-        _themePalette = AppThemePalette.values.firstWhere(
-          (p) => p.name == cachedPalette,
-          orElse: () => AppThemePalette.amber,
-        );
-      } else {
-        final storedPalette = await _secureStorageService.readValue(
-          _themePaletteKey,
-        );
-        if (storedPalette != null) {
-          _themePalette = AppThemePalette.values.firstWhere(
-            (p) => p.name == storedPalette,
-            orElse: () => AppThemePalette.amber,
-          );
-        } else {
-          final storedDynamic = await _secureStorageService.readValue(
-            _dynamicThemeKey,
-          );
-          if (storedDynamic == 'true') {
-            _themePalette = AppThemePalette.dynamicTheme;
-          } else {
-            _themePalette = AppThemePalette.amber;
-          }
-        }
-        await _prefs?.setString(_themePaletteKey, _themePalette.name);
-        await _prefs?.setBool(
-          _dynamicThemeKey,
-          _themePalette == AppThemePalette.dynamicTheme,
-        );
-      }
-
-      // 2. Theme Mode Pre-Hydration
-      final cachedMode = _prefs?.getString(_themeModeKey);
-      if (cachedMode != null) {
-        _themeMode = ThemeMode.values.firstWhere(
-          (m) => m.name == cachedMode,
-          orElse: () => ThemeMode.system,
-        );
-      } else {
-        final stored = await _secureStorageService.readValue(_themeModeKey);
-        if (stored == 'dark') {
-          _themeMode = ThemeMode.dark;
-        } else if (stored == 'light') {
-          _themeMode = ThemeMode.light;
-        } else {
-          _themeMode = ThemeMode.system;
-        }
-        await _prefs?.setString(_themeModeKey, _themeMode.name);
-      }
-
-      // 3. Locale Pre-Hydration
-      final cachedLocale = _prefs?.getString(_localeKey);
-      if (cachedLocale != null) {
+    // 2. Locale Pre-Hydration (isolated from appearance/plugin errors)
+    try {
+      final resolvedPrefs = await _resolvePrefs(explicit: prefs);
+      final cachedLocale = _safePrefGet(resolvedPrefs, _localeKey);
+      if (cachedLocale is String) {
         _locale = _parseLocale(cachedLocale);
-      } else {
+      } else if (cachedLocale == null) {
         final stored = await _secureStorageService.readValue(_localeKey);
         _locale = _parseLocale(stored);
         if (stored != null) {
-          await _prefs?.setString(_localeKey, stored);
+          try {
+            await resolvedPrefs?.setString(_localeKey, stored);
+          } catch (_) {}
         }
       }
     } catch (e, stack) {
       Logger.exception(
-        'SessionController.preHydratePreferences failed',
+        'SessionController.preHydratePreferences locale read failed',
+        e,
+        stack,
+      );
+    }
+
+    // 3. Biometric Preferences Pre-Hydration (isolated)
+    try {
+      _biometricPreferences = await _secureStorageService
+          .getBiometricPreferences();
+      _biometricPreferencesHydrated = true;
+      unawaited(
+        ScreenSecurityService.setFlagSecureEnabled(
+          _biometricPreferences.preventScreenshots,
+        ),
+      );
+    } catch (e, stack) {
+      Logger.exception(
+        'SessionController.preHydratePreferences biometric read failed',
+        e,
+        stack,
+      );
+    }
+
+    // 4. Bounded Material You Startup Probe (does not block appearance preferences)
+    try {
+      await refreshDynamicColors(
+        isStartup: true,
+        waitLimit: dynamicColorFirstFrameWaitForTesting,
+      );
+    } catch (e, stack) {
+      Logger.exception(
+        'SessionController.preHydratePreferences dynamic colors failed',
         e,
         stack,
       );
@@ -283,6 +823,179 @@ class SessionController {
   // Dashboard preferences state
   DashboardPreferences _dashboardPreferences = DashboardPreferences();
   DashboardPreferences get dashboardPreferences => _dashboardPreferences;
+
+  // Biometric security preferences state
+  BiometricPreferences _biometricPreferences = const BiometricPreferences();
+  bool _biometricPreferencesHydrated = false;
+  static const int maxBiometricLoginAttempts = 5;
+  int _biometricLoginFailureCount = 0;
+  bool _osSecurityUnavailableForSession = false;
+  bool _pendingBiometricResetPopup = false;
+
+  BiometricPreferences get biometricPreferences => _biometricPreferences;
+  bool get isBiometricPreferencesHydrated => _biometricPreferencesHydrated;
+  int get biometricLoginFailureCount => _biometricLoginFailureCount;
+  int get remainingBiometricLoginAttempts =>
+      (maxBiometricLoginAttempts - _biometricLoginFailureCount).clamp(
+        0,
+        maxBiometricLoginAttempts,
+      );
+  bool get isBiometricLoginLockedForSession =>
+      _biometricLoginFailureCount >= maxBiometricLoginAttempts;
+  bool get osSecurityUnavailableForSession => _osSecurityUnavailableForSession;
+  bool get isBiometricOrDeviceLockBlockedForSession =>
+      isBiometricLoginLockedForSession || _osSecurityUnavailableForSession;
+  bool get pendingBiometricResetPopup => _pendingBiometricResetPopup;
+
+  /// Records a failed profile-login biometric attempt for the current app
+  /// process and returns `true` once the 5-attempt session limit is reached.
+  bool recordBiometricLoginFailure() {
+    if (_biometricLoginFailureCount < maxBiometricLoginAttempts) {
+      _biometricLoginFailureCount++;
+      _notifyListeners();
+    }
+    return isBiometricLoginLockedForSession;
+  }
+
+  /// Locks biometric profile login for the remainder of this app session
+  /// (e.g., when the OS reports biometric lockout after failed attempts).
+  void lockBiometricLoginForSession() {
+    if (_biometricLoginFailureCount < maxBiometricLoginAttempts) {
+      _biometricLoginFailureCount = maxBiometricLoginAttempts;
+      _notifyListeners();
+    }
+  }
+
+  /// Clears failed login attempt counter after a valid biometric login before
+  /// hitting the session lockout threshold.
+  void resetBiometricLoginFailureCount() {
+    if (_biometricLoginFailureCount != 0) {
+      _biometricLoginFailureCount = 0;
+      _notifyListeners();
+    }
+  }
+
+  void resetBiometricLoginAttemptsForTesting() {
+    _biometricLoginFailureCount = 0;
+    _osSecurityUnavailableForSession = false;
+    _pendingBiometricResetPopup = false;
+    _notifyListeners();
+  }
+
+  bool consumePendingBiometricResetPopup() {
+    if (!_pendingBiometricResetPopup) return false;
+    _pendingBiometricResetPopup = false;
+    _notifyListeners();
+    return true;
+  }
+
+  void setOsSecurityUnavailableForSession(
+    bool unavailable, {
+    bool notify = true,
+  }) {
+    if (_osSecurityUnavailableForSession == unavailable) return;
+    _osSecurityUnavailableForSession = unavailable;
+    if (unavailable) {
+      _biometricAuthService?.clearScopedGrants();
+    }
+    if (notify) {
+      _notifyListeners();
+    }
+  }
+
+  /// Resets all biometric protection guardrails after OS security (biometrics
+  /// and device lockscreen credentials) has been completely disabled.
+  ///
+  /// Returns `true` if any active biometric protections were cleared so the UI
+  /// can show a one-time setup warning popup after profile login.
+  Future<bool> resetBiometricProtectionsDueToMissingOsSecurity() async {
+    final hadAny = _biometricPreferences.anyEnabled;
+    _biometricLoginFailureCount = 0;
+    _osSecurityUnavailableForSession = false;
+    _biometricAuthService?.clearScopedGrants();
+    if (!hadAny) {
+      _notifyListeners();
+      return false;
+    }
+    _pendingBiometricResetPopup = true;
+    await setBiometricPreferences(
+      _biometricPreferences.withAllProtections(false),
+    );
+    return true;
+  }
+
+  Future<void> loadBiometricPreferences({bool notify = true}) async {
+    _biometricPreferences = await _secureStorageService
+        .getBiometricPreferences();
+    _biometricPreferencesHydrated = true;
+    await ScreenSecurityService.setFlagSecureEnabled(
+      _biometricPreferences.preventScreenshots,
+    );
+    if (notify) {
+      _notifyListeners();
+    }
+  }
+
+  Future<void> setBiometricPreferences(BiometricPreferences prefs) async {
+    _biometricPreferences = prefs;
+    _biometricPreferencesHydrated = true;
+    if (!prefs.anyEnabled) {
+      _osSecurityUnavailableForSession = false;
+    }
+    if (_reviewerModeEnabled ||
+        RouterService.isMockRouter(_routerService?.selectedRouter)) {
+      await ScreenSecurityService.setFlagSecureEnabled(
+        prefs.preventScreenshots,
+      );
+      _notifyListeners();
+      return;
+    }
+    await _secureStorageService.saveBiometricPreferences(prefs);
+    await ScreenSecurityService.setFlagSecureEnabled(prefs.preventScreenshots);
+    _notifyListeners();
+  }
+
+  void setBiometricPreferencesForTesting(BiometricPreferences prefs) {
+    _biometricPreferences = prefs;
+    _biometricPreferencesHydrated = true;
+    if (!prefs.anyEnabled) {
+      _osSecurityUnavailableForSession = false;
+    }
+    _notifyListeners();
+  }
+
+  void setBiometricPreferencesHydratedForTesting(bool hydrated) {
+    _biometricPreferencesHydrated = hydrated;
+    _notifyListeners();
+  }
+
+  /// Destructive recovery path: clears all stored credentials, AdGuard secrets,
+  /// scoped biometric grants, active sessions, and resets biometric preferences
+  /// to defaults so inaccessible biometrics never cause silent credential leaks.
+  Future<void> resetBiometricLockAndCredentials() async {
+    _cancelThroughputTimer();
+    _lastAuthResult = null;
+    _biometricLoginFailureCount = 0;
+    _osSecurityUnavailableForSession = false;
+    _biometricAuthService?.clearScopedGrants();
+    _httpClientManager.disposeAll(forceCloseAdapter: true);
+    await _httpClientManager.clearAcceptedCertificates();
+    await _authService?.logout();
+    SelfDeviceGuard.clearRouterContext();
+
+    await _secureStorageService.clearAllSecretsForBiometricRecovery();
+    _routerService?.clearAllRoutersInMemory();
+    _biometricPreferences = const BiometricPreferences();
+    _biometricPreferencesHydrated = true;
+    await ScreenSecurityService.setFlagSecureEnabled(false);
+
+    _dashboardController?.resetState();
+    _onSessionReset?.call();
+    _publicIpv4 = null;
+    _publicIpv6 = null;
+    _setErrorState(null);
+    _notifyListeners();
+  }
 
   // Public IP state
   String? _publicIpv4;
@@ -316,9 +1029,12 @@ class SessionController {
     _setErrorState(null);
 
     // Invalidate active auth session token to prevent real router context bleed into reviewer mode or vice versa
+    _biometricAuthService?.clearScopedGrants();
     await _authService?.logout();
+    SecureStorageService.clearReviewerSshConfigs();
     _dashboardController?.resetState();
     _onSessionReset?.call();
+    _onInvalidateSshAll?.call();
 
     _reviewerModeEnabled = enabled;
     await _secureStorageService.writeValue(
@@ -338,98 +1054,304 @@ class SessionController {
       _publicIpv4 = null;
       _publicIpv6 = null;
       await _routerService?.loadRouters();
+      await loadBiometricPreferences(notify: false);
     }
     _setLoadingState(false);
     _notifyListeners();
   }
 
   Future<void> loadThemeMode({bool notify = true}) async {
-    final cached = _prefs?.getString(_themeModeKey);
-    final stored =
-        cached ?? await _secureStorageService.readValue(_themeModeKey);
-    if (stored == 'dark') {
-      _themeMode = ThemeMode.dark;
-    } else if (stored == 'light') {
-      _themeMode = ThemeMode.light;
-    } else if (stored == 'system') {
-      _themeMode = ThemeMode.system;
-    }
+    final readEpoch = _appearanceMutationEpoch;
+    final prefs = await _resolvePrefs();
+    final readOutcome = await _readAppearanceFromStores(prefs);
+    if (_appearanceMutationEpoch != readEpoch) return;
+    _appearance = _appearance.copyWith(
+      themeMode: readOutcome.settings.themeMode,
+    );
     if (notify) {
       _notifyListeners();
     }
   }
 
-  Future<void> setThemeMode(ThemeMode mode) async {
-    _themeMode = mode;
-    try {
-      final prefs = _prefs ?? await SharedPreferences.getInstance();
-      _prefs = prefs;
-      await prefs.setString(_themeModeKey, mode.name);
-    } catch (_) {}
-    await _secureStorageService.writeValue(_themeModeKey, mode.name);
-    _notifyListeners();
+  Future<bool> setThemeMode(ThemeMode mode) {
+    return _serializeAppearanceWrite(() async {
+      SharedPreferences prefs;
+      try {
+        prefs = (await _resolvePrefs())!;
+      } catch (e, stack) {
+        Logger.exception(
+          'Failed resolving SharedPreferences for themeMode',
+          e,
+          stack,
+        );
+        return false;
+      }
+
+      if (_appearance.themeMode == mode &&
+          !_unverifiedPrefKeys.contains(_themeModeKey) &&
+          _safePrefGet(prefs, _themeModeKey) == mode.name) {
+        return true;
+      }
+
+      final ok = await _writeCanonicalPref(
+        prefs: prefs,
+        key: _themeModeKey,
+        value: mode.name,
+      );
+      if (!ok) return false;
+
+      _appearanceMutationEpoch++;
+      _appearance = _appearance.copyWith(themeMode: mode);
+      _notifyListeners();
+
+      try {
+        await _secureStorageService.writeValue(_themeModeKey, mode.name);
+      } catch (e, stack) {
+        Logger.warning('Secure storage mirror write failed for themeMode: $e');
+        Logger.exception('Secure storage themeMode mirror error', e, stack);
+      }
+      return true;
+    });
   }
 
   Future<void> loadDynamicTheme({bool notify = true}) async {
-    final cached = _prefs?.getString(_themePaletteKey);
-    final storedPalette =
-        cached ?? await _secureStorageService.readValue(_themePaletteKey);
-    if (storedPalette != null) {
-      var found = false;
-      for (final p in AppThemePalette.values) {
-        if (p.name == storedPalette) {
-          _themePalette = p;
-          found = true;
-          break;
-        }
-      }
-      if (!found) {
-        // Gracefully migrate legacy removed palettes (emerald, teal, indigo) to YALA Amber
-        _themePalette = AppThemePalette.amber;
-      }
-    } else {
-      final cachedDynamic = _prefs?.getBool(_dynamicThemeKey);
-      final stored = cachedDynamic != null
-          ? cachedDynamic.toString()
-          : await _secureStorageService.readValue(_dynamicThemeKey);
-      if (stored == 'true') {
-        _themePalette = AppThemePalette.dynamicTheme;
-      } else {
-        _themePalette = AppThemePalette.amber;
-      }
-    }
+    final readEpoch = _appearanceMutationEpoch;
+    final prefs = await _resolvePrefs();
+    final readOutcome = await _readAppearanceFromStores(prefs);
+    if (_appearanceMutationEpoch != readEpoch) return;
+    _appearance = _appearance.copyWith(palette: readOutcome.settings.palette);
     if (notify) {
       _notifyListeners();
     }
   }
 
-  Future<void> setThemePalette(AppThemePalette palette) async {
-    _themePalette = palette;
-    try {
-      final prefs = _prefs ?? await SharedPreferences.getInstance();
-      _prefs = prefs;
-      await prefs.setString(_themePaletteKey, palette.name);
-      await prefs.setBool(
-        _dynamicThemeKey,
-        palette == AppThemePalette.dynamicTheme,
-      );
-    } catch (_) {}
-    await _secureStorageService.writeValue(_themePaletteKey, palette.name);
-    await _secureStorageService.writeValue(
-      _dynamicThemeKey,
-      (palette == AppThemePalette.dynamicTheme).toString(),
-    );
-    _notifyListeners();
+  Future<bool> setThemePalette(AppThemePalette palette) {
+    return _serializeAppearanceWrite(() => _writeThemePalette(palette));
   }
 
-  Future<void> setDynamicTheme(bool enable) async {
-    if (enable) {
-      await setThemePalette(AppThemePalette.dynamicTheme);
+  Future<bool> _writeThemePalette(AppThemePalette palette) async {
+    SharedPreferences prefs;
+    try {
+      prefs = (await _resolvePrefs())!;
+    } catch (e, stack) {
+      Logger.exception(
+        'Failed resolving SharedPreferences for palette',
+        e,
+        stack,
+      );
+      return false;
+    }
+
+    if (_appearance.palette == palette &&
+        !_unverifiedPrefKeys.contains(_themePaletteKey) &&
+        _safePrefGet(prefs, _themePaletteKey) == palette.name) {
+      return true;
+    }
+
+    final ok = await _writeCanonicalPref(
+      prefs: prefs,
+      key: _themePaletteKey,
+      value: palette.name,
+    );
+    if (!ok) return false;
+
+    _appearanceMutationEpoch++;
+    _appearance = _appearance.copyWith(palette: palette);
+    _notifyListeners();
+
+    final isDynamic = palette == AppThemePalette.dynamicTheme;
+    try {
+      await prefs.setBool(_dynamicThemeKey, isDynamic);
+    } catch (e, stack) {
+      Logger.warning('Legacy useDynamicTheme pref mirror write failed: $e');
+      Logger.exception('Legacy useDynamicTheme pref mirror error', e, stack);
+    }
+    try {
+      await _secureStorageService.writeValue(_themePaletteKey, palette.name);
+      await _secureStorageService.writeValue(
+        _dynamicThemeKey,
+        isDynamic.toString(),
+      );
+    } catch (e, stack) {
+      Logger.warning('Secure storage mirror write failed for palette: $e');
+      Logger.exception('Secure storage palette mirror error', e, stack);
+    }
+    return true;
+  }
+
+  Future<bool> setDynamicTheme(bool enable) {
+    return _serializeAppearanceWrite(() async {
+      if (enable) {
+        return _writeThemePalette(AppThemePalette.dynamicTheme);
+      }
+      if (_appearance.palette == AppThemePalette.dynamicTheme) {
+        return _writeThemePalette(AppThemePalette.amber);
+      }
+      return true;
+    });
+  }
+
+  Future<bool> setCustomAccentHex(String? hex) {
+    final String? canonical;
+    if (hex == null) {
+      canonical = null;
     } else {
-      if (_themePalette == AppThemePalette.dynamicTheme) {
-        await setThemePalette(AppThemePalette.amber);
+      canonical = AppearanceHexCodec.tryParseCanonical(hex);
+      if (canonical == null) {
+        return Future<bool>.value(false);
       }
     }
+
+    _customAccentSaveInProgress = true;
+    _lastCustomAccentSaveFailed = false;
+    _failedCustomAccentHex = null;
+    _notifyListeners();
+
+    return _serializeAppearanceWrite(() async {
+      try {
+        SharedPreferences prefs;
+        try {
+          prefs = (await _resolvePrefs())!;
+        } catch (e, stack) {
+          Logger.exception(
+            'Failed resolving SharedPreferences for customAccentHex',
+            e,
+            stack,
+          );
+          _lastCustomAccentSaveFailed = true;
+          _failedCustomAccentHex = canonical;
+          return false;
+        }
+
+        final stored = _safePrefGet(prefs, _customAccentHexKey);
+        final storageMatches = canonical == null
+            ? stored == null
+            : stored == canonical;
+        if (_appearance.customAccentHex == canonical &&
+            !_unverifiedPrefKeys.contains(_customAccentHexKey) &&
+            storageMatches) {
+          return true;
+        }
+
+        final ok = await _writeCanonicalPref(
+          prefs: prefs,
+          key: _customAccentHexKey,
+          value: canonical,
+        );
+        if (!ok) {
+          _lastCustomAccentSaveFailed = true;
+          _failedCustomAccentHex = canonical;
+          return false;
+        }
+
+        _appearanceMutationEpoch++;
+        _appearance = canonical == null
+            ? _appearance.copyWith(clearCustomAccent: true)
+            : _appearance.copyWith(customAccentHex: canonical);
+        _lastCustomAccentSaveFailed = false;
+        _failedCustomAccentHex = null;
+        return true;
+      } finally {
+        _customAccentSaveInProgress = false;
+        _notifyListeners();
+      }
+    });
+  }
+
+  Future<bool> setCustomAccentColor(Color? color) {
+    return setCustomAccentHex(
+      color == null ? null : AppearanceHexCodec.format(color),
+    );
+  }
+
+  Future<bool> setAmoledPitchBlack(bool enabled) {
+    return _serializeAppearanceWrite(() async {
+      SharedPreferences prefs;
+      try {
+        prefs = (await _resolvePrefs())!;
+      } catch (e, stack) {
+        Logger.exception(
+          'Failed resolving SharedPreferences for amoledPitchBlack',
+          e,
+          stack,
+        );
+        return false;
+      }
+
+      if (_appearance.amoledPitchBlack == enabled &&
+          !_unverifiedPrefKeys.contains(_amoledPitchBlackKey) &&
+          _safePrefGet(prefs, _amoledPitchBlackKey) == enabled) {
+        return true;
+      }
+
+      final ok = await _writeCanonicalPref(
+        prefs: prefs,
+        key: _amoledPitchBlackKey,
+        value: enabled,
+      );
+      if (!ok) return false;
+
+      _appearanceMutationEpoch++;
+      _appearance = _appearance.copyWith(amoledPitchBlack: enabled);
+      _notifyListeners();
+      return true;
+    });
+  }
+
+  Future<bool> _writeCanonicalPref({
+    required SharedPreferences prefs,
+    required String key,
+    required Object? value,
+  }) async {
+    if (_unverifiedPrefKeys.isNotEmpty) {
+      try {
+        await prefs.reload();
+        _unverifiedPrefKeys.clear();
+      } catch (e, stack) {
+        Logger.exception('Failed reloading prefs cache before write', e, stack);
+      }
+    }
+
+    var wrote = false;
+    try {
+      if (value == null) {
+        wrote = await prefs.remove(key);
+      } else if (value is String) {
+        wrote = await prefs.setString(key, value);
+      } else if (value is bool) {
+        wrote = await prefs.setBool(key, value);
+      }
+    } catch (e, stack) {
+      Logger.exception(
+        'Failed writing canonical appearance key $key',
+        e,
+        stack,
+      );
+      wrote = false;
+    }
+
+    if (wrote) {
+      _unverifiedPrefKeys.remove(key);
+      return true;
+    }
+
+    try {
+      await prefs.reload();
+      _unverifiedPrefKeys.remove(key);
+      final actual = _safePrefGet(prefs, key);
+      final matches = value == null ? actual == null : actual == value;
+      if (matches) {
+        return true;
+      }
+    } catch (e, stack) {
+      Logger.exception(
+        'Failed reloading prefs cache after failed write for $key',
+        e,
+        stack,
+      );
+      _unverifiedPrefKeys.add(key);
+    }
+    return false;
   }
 
   Future<void> loadLocale({bool notify = true}) async {
@@ -589,7 +1511,6 @@ class SessionController {
         selected.ipAddress,
         sys,
         selected.useHttps,
-        context: context,
       );
       _publicIpv4 = res['ipv4'];
       _publicIpv6 = res['ipv6'];
@@ -622,6 +1543,12 @@ class SessionController {
     );
 
     await _httpClientManager.clearCertificatesForHost(router.ipAddress);
+    SelfDeviceGuard.clearRouterContext(router.id);
+    SelfDeviceGuard.clearRouterContext(
+      '${router.useHttps ? "https" : "http"}://${router.ipAddress}',
+    );
+    SelfDeviceGuard.clearRouterContext(router.ipAddress);
+    _onInvalidateSshRouter?.call(id);
 
     final needsSwitch = await _routerService!.removeRouter(id);
     if (needsSwitch && _routerService!.routers.isNotEmpty) {
@@ -655,11 +1582,60 @@ class SessionController {
       return;
     }
 
+    final candidate = _routerService!.routers
+        .where((r) => r.id == id)
+        .firstOrNull;
+    if (candidate == null) return;
+
+    // Pre-mutation route-aware LAN permission gate: validate BEFORE tearing down
+    // the active router's session, HTTP clients, SSH sessions, or dashboard data.
+    if (!RouterService.isMockRouter(candidate)) {
+      final hasContext = context != null && context.mounted;
+      final access =
+          await LocalNetworkPermissionService.ensureForegroundAccessForTarget(
+            host: candidate.ipAddress,
+            context: hasContext ? context : null,
+            allowPrompt: hasContext,
+          );
+      if (!access.isAllowed) {
+        final l10n = (context != null && context.mounted)
+            ? AppLocalizations.of(context)
+            : null;
+        _setErrorState(
+          resolvePermissionBlockedMessage(
+            l10n: l10n,
+            outcome: access.permissionOutcome,
+          ),
+        );
+        _setLoadingState(false);
+        _notifyListeners();
+        return;
+      }
+
+      if (!_isIosPlatform) {
+        final legacyAllowed =
+            await LocalNetworkPermissionService.checkTargetAllowedNoPrompt(
+              host: candidate.ipAddress,
+            );
+        if (!legacyAllowed) {
+          final l10n = (context != null && context.mounted)
+              ? AppLocalizations.of(context)
+              : null;
+          _setErrorState(resolvePermissionBlockedMessage(l10n: l10n));
+          _setLoadingState(false);
+          _notifyListeners();
+          return;
+        }
+      }
+    }
+
     final currentEpoch = ++_switchEpoch;
+    _onInvalidateSshAll?.call();
 
     final found = await _routerService!.selectRouter(id);
     if (found == null || currentEpoch != _switchEpoch) return;
 
+    _biometricLoginFailureCount = 0;
     _setLoadingState(true);
     _setErrorState(null);
     _cancelThroughputTimer();
@@ -671,6 +1647,7 @@ class SessionController {
       await _authService?.logout();
       if (currentEpoch != _switchEpoch) return;
 
+      SelfDeviceGuard.setActiveRouterId(found.id);
       _dashboardController?.resetState();
       _onSessionReset?.call();
 
@@ -695,19 +1672,27 @@ class SessionController {
       } else {
         // Guardrail: Reset dashboard state if connection fails to avoid displaying stale data under new profile label
         _dashboardController?.resetState();
-        final routerLabel = found.lastKnownHostname ?? found.ipAddress;
-        final target =
-            found.lastKnownHostname != null &&
-                found.lastKnownHostname != found.ipAddress
-            ? '$routerLabel (${found.ipAddress})'
-            : found.ipAddress;
-        final l10n = (context != null && context.mounted)
-            ? AppLocalizations.of(context)
-            : null;
-        _setErrorState(
-          l10n?.loginFailedSession(target) ??
-              'Failed to establish session with $target.',
-        );
+        final status = _lastAuthResult?.status;
+        final hasSpecificDiagnostic =
+            status == AuthStatus.missingUbusEndpoint ||
+            status == AuthStatus.tlsError ||
+            status == AuthStatus.invalidCredentials ||
+            status == AuthStatus.unreachable;
+        if (!hasSpecificDiagnostic) {
+          final routerLabel = found.lastKnownHostname ?? found.ipAddress;
+          final target =
+              found.lastKnownHostname != null &&
+                  found.lastKnownHostname != found.ipAddress
+              ? '$routerLabel (${found.ipAddress})'
+              : found.ipAddress;
+          final l10n = (context != null && context.mounted)
+              ? AppLocalizations.of(context)
+              : null;
+          _setErrorState(
+            l10n?.loginFailedSession(target) ??
+                'Failed to establish session with $target.',
+          );
+        }
       }
     } finally {
       if (currentEpoch == _switchEpoch) {
@@ -718,7 +1703,17 @@ class SessionController {
   }
 
   Future<void> updateRouter(model.Router router, {String? oldId}) async {
+    if (oldId != null) {
+      _onInvalidateSshRouter?.call(oldId);
+    }
+    _onInvalidateSshRouter?.call(router.id);
     await _routerService?.updateRouter(router, oldId: oldId);
+    if (oldId != null && oldId != router.id) {
+      _dashboardController?.migrateRouterCache(oldId, router.id);
+      SelfDeviceGuard.migrateRouterContext(oldId, router.id);
+      _onInvalidateSshRouter?.call(oldId);
+    }
+    _onInvalidateSshRouter?.call(router.id);
     _notifyListeners();
   }
 
@@ -855,10 +1850,16 @@ class SessionController {
     bool useHttps, {
     bool fromRouter = false,
     String? routerName,
+    String? existingRouterId,
+    bool createNewProfile = false,
     BuildContext? context,
   }) async {
     _setLoadingState(true);
     _setErrorState(null);
+    _lastAuthResult = null;
+    if (!fromRouter) {
+      _onInvalidateSshAll?.call();
+    }
 
     _cancelThroughputTimer();
     _notifyListeners();
@@ -866,19 +1867,79 @@ class SessionController {
     try {
       await _authService!.login(ip, user, pass, useHttps, context: context);
 
+      if (!_authService!.isAuthenticated &&
+          context != null &&
+          context.mounted &&
+          _httpClientManager.hasPendingUntrustedCertificate(ip)) {
+        final accepted = await _httpClientManager
+            .promptForCertificateAcceptance(
+              context: context,
+              hostWithPort: ip,
+              useHttps: true,
+            );
+        if (accepted && context.mounted) {
+          await _authService!.login(ip, user, pass, true, context: context);
+        } else {
+          _httpClientManager.clearPendingUntrustedCertificate(ip);
+        }
+      }
+
+      _lastAuthResult = _authService is RealAuthService
+          ? (_authService as RealAuthService).lastAuthResult
+          : null;
+
       if (_authService!.isAuthenticated) {
+        _biometricLoginFailureCount = 0;
         final actualUseHttps = _authService!.useHttps;
+        SelfDeviceGuard.setActiveRouterId(
+          _routerService?.selectedRouter?.id ??
+              RouterService.generateId(ip, user, actualUseHttps),
+        );
 
         if (!fromRouter) {
           if (_routerService != null) {
             final targetId = RouterService.generateId(ip, user, actualUseHttps);
-            final existing = _routerService!.routers
-                .where((r) => r.id == targetId)
-                .firstOrNull;
-            final effectiveName =
-                (routerName != null && routerName.trim().isNotEmpty)
-                ? routerName.trim()
-                : existing?.name;
+            final nonMockRouters = _routerService!.routers
+                .where((r) => !RouterService.isMockRouter(r))
+                .toList();
+
+            model.Router? existing;
+            if (createNewProfile) {
+              // "+ New Router" / "Add Router": only update an exact ID match;
+              // never merge or overwrite another scheme/port profile.
+              existing = nonMockRouters
+                  .where((r) => r.id == targetId)
+                  .firstOrNull;
+            } else {
+              if (existingRouterId != null) {
+                existing = nonMockRouters
+                    .where((r) => r.id == existingRouterId)
+                    .firstOrNull;
+              }
+              existing ??= nonMockRouters
+                  .where((r) => r.id == targetId)
+                  .firstOrNull;
+              if (existing == null) {
+                final candidates = nonMockRouters
+                    .where((r) => r.ipAddress == ip && r.username == user)
+                    .toList();
+                // Ambiguous (>1) matches must create a separate profile rather
+                // than guessing which scheme/profile to overwrite.
+                if (candidates.length == 1) {
+                  existing = candidates.single;
+                }
+              }
+            }
+
+            final collidingTarget = existing != null && existing.id != targetId
+                ? nonMockRouters.where((r) => r.id == targetId).firstOrNull
+                : null;
+            final targetProfile = collidingTarget ?? existing;
+            final effectiveName = collidingTarget != null
+                ? collidingTarget.name
+                : ((routerName != null && routerName.trim().isNotEmpty)
+                      ? routerName.trim()
+                      : targetProfile?.name);
 
             final router = _routerService!.createRouter(
               ip,
@@ -886,16 +1947,24 @@ class SessionController {
               pass,
               actualUseHttps,
               name: effectiveName,
-              lastKnownHostname: existing?.lastKnownHostname,
+              lastKnownHostname: targetProfile?.lastKnownHostname,
             );
-            final idx = _routerService!.routers.indexWhere(
-              (r) => r.id == router.id,
-            );
-            if (idx == -1) {
-              await addRouter(router);
-            } else {
+            if (collidingTarget != null) {
+              // Preserve the old profile untouched on ID collision.
               await updateRouter(router);
+              if (_routerService!.selectedRouter?.id != router.id) {
+                await _routerService!.selectRouter(router.id);
+              }
+            } else if (existing != null) {
+              await updateRouter(router, oldId: existing.id);
+              if (_routerService!.selectedRouter?.id != router.id) {
+                await _routerService!.selectRouter(router.id);
+              }
+            } else {
+              await addRouter(router);
             }
+            SelfDeviceGuard.setActiveRouterId(router.id);
+            _onInvalidateSshAll?.call();
           }
           _setLoadingState(false);
           _notifyListeners();
@@ -908,13 +1977,13 @@ class SessionController {
               }
             }),
           );
-        } else if (actualUseHttps != useHttps && _routerService != null) {
+        } else if (_routerService != null) {
           final router = _routerService!.selectedRouter;
-          if (router != null) {
+          if (router != null && router.useHttps != actualUseHttps) {
             final updatedRouter = router.copyWith(useHttps: actualUseHttps);
             await updateRouter(updatedRouter);
             Logger.info(
-              'Updated router protocol from ${useHttps ? "HTTPS" : "HTTP"} to ${actualUseHttps ? "HTTPS" : "HTTP"}',
+              'Updated router protocol from ${router.useHttps ? "HTTPS" : "HTTP"} to ${actualUseHttps ? "HTTPS" : "HTTP"}',
             );
           }
         }
@@ -923,46 +1992,35 @@ class SessionController {
         final l10n = (context != null && context.mounted)
             ? AppLocalizations.of(context)
             : null;
-        _setErrorState(
-          l10n?.loginInvalidCredentials ??
-              'Login Failed: Invalid credentials or host unreachable.',
+        final resolvedError = await resolveAuthFailureMessage(
+          _lastAuthResult,
+          l10n,
         );
+        _setErrorState(resolvedError);
         _setLoadingState(false);
         _notifyListeners();
         return false;
       }
     } catch (e) {
-      final errStr = e.toString().toLowerCase();
       final l10n = (context != null && context.mounted)
           ? AppLocalizations.of(context)
           : null;
-      if (!kIsWeb &&
-          Platform.isIOS &&
-          (errStr.contains('operation not permitted') ||
-              errStr.contains('errno = 1'))) {
-        _setErrorState(
-          l10n?.localNetworkPermissionRequiredIos ??
-              'Local network permission required. Please allow access in iOS Settings > Yet Another LuCI App.',
-        );
-      } else if (!kIsWeb &&
-          Platform.isAndroid &&
-          (errStr.contains('socketexception') ||
-              errStr.contains('operation not permitted') ||
-              errStr.contains('connection timed out') ||
-              errStr.contains('connection refused') ||
-              errStr.contains('errno = 110') ||
-              errStr.contains('errno = 111'))) {
-        final hasPerm = await LocalNetworkPermissionService.isGranted();
-        if (!hasPerm) {
+      final hasPerm = await LocalNetworkPermissionService.isGranted();
+      if (!hasPerm) {
+        if (_isIosPlatform) {
+          _setErrorState(
+            l10n?.localNetworkPermissionRequiredIos ??
+                'Local network permission required. Please allow access in iOS Settings > Yet Another LuCI App.',
+          );
+        } else {
           _setErrorState(
             l10n?.localNetworkPermissionRequiredAndroid ??
                 'Local network permission required. Please allow access in Android Settings > Apps > Yet Another LuCI App > Permissions.',
           );
-        } else {
-          _setErrorState('An error occurred: $e');
         }
       } else {
-        _setErrorState('An error occurred: $e');
+        final sanitized = AuthDiagnosticsSanitizer.redactSensitiveText('$e');
+        _setErrorState('An error occurred: $sanitized');
       }
       _setLoadingState(false);
       _notifyListeners();
@@ -972,7 +2030,12 @@ class SessionController {
 
   Future<void> logout() async {
     _cancelThroughputTimer();
+    _lastAuthResult = null;
+    _biometricLoginFailureCount = 0;
+    _osSecurityUnavailableForSession = false;
+    _biometricAuthService?.clearScopedGrants();
     await _authService?.logout();
+    SelfDeviceGuard.clearRouterContext();
     final wasReviewer = _reviewerModeEnabled;
     _reviewerModeEnabled = false;
     await _secureStorageService.writeValue(AppConfig.reviewerModeKey, 'false');
@@ -982,8 +2045,10 @@ class SessionController {
     _initializeServices();
 
     // Reset all controller states to prevent ANY data leakage
+    SecureStorageService.clearReviewerSshConfigs();
     _dashboardController?.resetState();
     _onSessionReset?.call();
+    _onInvalidateSshAll?.call();
     _publicIpv4 = null;
     _publicIpv6 = null;
     _setErrorState(null);
@@ -1004,6 +2069,39 @@ class SessionController {
       await loadRouters();
     }
     final selected = _routerService?.selectedRouter;
+    String? candidateHost = selected?.ipAddress;
+    if ((candidateHost == null || candidateHost.trim().isEmpty) &&
+        !_reviewerModeEnabled) {
+      final stored = await _secureStorageService.getCredentials();
+      candidateHost = stored['ipAddress'];
+    }
+    if (candidateHost != null &&
+        candidateHost.trim().isNotEmpty &&
+        !RouterService.isMockRouter(selected)) {
+      final access =
+          await LocalNetworkPermissionService.evaluateDestinationAccessNoPrompt(
+            host: candidateHost,
+          );
+      if (!access.isAllowed) {
+        _lastAuthResult = const AuthResult(
+          status: AuthStatus.unreachable,
+          failureCause: AuthFailureCause.hostUnreachable,
+          errorHint: AuthErrorHint.permissionBlocked,
+          technicalDetail: 'LOCAL_NETWORK_DENIED',
+        );
+        final l10n = (context != null && context.mounted)
+            ? AppLocalizations.of(context)
+            : null;
+        _setErrorState(
+          resolvePermissionBlockedMessage(
+            l10n: l10n,
+            outcome: access.permissionOutcome,
+          ),
+        );
+        _notifyListeners();
+        return false;
+      }
+    }
     final success =
         await _authService?.tryAutoLogin(
           selected?.ipAddress,
@@ -1016,6 +2114,7 @@ class SessionController {
         false;
     if (success) {
       await loadRouters();
+      _onInvalidateSshAll?.call();
       if (fetchDashboard) {
         await _fetchDashboardData();
       }
@@ -1027,41 +2126,187 @@ class SessionController {
     return success;
   }
 
-  /// Refreshes extracted Material You dynamic color schemes from Android Monet / OS.
-  Future<void> refreshDynamicColors() async {
-    try {
-      final corePalette = await DynamicColorPlugin.getCorePalette();
-      if (corePalette != null) {
-        final newLight = corePalette.toColorScheme(
-          brightness: Brightness.light,
-        );
-        final newDark = corePalette.toColorScheme(brightness: Brightness.dark);
-        if (_preloadedLightDynamic != newLight ||
-            _preloadedDarkDynamic != newDark) {
-          _preloadedLightDynamic = newLight;
-          _preloadedDarkDynamic = newDark;
-          _notifyListeners();
+  /// Refreshes extracted Material You dynamic color schemes and availability.
+  ///
+  /// Duplicate probes in the same lifecycle generation coalesce, while a resume
+  /// probe (`isStartup: false`) advances the generation so it supersedes any
+  /// older or stalled probe. When [waitLimit] is supplied (e.g. startup frame-1
+  /// budget), returns after [waitLimit] while letting the underlying probe run
+  /// until its probe deadline.
+  Future<void> refreshDynamicColors({
+    bool isStartup = false,
+    Duration? waitLimit,
+  }) async {
+    if (!isStartup) {
+      _dynamicLifecycleGeneration++;
+    }
+    final gen = _dynamicLifecycleGeneration;
+
+    late final Future<void> probeFuture;
+    if (_activeDynamicProbeFuture != null && _activeDynamicProbeGen == gen) {
+      probeFuture = _activeDynamicProbeFuture!;
+    } else {
+      probeFuture = _runDynamicColorProbe(gen);
+      _activeDynamicProbeGen = gen;
+      _activeDynamicProbeFuture = probeFuture;
+      unawaited(
+        probeFuture.whenComplete(() {
+          if (identical(_activeDynamicProbeFuture, probeFuture)) {
+            _activeDynamicProbeFuture = null;
+          }
+        }),
+      );
+    }
+
+    if (waitLimit == null) {
+      await probeFuture;
+      return;
+    }
+
+    if (waitLimit <= Duration.zero) {
+      return;
+    }
+
+    final gate = Completer<void>();
+    late final Timer waitTimer;
+    waitTimer = Timer(waitLimit, () {
+      _activeDynamicTimers.remove(waitTimer);
+      if (!gate.isCompleted) {
+        gate.complete();
+      }
+    });
+    _activeDynamicTimers.add(waitTimer);
+
+    unawaited(
+      probeFuture.whenComplete(() {
+        if (waitTimer.isActive) {
+          waitTimer.cancel();
         }
+        _activeDynamicTimers.remove(waitTimer);
+        if (!gate.isCompleted) {
+          gate.complete();
+        }
+      }),
+    );
+
+    await gate.future;
+  }
+
+  Future<void> _runDynamicColorProbe(int gen) async {
+    final deadlineCompleter = Completer<bool>();
+    var timedOut = false;
+    late final Timer deadlineTimer;
+    deadlineTimer = Timer(dynamicColorProbeTimeoutForTesting, () {
+      _activeDynamicTimers.remove(deadlineTimer);
+      timedOut = true;
+      if (!deadlineCompleter.isCompleted) {
+        deadlineCompleter.complete(false);
+      }
+    });
+    _activeDynamicTimers.add(deadlineTimer);
+
+    try {
+      final resultFuture = _queryPlatformDynamicColors();
+      unawaited(
+        resultFuture.then(
+          (_) {
+            if (!deadlineCompleter.isCompleted) {
+              deadlineCompleter.complete(true);
+            }
+          },
+          onError: (_) {
+            if (!deadlineCompleter.isCompleted) {
+              deadlineCompleter.complete(true);
+            }
+          },
+        ),
+      );
+
+      final completedInTime = await deadlineCompleter.future;
+      if (!completedInTime || timedOut || gen != _dynamicLifecycleGeneration) {
         return;
       }
-      final accentColor = await DynamicColorPlugin.getAccentColor();
-      if (accentColor != null) {
-        final newLight = ColorScheme.fromSeed(
-          seedColor: accentColor,
-          brightness: Brightness.light,
-        );
-        final newDark = ColorScheme.fromSeed(
-          seedColor: accentColor,
-          brightness: Brightness.dark,
-        );
-        if (_preloadedLightDynamic != newLight ||
-            _preloadedDarkDynamic != newDark) {
-          _preloadedLightDynamic = newLight;
-          _preloadedDarkDynamic = newDark;
-          _notifyListeners();
+
+      final nextPair = await resultFuture;
+      if (gen != _dynamicLifecycleGeneration || nextPair == null) {
+        return;
+      }
+
+      if (_dynamicColorPair != nextPair) {
+        _dynamicColorPair = nextPair;
+        _notifyListeners();
+      }
+    } catch (e, stack) {
+      Logger.warning('Dynamic color probe failed: $e');
+      Logger.exception('Dynamic color probe exception', e, stack);
+    } finally {
+      if (deadlineTimer.isActive) {
+        deadlineTimer.cancel();
+      }
+      _activeDynamicTimers.remove(deadlineTimer);
+    }
+  }
+
+  Future<DynamicColorPair?> _queryPlatformDynamicColors() async {
+    var corePaletteFailed = false;
+    try {
+      if (getCorePaletteOverrideForTesting != null) {
+        final pair = await getCorePaletteOverrideForTesting!();
+        if (pair != null) {
+          return DynamicColorPair(
+            light: pair.light,
+            dark: pair.dark,
+            availability: DynamicColorAvailability.available,
+          );
+        }
+      } else {
+        final corePalette = await DynamicColorPlugin.getCorePalette();
+        if (corePalette != null) {
+          return DynamicColorPair(
+            light: corePalette.toColorScheme(brightness: Brightness.light),
+            dark: corePalette.toColorScheme(brightness: Brightness.dark),
+            availability: DynamicColorAvailability.available,
+          );
         }
       }
-    } catch (_) {}
+    } catch (e, stack) {
+      corePaletteFailed = true;
+      Logger.warning('Platform core palette read error: $e');
+      Logger.exception('Platform core palette exception', e, stack);
+    }
+
+    try {
+      final accentColor = getAccentColorOverrideForTesting != null
+          ? await getAccentColorOverrideForTesting!()
+          : await DynamicColorPlugin.getAccentColor();
+      if (accentColor != null) {
+        return DynamicColorPair(
+          light: ColorScheme.fromSeed(
+            seedColor: accentColor,
+            brightness: Brightness.light,
+          ),
+          dark: ColorScheme.fromSeed(
+            seedColor: accentColor,
+            brightness: Brightness.dark,
+          ),
+          availability: DynamicColorAvailability.available,
+        );
+      }
+    } catch (e, stack) {
+      Logger.warning('Platform accent color read error: $e');
+      Logger.exception('Platform accent color exception', e, stack);
+      return null;
+    }
+
+    if (corePaletteFailed) {
+      return null;
+    }
+
+    return const DynamicColorPair(
+      light: null,
+      dark: null,
+      availability: DynamicColorAvailability.unavailable,
+    );
   }
 
   /// Handles app resumption when screen turns on or app returns from background.
@@ -1069,9 +2314,6 @@ class SessionController {
     if (!_reviewerModeEnabled) {
       _startThroughputTimer();
     }
-
-    // Refresh dynamic colors from OS Monet on app resume in case the wallpaper was changed
-    unawaited(refreshDynamicColors());
 
     if (_reviewerModeEnabled) {
       return;
@@ -1083,6 +2325,32 @@ class SessionController {
     // Refresh dashboard data upon resuming from background if authenticated
     if (selectedRouter != null && _authService?.isAuthenticated == true) {
       unawaited(_fetchDashboardData());
+      return;
+    }
+
+    // If a prior connection/auto-login attempt was blocked solely by Android/iOS
+    // Local Network permission, re-check quietly on resume and recover cleanly
+    // (skipping automatic retry when biometric protection is enabled).
+    final blockedRouter = selectedRouter;
+    if (blockedRouter != null &&
+        _authService?.isAuthenticated != true &&
+        !_biometricPreferences.anyEnabled &&
+        _lastAuthResult?.errorHint == AuthErrorHint.permissionBlocked) {
+      final access =
+          await LocalNetworkPermissionService.evaluateDestinationAccessNoPrompt(
+            host: blockedRouter.ipAddress,
+          );
+      final legacyAllowed = _isIosPlatform
+          ? true
+          : await LocalNetworkPermissionService.checkTargetAllowedNoPrompt(
+              host: blockedRouter.ipAddress,
+            );
+      if (access.isAllowed && legacyAllowed) {
+        _lastAuthResult = null;
+        _setErrorState(null);
+        _notifyListeners();
+        unawaited(tryAutoLogin());
+      }
     }
   }
 

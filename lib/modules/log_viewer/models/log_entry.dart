@@ -63,6 +63,20 @@ class LogEntry {
     }
   }
 
+  static final RegExp _syslogFormat1Regex = RegExp(
+    r'^(\w{3}\s+\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(\w+)\.(\w+)\s+(\S+?):\s*(.*)$',
+  );
+  static final RegExp _syslogFormat2Regex = RegExp(
+    r'^(\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})\s+\S+\s+(\w+)\.(\w+)\s+(\S+?):\s*(.*)$',
+  );
+  static final RegExp _syslogFormat3Regex = RegExp(
+    r'^(\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})\s+\S+\s+(\w+):\s*(.*)$',
+  );
+  static final RegExp _dmesgPriorityRegex = RegExp(r'^\s*<(\d+)>');
+  static final RegExp _dmesgTimestampRegex = RegExp(
+    r'^\[\s*([\d\.]+)\]\s*(.*)$',
+  );
+
   factory LogEntry.fromSyslogLine(int index, String line) {
     final trimmed = line.trim();
     if (trimmed.isEmpty) {
@@ -76,9 +90,7 @@ class LogEntry {
 
     // FORMAT 1 (documented OpenWrt format with year):
     // "Fri May  8 00:23:26 2020 user.notice root: example"
-    final format1 = RegExp(
-      r'^(\w{3}\s+\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(\w+)\.(\w+)\s+(\S+?):\s*(.*)$',
-    ).firstMatch(trimmed);
+    final format1 = _syslogFormat1Regex.firstMatch(trimmed);
 
     if (format1 != null) {
       return LogEntry(
@@ -94,9 +106,7 @@ class LogEntry {
 
     // FORMAT 2 (standard syslog without year):
     // "Oct 31 12:34:56 hostname daemon.warn dnsmasq: message"
-    final format2 = RegExp(
-      r'^(\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})\s+\S+\s+(\w+)\.(\w+)\s+(\S+?):\s*(.*)$',
-    ).firstMatch(trimmed);
+    final format2 = _syslogFormat2Regex.firstMatch(trimmed);
 
     if (format2 != null) {
       return LogEntry(
@@ -112,9 +122,7 @@ class LogEntry {
 
     // FORMAT 3 (facility only, no dot-severity):
     // "Oct 31 12:34:56 hostname kern: message"
-    final format3 = RegExp(
-      r'^(\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})\s+\S+\s+(\w+):\s*(.*)$',
-    ).firstMatch(trimmed);
+    final format3 = _syslogFormat3Regex.firstMatch(trimmed);
 
     if (format3 != null) {
       return LogEntry(
@@ -149,7 +157,7 @@ class LogEntry {
     }
 
     // Attempt: "<N>[  timestamp] message"
-    final priorityMatch = RegExp(r'^\s*<(\d+)>').firstMatch(trimmed);
+    final priorityMatch = _dmesgPriorityRegex.firstMatch(trimmed);
     LogLevel level = LogLevel.unknown;
     String remainder = trimmed;
 
@@ -162,9 +170,7 @@ class LogEntry {
     }
 
     // Extract [timestamp] if present e.g. [ 12.345678]
-    final timestampMatch = RegExp(
-      r'^\[\s*([\d\.]+)\]\s*(.*)$',
-    ).firstMatch(remainder);
+    final timestampMatch = _dmesgTimestampRegex.firstMatch(remainder);
     String? timestamp;
     String message = remainder;
 

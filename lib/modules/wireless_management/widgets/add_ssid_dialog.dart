@@ -728,8 +728,8 @@ class _AddSsidDialogState extends ConsumerState<AddSsidDialog> {
                         suffixIcon: IconButton(
                           icon: Icon(
                             _showPassphrase
-                                ? Icons.visibility_off
-                                : Icons.visibility,
+                                ? Icons.visibility
+                                : Icons.visibility_off,
                             size: 18,
                           ),
                           onPressed: () => setState(

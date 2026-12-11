@@ -41,6 +41,17 @@ class DnsLookupResult {
     timestamp: DateTime.now(),
   );
 
+  static final RegExp _serverSplitRegex = RegExp(r'[:\t]+');
+  static final RegExp _addressLineRegex = RegExp(r'^Address(?:\s+\d+)?:');
+  static final RegExp _addressPrefixRegex = RegExp(r'^Address(?:\s+\d+)?:?\s*');
+  static final RegExp _portSuffixRegex = RegExp(r'[:#](\d+)$');
+  static final RegExp _fallbackAddrRegex = RegExp(
+    r'Address(?:\s+\d+)?:?\s*([0-9a-fA-F.:]+)',
+  );
+  static final RegExp _ipv4LiteralRegex = RegExp(
+    r'^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$',
+  );
+
   /// Parses OpenWrt BusyBox or bind nslookup stdout.
   factory DnsLookupResult.parse(
     String query,
@@ -71,20 +82,18 @@ class DnsLookupResult {
       if (trimmed.isEmpty) continue;
 
       if (trimmed.startsWith('Server:') || trimmed.startsWith('Server\t:')) {
-        final parts = trimmed.split(RegExp(r'[:\t]+'));
+        final parts = trimmed.split(_serverSplitRegex);
         if (parts.length > 1) {
           server = parts.sublist(1).join(':').trim();
         }
         continue;
       }
 
-      if (RegExp(r'^Address(?:\s+\d+)?:').hasMatch(trimmed)) {
-        final val = trimmed
-            .replaceFirst(RegExp(r'^Address(?:\s+\d+)?:?\s*'), '')
-            .trim();
+      if (_addressLineRegex.hasMatch(trimmed)) {
+        final val = trimmed.replaceFirst(_addressPrefixRegex, '').trim();
         if (!inAnswerSection && server != null && serverPort == null) {
           // This is the resolver address, may include port like 127.0.0.1:53 or 127.0.0.1#53
-          final portMatch = RegExp(r'[:#](\d+)$').firstMatch(val);
+          final portMatch = _portSuffixRegex.firstMatch(val);
           if (portMatch != null) {
             serverPort = int.tryParse(portMatch.group(1) ?? '53');
           }
@@ -110,9 +119,7 @@ class DnsLookupResult {
 
     // Fallback regex scan for addresses if loop didn't catch answer section
     if (ipv4s.isEmpty && ipv6s.isEmpty) {
-      final addrMatches = RegExp(
-        r'Address(?:\s+\d+)?:?\s*([0-9a-fA-F.:]+)',
-      ).allMatches(cleanStdout);
+      final addrMatches = _fallbackAddrRegex.allMatches(cleanStdout);
       int idx = 0;
       for (final m in addrMatches) {
         idx++;
@@ -151,9 +158,7 @@ class DnsLookupResult {
     final clean = raw.split('#').first.trim();
     if (clean.contains(':')) {
       ipv6s.add(clean);
-    } else if (RegExp(
-      r'^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$',
-    ).hasMatch(clean)) {
+    } else if (_ipv4LiteralRegex.hasMatch(clean)) {
       ipv4s.add(clean);
     }
   }

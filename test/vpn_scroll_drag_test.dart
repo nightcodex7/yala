@@ -103,7 +103,7 @@ void main() {
     testWidgets(
       'Dragging directly on Tailscale IP smoothly scrolls the view without gesture blocking',
       (tester) async {
-        tester.view.physicalSize = const Size(360, 600);
+        tester.view.physicalSize = const Size(360, 844);
         tester.view.devicePixelRatio = 1.0;
         addTearDown(tester.view.resetPhysicalSize);
         addTearDown(tester.view.resetDevicePixelRatio);
@@ -149,6 +149,9 @@ void main() {
 
         final ipFinder = find.text('100.64.0.15');
         expect(ipFinder, findsOneWidget);
+
+        await tester.ensureVisible(ipFinder);
+        await tester.pumpAndSettle();
 
         // Tap the Tailscale IP row
         await tester.tap(ipFinder);

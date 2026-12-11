@@ -156,6 +156,10 @@
   "@appearanceSection": {
     "description": "Header for appearance and themes section"
   },
+  "themesMenuTitle": "Temas",
+  "@themesMenuTitle": {
+    "description": "Menu item title under the Appearance section in Settings"
+  },
   "themeModeSystem": "Sistema",
   "@themeModeSystem": {
     "description": "System theme mode"
@@ -2711,7 +2715,7 @@
   "@addRpcHandlerSuccess": {
     "description": "Success message after installing RPC handler"
   },
-  "addRpcHandlerPermDenied": "A política de execução RPC do router restringe a instalação remota de scripts. Pode ativá-la facilmente executando este comando de uma linha uma vez via SSH:",
+  "addRpcHandlerPermDenied": "A política de execução RPC do router restringe a instalação remota de scripts. Pode ativá-la facilmente executando este comando uma vez via SSH:",
   "@addRpcHandlerPermDenied": {
     "description": "Message when remote script installation requires manual SSH execution"
   },
@@ -2973,7 +2977,7 @@
   "@pkgMgrListUnavailable": {
     "description": "Title when package list is unavailable"
   },
-  "pkgMgrPermDeniedDesc": "O daemon RPC (rpcd) do OpenWrt bloqueou as consultas de pacotes com o código ubus 6 (Permissão Negada).\n\nAs imagens LuCI padrão apenas permitem listar pacotes através do utilitário aprovado:\n/usr/libexec/package-manager-call list-installed\n\nPara corrigir no router:\n1. Instale luci-app-package-manager (concede a permissão exec na lista de aprovação).\n2. Ou instale luci-mod-rpc para acesso de ficheiros RPC mais abrangente.\n3. Certifique-se de que inicia sessão como root.",
+  "pkgMgrPermDeniedDesc": "O daemon RPC (rpcd) do OpenWrt bloqueou as consultas de pacotes com o código ubus 6 (Permissão Negada).\n\nAs imagens LuCI padrão apenas permitem listar pacotes através do utilitário aprovado:\n/usr/libexec/package-manager-call list-installed\n\nPara corrigir no router:\n1. Instale luci-app-package-manager (concede a permissão exec na lista de aprovação).\n2. Ou toque em \"Corrigir automaticamente\" para aplicar a ACL rpcd do YALA.\n3. Certifique-se de que inicia sessão como root.",
   "@pkgMgrPermDeniedDesc": {
     "description": "Detailed explanation of ubus code 6 permission denied error for package queries"
   },
@@ -3470,7 +3474,7 @@
   "@parentalNoUciDesc": {
     "description": "Banner message when no UCI write access is detected"
   },
-  "parentalNoFileExecDesc": "Execução de ficheiro indisponível. Os horários requerem o método file.exec do ubus (disponível quando luci-mod-rpc está instalado).",
+  "parentalNoFileExecDesc": "Execução de ficheiro indisponível. Os horários requerem permissões file.exec do rpcd (ACL /bin/sh).",
   "@parentalNoFileExecDesc": {
     "description": "Banner message when file.exec is unavailable"
   },
@@ -6150,5 +6154,385 @@
   "pkgDetailsDescription": "Descrição",
   "pkgInstallFailedToast": "Falha na instalação",
   "pkgUninstallFailedToast": "Falha ao desinstalar",
-  "pkgUpgradeFailedToast": "Falha na atualização"
+  "pkgUpgradeFailedToast": "Falha na atualização",
+  "checkForUpdatesSubtitleNeutral": "Verificar novas atualizações",
+  "checkForUpdatesSubtitleFdroid": "Verificar novas versões no F-Droid",
+  "updateNoReleasesFoundFdroid": "Nenhuma versão encontrada no F-Droid.",
+  "updateConnectionErrorFdroid": "Não foi possível ligar ao F-Droid para verificar atualizações.",
+  "updateNoUpdateRequiredFdroid": "A versão pública mais recente no F-Droid é v{latestVersion}. Não é necessária atualização.",
+  "updateOpenFdroid": "Abrir no F-Droid",
+  "updateFdroidAvailableDesc": "A versão v{latestVersion} está disponível no F-Droid. Abra o F-Droid para ver o registo de alterações e instalar a atualização.",
+  "biometricSecurityTitle": "Biometria e segurança da app",
+  "biometricSecuritySubtitle": "Impressão digital e Face ID para início de sessão no perfil e ver palavras-passe",
+  "biometricSecuritySection": "SEGURANÇA E BIOMETRIA",
+  "biometricGateNotice": "Proteção de interface ao nível da aplicação: a biometria protege o login de perfil, a troca de perfil e a visualização de palavras-passe na app. As credenciais guardadas continuam encriptadas no armazenamento seguro do dispositivo (Android Keystore / iOS Keychain) e não estão vinculadas criptograficamente a chaves biométricas.",
+  "biometricStatusReady": "Biometria pronta",
+  "biometricStatusReadyDesc": "A autenticação biométrica está registada e disponível neste dispositivo.",
+  "biometricStatusPasscodeOnly": "Apenas código do dispositivo",
+  "biometricStatusPasscodeOnlyDesc": "Sem biometria registada, mas o bloqueio de ecrã do dispositivo está ativo como alternativa.",
+  "biometricStatusNotEnrolled": "Biometria não registada",
+  "biometricStatusNotEnrolledDesc": "Registe uma impressão digital ou Face ID nas definições do dispositivo para usar bloqueios biométricos.",
+  "biometricStatusUnavailable": "Biometria indisponível",
+  "biometricStatusUnavailableDesc": "Hardware biométrico ou credenciais de bloqueio do dispositivo indisponíveis.",
+  "biometricOpenSystemSettings": "Definições do dispositivo",
+  "biometricQuickToggleAll": "Ativar todas as proteções",
+  "biometricQuickDisableAll": "Desativar todas as proteções",
+  "biometricProfileLoginTitle": "Login de perfil",
+  "biometricProfileLoginSubtitle": "Exigir biometria ao iniciar sessão num perfil de router guardado",
+  "biometricAutoPromptTitle": "Pedir automaticamente ao iniciar",
+  "biometricAutoPromptSubtitle": "Iniciar verificação biométrica automaticamente ao abrir a app (ignorado após terminar sessão)",
+  "biometricProfileSwitchTitle": "Trocar de perfil de router",
+  "biometricProfileSwitchSubtitle": "Exigir biometria antes de mudar para outro perfil de router guardado",
+  "biometricRouterPasswordsTitle": "Palavras-passe do router e exportação JSON",
+  "biometricRouterPasswordsSubtitle": "Exigir biometria para revelar palavras-passe de router ou exportar perfis em JSON",
+  "biometricWifiPasswordsTitle": "Palavras-passe Wi-Fi e códigos QR",
+  "biometricWifiPasswordsSubtitle": "Exigir biometria para ver ou copiar palavras-passe Wi-Fi e códigos QR",
+  "biometricServicePasswordsTitle": "Palavras-passe DDNS e serviços",
+  "biometricServicePasswordsSubtitle": "Exigir biometria para revelar palavras-passe DDNS e tokens API guardados",
+  "biometricAllowPinFallbackTitle": "Permitir PIN / código do dispositivo",
+  "biometricAllowPinFallbackSubtitle": "Permitir PIN, padrão ou código do dispositivo caso a biometria falhe",
+  "biometricPromptTitle": "Verificação biométrica",
+  "biometricPromptHint": "Confirme a sua identidade para continuar",
+  "biometricPromptReasonLogin": "Autentique-se para iniciar sessão no perfil de router guardado",
+  "biometricPromptReasonSwitch": "Autentique-se para trocar de perfil de router",
+  "biometricPromptReasonRouterPassword": "Autentique-se para ver a palavra-passe guardada do router",
+  "biometricPromptReasonExportProfiles": "Autentique-se para exportar os perfis de router guardados",
+  "biometricPromptReasonWifiPassword": "Autentique-se para ver a palavra-passe Wi-Fi e o código QR",
+  "biometricPromptReasonServicePassword": "Autentique-se para ver a palavra-passe guardada do serviço",
+  "biometricPromptReasonSecuritySettings": "Autentique-se para alterar as definições de segurança biométrica",
+  "biometricStrictModeWarningTitle": "Ativar modo estrito apenas biometria?",
+  "biometricStrictModeWarningBody": "Desativar o recurso a PIN/código exige exclusivamente biometria. Se mais tarde remover as impressões digitais/Face ID ou ocorrer um bloqueio biométrico, a recuperação exigirá reconfigurar a biometria nas definições do dispositivo ou apagar as credenciais locais e repor a segurança.",
+  "biometricStrictModeEnableBtn": "Continuar e verificar",
+  "biometricRecoveryTitle": "Recuperação biométrica necessária",
+  "biometricRecoveryNoEnrolledDesc": "Nenhuma biometria registada (ou permissão recusada) neste dispositivo. Palavras-passe e definições protegidas continuam bloqueadas.",
+  "biometricRecoveryNoCredentialsDesc": "Sem biometria ou credenciais de bloqueio de ecrã configuradas neste dispositivo.",
+  "biometricRecoveryNoHardwareDesc": "Hardware biométrico indisponível neste dispositivo.",
+  "biometricRecoveryLockoutDesc": "Biometria bloqueada após demasiadas tentativas falhadas. Desbloqueie o dispositivo com PIN/código nas Definições ou reponha a proteção local abaixo.",
+  "biometricRecoveryRetryBtn": "Tentar novamente",
+  "biometricRecoveryResetBtn": "Repor bloqueio e apagar credenciais",
+  "biometricRecoveryResetConfirmTitle": "Apagar credenciais guardadas e repor?",
+  "biometricRecoveryResetConfirmBody": "Para impedir acessos sem verificação, a reposição apagará permanentemente todos os perfis de router, palavras-passe e credenciais AdGuard guardados neste dispositivo, terminará a sessão ativa e desativará todas as opções biométricas.",
+  "biometricRecoveryResetConfirmBtn": "Apagar e repor",
+  "biometricRecoveryResetSuccess": "Bloqueio biométrico reposto e credenciais apagadas",
+  "biometricUnlockAndConnectBtn": "Desbloquear e ligar com biometria",
+  "biometricUseManualPasswordBtn": "Introduzir palavra-passe manualmente",
+  "biometricSavedPasswordProtectedHint": "Palavra-passe guardada protegida • Toque no olho para revelar ou escreva para substituir",
+  "biometricLoginLockedHelper": "A palavra-passe do perfil guardado está protegida por biometria",
+  "biometricQrLockedTitle": "Palavra-passe Wi-Fi e QR bloqueados",
+  "biometricQrLockedDesc": "Autentique-se com biometria para mostrar o código QR Wi-Fi e ver ou copiar a palavra-passe.",
+  "biometricQrUnlockBtn": "Verificar para ver QR e palavra-passe",
+  "biometricClipboardExposureNote": "Copiado para a área de transferência (não protegida por biometria)",
+  "biometricTemporaryLockoutMsg": "Demasiadas tentativas falhadas. Aguarde um momento e tente novamente.",
+  "biometricRetryPromptMsg": "A verificação biométrica não foi concluída. Toque para tentar novamente.",
+  "biometricUseBiometricsLoginBtn": "Iniciar sessão com biometria",
+  "biometricLoginAttemptsRemaining": "{count, plural, =1{Falha na verificação biométrica (1 tentativa restante)} other{Falha na verificação biométrica ({count} tentativas restantes)}}",
+  "biometricLoginAttemptsExceeded": "Demasiadas tentativas biométricas falhadas. Introduza a palavra-passe manualmente ou reabra a aplicação.",
+  "biometricPromptReasonExportConfig": "Autentique-se para exportar a configuração do router em JSON",
+  "rdSettingsQuickActionsOrderHint": "Arraste a alça para reordenar os botões rápidos",
+  "rdSettingsResetQuickActions": "Repor ordem",
+  "biometricAppSecuritySection": "Segurança da aplicação",
+  "biometricPreventScreenshotsTitle": "Bloquear capturas e gravação de ecrã",
+  "biometricPreventScreenshotsSubtitle": "Ativa o Android FLAG_SECURE para impedir capturas de ecrã, gravações de ecrã e ocultar pré-visualizações nas aplicações recentes",
+  "biometricAutoResetDialogTitle": "Segurança biométrica reposta",
+  "biometricAutoResetDialogBody": "O bloqueio de ecrã ou a biometria do dispositivo foram desativados, pelo que todas as proteções biométricas no YALA foram desligadas automaticamente. Pode voltar a configurar agora ou continuar normalmente.",
+  "biometricAutoResetSetupBtn": "Configurar biometria",
+  "biometricAutoResetContinueBtn": "Continuar normalmente",
+  "biometricOsSecurityDisabledHelper": "Bloqueio desativado • Introduza a palavra-passe do router para iniciar sessão",
+  "biometricPackageChangesTitle": "Instalar e desinstalar pacotes",
+  "biometricPackageChangesSubtitle": "Exigir autenticação ao instalar ou remover pacotes (atualizações excluídas)",
+  "biometricPromptReasonPackageChanges": "Autentique-se para instalar ou desinstalar pacotes do router",
+  "biometricFirmwareUpgradeTitle": "Atualização de firmware",
+  "biometricFirmwareUpgradeSubtitle": "Exigir autenticação antes de atualizar ou instalar firmware no router",
+  "biometricPromptReasonFirmwareUpgrade": "Autentique-se para atualizar o firmware do router",
+  "biometricFactoryResetTitle": "Reposição de fábrica",
+  "biometricFactoryResetSubtitle": "Exigir autenticação antes de repor as definições de fábrica do router",
+  "biometricPromptReasonFactoryReset": "Autentique-se para repor as definições de fábrica do router",
+  "biometricStatusPermissionDeniedOrLockedDesc": "A biometria está desativada para esta app ou temporariamente bloqueada; o código do dispositivo continua disponível.",
+  "biometricStatusPasscodeMissingDesc": "Defina um código do dispositivo ou biometria nas definições do dispositivo para ativar as proteções.",
+  "biometricPreventScreenshotsSubtitleIos": "Impede capturas e gravações de ecrã e oculta as pré-visualizações no seletor de aplicações",
+  "biometricSshTitle": "Terminal SSH",
+  "biometricSshSubtitle": "Exigir autenticação antes de abrir sessões interativas de terminal SSH",
+  "biometricPromptReasonSsh": "Autentique-se para abrir o Terminal SSH",
+  "biometricSshLockedMessage": "Autentique-se para desbloquear e ligar ao terminal SSH interativo.",
+  "biometricSshUnlockBtn": "Desbloquear Terminal SSH",
+  "loginErrorTlsHandshake": "Falha na ligação HTTPS segura durante o handshake TLS. Verifique as definições TLS do router ou experimente HTTP na rede local.",
+  "loginErrorTlsCertificateRejected": "O certificado HTTPS do router foi rejeitado ou alterado e requer aprovação.",
+  "loginErrorTlsCurveUnsupported": "Falha no handshake TLS: a curva ou cifra do certificado do router não é suportada (ex.: ECDSA P-521).",
+  "loginErrorTlsKeyUsage": "Falha no handshake TLS: as opções de utilização da chave do certificado são incompatíveis.",
+  "loginErrorProxy": "Um proxy HTTP bloqueou a ligação ao seu router.",
+  "loginErrorTimeout": "Tempo limite esgotado ao contactar o router. Verifique a ligação Wi-Fi/LAN e o endereço IP.",
+  "loginErrorServer": "O router devolveu um erro interno de servidor HTTP.",
+  "loginErrorConnectionRefused": "O router recusou a ligação. Verifique o protocolo HTTP/HTTPS e a porta.",
+  "loginErrorBlockedHint": "A ligação ao router foi bloqueada pela firewall do sistema, VPN ou política de rede local.",
+  "loginErrorHostUnreachable": "Router inacessível. Verifique a ligação Wi-Fi ou Ethernet e o endereço do router.",
+  "loginErrorRedirectCrossHost": "Autenticação interrompida por segurança: o router redirecionou para outro anfitrião.",
+  "loginErrorRedirectDowngrade": "Autenticação interrompida por segurança: redirecionamento inseguro de HTTPS para HTTP rejeitado.",
+  "loginErrorRedirectTooManyHops": "Autenticação interrompida: o router excedeu o limite máximo de 3 redirecionamentos.",
+  "loginErrorUnsafeRedirect": "Autenticação interrompida por segurança devido a um redirecionamento inseguro.",
+  "loginHttpsToggleLabel": "Usar HTTPS",
+  "loginHttpsToggleOnHint": "Ligação encriptada (HTTPS)",
+  "loginHttpsToggleOffHint": "Ligação local padrão (HTTP)",
+  "loginErrorHttpsRequired": "O router requer HTTPS (HTTP redirecionou para HTTPS). Ative o botão HTTPS por baixo do campo IP do router e tente novamente.",
+  "loginTlsFailed": "Falha de TLS HTTPS",
+  "loginInvalidAddressTitle": "Endereço de router inválido",
+  "loginInvalidAddressSubtitle": "Introduza um IP ou nome de anfitrião do router válido.",
+  "loginSwitchToHttpBtn": "Mudar para HTTP",
+  "loginSwitchToHttpDialogTitle": "Mudar para HTTP?",
+  "loginSwitchToHttpDialogMessage": "Mudar para HTTP envia o nome de utilizador e a palavra-passe do router sem encriptação pela rede. Continue apenas numa rede local fidedigna.",
+  "sshConfigureBtn": "Configurar",
+  "sshConfigTitle": "Configuração SSH",
+  "sshConfigBiometricPrompt": "Autentique-se para configurar as definições SSH",
+  "sshPassphrasePromptTitle": "Introduzir frase-passe da chave",
+  "sshPassphrasePromptBody": "Desbloqueie a chave privada ({keySummary}) para esta tentativa de ligação. Não será guardada.",
+  "sshKeyPassphraseLabel": "Frase-passe",
+  "sshUnlockKeyAction": "Desbloquear",
+  "sshKbdInteractiveTitle": "Verificação SSH",
+  "sshKbdInteractiveContinuePrompt": "O servidor pediu uma confirmação interativa para continuar.",
+  "sshKbdInteractivePromptLabel": "Resposta {index}",
+  "sshSubmitChallengeAction": "Submeter",
+  "sshActionContinue": "Continuar",
+  "sshPortSectionTitle": "Porta SSH",
+  "sshAutoDetectPortLabel": "Detetar porta automaticamente",
+  "sshAutoDetectPortSubtitle": "Inspeciona automaticamente a configuração Dropbear do router (usa a porta 22 se indisponível).",
+  "sshPortFieldLabel": "Número da porta",
+  "sshRedetectPortBtn": "Detetar novamente",
+  "sshAuthSectionTitle": "Método de autenticação",
+  "sshAuthMethodPassword": "Palavra-passe",
+  "sshAuthMethodPublicKey": "Chave privada (.pem)",
+  "sshAuthMethodKeyThenPassword": "Chave + Palavra-passe",
+  "sshAuthMethodKeyboardInteractive": "Interativo",
+  "sshTestConnectionBtn": "Testar ligação",
+  "sshResetSettingsBtn": "Repor predefinições",
+  "sshResetDialogTitle": "Repor definições SSH?",
+  "sshResetDialogBody": "Isto remove substituições de porta SSH, chaves e palavras-passe guardadas para este perfil de router e regressa à deteção automática.",
+  "appearanceDisplayGroup": "Ecrã",
+  "@appearanceDisplayGroup": {
+    "description": "Section label for theme brightness display mode options"
+  },
+  "appearancePaletteGroup": "Paleta",
+  "@appearancePaletteGroup": {
+    "description": "Section label for color palette preset selection"
+  },
+  "appearanceCustomizationGroup": "Personalização",
+  "@appearanceCustomizationGroup": {
+    "description": "Section label for accent and AMOLED surface customization options"
+  },
+  "appearanceSummaryTwo": "{first} · {second}",
+  "@appearanceSummaryTwo": {
+    "description": "Two-part appearance summary format separated by middle dot",
+    "placeholders": {
+      "first": {
+        "type": "String"
+      },
+      "second": {
+        "type": "String"
+      }
+    }
+  },
+  "paletteAmberLabel": "YALA Amber",
+  "@paletteAmberLabel": {
+    "description": "Display name for YALA Amber palette"
+  },
+  "paletteMaterialYouLabel": "Material You",
+  "@paletteMaterialYouLabel": {
+    "description": "Display name for Material You dynamic palette"
+  },
+  "paletteLuciBootstrapLabel": "LuCI Bootstrap",
+  "@paletteLuciBootstrapLabel": {
+    "description": "Display name for OpenWrt LuCI Bootstrap palette"
+  },
+  "paletteLuciBootstrapDesc": "Acentos azuis e superfícies neutras.",
+  "@paletteLuciBootstrapDesc": {
+    "description": "Subtitle describing the LuCI Bootstrap palette"
+  },
+  "paletteMaterialYouUnavailable": "As cores dinâmicas do papel de parede não estão disponíveis neste dispositivo. A usar a paleta alternativa.",
+  "@paletteMaterialYouUnavailable": {
+    "description": "Helper note shown when OS dynamic wallpaper colors are unavailable"
+  },
+  "paletteMaterialYouCustomActive": "O papel de parede continua a fornecer as superfícies base enquanto a cor personalizada substitui a cor principal.",
+  "@paletteMaterialYouCustomActive": {
+    "description": "Helper note explaining wallpaper surfaces stay active when a custom accent overrides primary"
+  },
+  "paletteCustomOverrideActive": "A cor personalizada está a substituir a cor principal desta paleta.",
+  "@paletteCustomOverrideActive": {
+    "description": "Helper note shown when custom accent overrides the active palette primary color"
+  },
+  "accentColorTitle": "Cor de destaque",
+  "@accentColorTitle": {
+    "description": "Row title for custom accent color customization"
+  },
+  "accentPaletteDefault": "Predefinição da paleta",
+  "@accentPaletteDefault": {
+    "description": "Summary label when using palette default accent color"
+  },
+  "accentCustomSummary": "Personalizada · {hex}",
+  "@accentCustomSummary": {
+    "description": "Summary label when custom hex accent is active",
+    "placeholders": {
+      "hex": {
+        "type": "String"
+      }
+    }
+  },
+  "amoledPitchBlackTitle": "Preto absoluto AMOLED",
+  "@amoledPitchBlackTitle": {
+    "description": "Switch title for AMOLED pitch-black dark surfaces"
+  },
+  "amoledPitchBlackDesc": "Usar superfícies em preto puro no modo escuro.",
+  "@amoledPitchBlackDesc": {
+    "description": "Subtitle describing AMOLED pitch-black dark mode surfaces"
+  },
+  "amoledPitchBlackLightHint": "Aplica-se automaticamente sempre que o brilho da aplicação for escuro.",
+  "@amoledPitchBlackLightHint": {
+    "description": "Additional hint explaining AMOLED pitch black applies in dark mode"
+  },
+  "appearanceSaveError": "Não foi possível guardar a preferência de aparência.",
+  "@appearanceSaveError": {
+    "description": "Error message shown when saving display, palette, or AMOLED fails"
+  },
+  "appearanceAccentSaveInProgress": "A guardar cor de destaque…",
+  "@appearanceAccentSaveInProgress": {
+    "description": "Banner text indicating custom accent save is still in flight"
+  },
+  "appearanceAccentSaveFailed": "Não foi possível guardar a preferência de destaque.",
+  "@appearanceAccentSaveFailed": {
+    "description": "Error banner text when resetting accent fails"
+  },
+  "appearanceAccentSaveFailedHex": "Não foi possível guardar a cor personalizada ({hex}).",
+  "@appearanceAccentSaveFailedHex": {
+    "description": "Error banner text when saving a specific custom accent hex fails",
+    "placeholders": {
+      "hex": {
+        "type": "String"
+      }
+    }
+  },
+  "accentPickerTitle": "Cor de destaque",
+  "@accentPickerTitle": {
+    "description": "Screen title for custom accent color picker"
+  },
+  "accentPickerSourceLabel": "Seleção de cor",
+  "@accentPickerSourceLabel": {
+    "description": "Section label for accent color picker input controls"
+  },
+  "accentPickerPreviewTitle": "Pré-visualização",
+  "@accentPickerPreviewTitle": {
+    "description": "Section label for live accent theme preview card"
+  },
+  "accentPickerInputSwatchLabel": "Entrada",
+  "@accentPickerInputSwatchLabel": {
+    "description": "Label for raw input accent swatch"
+  },
+  "accentPickerResolvedSwatchLabel": "Resolvida",
+  "@accentPickerResolvedSwatchLabel": {
+    "description": "Label for contrast-resolved primary swatch"
+  },
+  "accentPickerSvPadLabel": "Seletor de saturação e brilho",
+  "@accentPickerSvPadLabel": {
+    "description": "Accessibility label for saturation and brightness 2D pad"
+  },
+  "accentPickerHueLabel": "Matiz",
+  "@accentPickerHueLabel": {
+    "description": "Label for hue slider"
+  },
+  "accentPickerSaturationLabel": "Saturação",
+  "@accentPickerSaturationLabel": {
+    "description": "Label for saturation slider"
+  },
+  "accentPickerValueLabel": "Luminosidade",
+  "@accentPickerValueLabel": {
+    "description": "Label for brightness value slider"
+  },
+  "accentPickerQuickSwatchesLabel": "Amostras sugeridas",
+  "@accentPickerQuickSwatchesLabel": {
+    "description": "Label for quick suggested color swatches"
+  },
+  "accentPickerHexLabel": "Cor hexadecimal",
+  "@accentPickerHexLabel": {
+    "description": "Text field label for 6-digit hex accent input"
+  },
+  "accentPickerHexHelper": "Introduza um código sRGB de 6 dígitos (#RRGGBB).",
+  "@accentPickerHexHelper": {
+    "description": "Helper text showing expected #RRGGBB hex format"
+  },
+  "accentPickerHexErrorEmpty": "Introduza uma cor hexadecimal de 6 dígitos como #185FA7.",
+  "@accentPickerHexErrorEmpty": {
+    "description": "Validation error when hex input is empty"
+  },
+  "accentPickerHexErrorAlpha": "Transparência alfa não suportada. Use 6 dígitos hexadecimais (#RRGGBB).",
+  "@accentPickerHexErrorAlpha": {
+    "description": "Validation error when 8-digit ARGB/RGBA hex is entered"
+  },
+  "accentPickerHexErrorShorthand": "Formato abreviado não suportado. Introduza todos os 6 dígitos (#RRGGBB).",
+  "@accentPickerHexErrorShorthand": {
+    "description": "Validation error when 3- or 4-digit shorthand hex is entered"
+  },
+  "accentPickerHexErrorLength": "Introduza todos os 6 dígitos hexadecimais (0-9, A-F).",
+  "@accentPickerHexErrorLength": {
+    "description": "Validation error when hex input has incomplete length or is too long"
+  },
+  "accentPickerHexErrorInvalid": "Utilize apenas carateres hexadecimais (0-9, A-F) com # opcional.",
+  "@accentPickerHexErrorInvalid": {
+    "description": "Validation error when hex input contains non-hex characters"
+  },
+  "accentPickerUseDefaultAction": "Usar predefinição da paleta",
+  "@accentPickerUseDefaultAction": {
+    "description": "Button label to reset custom accent back to palette default"
+  },
+  "accentPickerResetPendingNotice": "Reposição preparada. Toque em Aplicar para guardar.",
+  "@accentPickerResetPendingNotice": {
+    "description": "Notice indicating palette default reset will take effect on Apply"
+  },
+  "accentPickerPreviewSampleAction": "Ação principal",
+  "@accentPickerPreviewSampleAction": {
+    "description": "Sample filled button label inside accent preview"
+  },
+  "accentPickerPreviewSampleLink": "Etiqueta de destaque",
+  "@accentPickerPreviewSampleLink": {
+    "description": "Sample accent text label inside accent preview"
+  },
+  "accentPickerPreviewSampleBody": "O texto normal permanece legível sobre todas as superfícies.",
+  "@accentPickerPreviewSampleBody": {
+    "description": "Sample body copy inside accent preview"
+  },
+  "accentPickerPreviewSampleControl": "Opção selecionada",
+  "@accentPickerPreviewSampleControl": {
+    "description": "Sample selected toggle control label inside accent preview"
+  },
+  "accentSwatchTerracotta": "Terracota",
+  "@accentSwatchTerracotta": {
+    "description": "Accessible color swatch name for terracotta"
+  },
+  "accentSwatchCobalt": "Cobalto",
+  "@accentSwatchCobalt": {
+    "description": "Accessible color swatch name for cobalt blue"
+  },
+  "accentSwatchEmerald": "Esmeralda",
+  "@accentSwatchEmerald": {
+    "description": "Accessible color swatch name for emerald green"
+  },
+  "accentSwatchIndigo": "Índigo",
+  "@accentSwatchIndigo": {
+    "description": "Accessible color swatch name for indigo"
+  },
+  "accentSwatchPlum": "Ameixa",
+  "@accentSwatchPlum": {
+    "description": "Accessible color swatch name for plum purple"
+  },
+  "accentSwatchCrimson": "Carmesim",
+  "@accentSwatchCrimson": {
+    "description": "Accessible color swatch name for crimson red"
+  },
+  "accentSwatchTeal": "Azul-petróleo",
+  "@accentSwatchTeal": {
+    "description": "Accessible color swatch name for teal"
+  },
+  "accentSwatchSlate": "Ardósia",
+  "@accentSwatchSlate": {
+    "description": "Accessible color swatch name for slate blue-gray"
+  },
+  "accentLockedForPalette": "Bloqueado em {palette}. Mude para Material You para personalizar.",
+  "accentPickerRequiresMaterialYou": "As cores de destaque personalizadas só são desbloqueadas com Material You.",
+  "appearancePalettePreviewSemantics": "Pré-visualização do tema {palette}",
+  "editRouterProfileSubtitle": "Atualizar credenciais e definições guardadas localmente para este perfil."
 }

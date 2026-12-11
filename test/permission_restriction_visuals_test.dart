@@ -739,6 +739,180 @@ void main() {
     test('Null capabilities does NOT trigger false visual cues', () {
       AppState.instance.setCapabilitiesForTesting(null);
       expect(AppState.instance.isMissingRpcPackages, isFalse);
+      expect(AppState.instance.isMissingPackageManagerPermissions, isFalse);
     });
+
+    test(
+      'Stock luci-app-package-manager ACLs satisfy package manager permissions even without /bin/sh file.exec',
+      () {
+        const stockPkgMgrFiles = <String, List<String>>{
+          '/usr/libexec/package-manager-call list-installed': ['exec'],
+          '/usr/libexec/package-manager-call list-available': ['exec'],
+          '/usr/libexec/package-manager-call update': ['exec'],
+          '/usr/libexec/package-manager-call install': ['exec'],
+          '/usr/libexec/package-manager-call install *': ['exec'],
+          '/usr/libexec/package-manager-call remove *': ['exec'],
+          '/usr/libexec/package-manager-call upgrade': ['exec'],
+          '/usr/libexec/package-manager-call upgrade *': ['exec'],
+        };
+
+        final stockCaps = RouterCapabilities(
+          routerId: 'test-router',
+          ubusObjects: const {'uci', 'system', 'luci-rpc', 'iwinfo', 'file'},
+          ubusMethods: const {
+            'uci': ['get', 'set', 'commit'],
+            'system': ['info', 'reboot'],
+            'luci-rpc': ['getNetworkDevices'],
+            'file': ['read', 'stat', 'exec'],
+          },
+          uciPermissions: const {
+            '*': ['read', 'write'],
+          },
+          filePermissions: stockPkgMgrFiles,
+          cgiIoPermissions: const {'exec'},
+          shellExecProbed: true,
+          shellExecAllowed: false,
+          packageEngine: PackageManagerEngine.apk,
+          firewallBackend: FirewallBackend.fw4,
+          networkModel: NetworkModel.dsa,
+          releaseVersion: 'OpenWrt 24.10.0',
+          boardName: 'test-board',
+          probedAt: DateTime.now(),
+        );
+
+        expect(stockCaps.hasLuciRpc, isTrue);
+        expect(stockCaps.hasFileExec, isFalse);
+        expect(stockCaps.hasCgiExec, isTrue);
+        expect(stockCaps.canRunPackageManagerAction('list-installed'), isTrue);
+        expect(
+          stockCaps.canRunPackageManagerAction(
+            'install',
+            samplePackage: 'nano',
+          ),
+          isTrue,
+        );
+        expect(stockCaps.hasPackageManagerAccess, isTrue);
+
+        AppState.instance.setCapabilitiesForTesting(stockCaps);
+        expect(AppState.instance.isMissingRpcPackages, isTrue);
+        expect(AppState.instance.isMissingPackageManagerPermissions, isFalse);
+
+        // Missing write actions -> lacks full package manager access
+        final readOnlyPkgCaps = stockCaps.copyWith(
+          filePermissions: const {
+            '/usr/libexec/package-manager-call list-installed': ['exec'],
+            '/usr/libexec/package-manager-call list-available': ['exec'],
+          },
+        );
+        expect(
+          readOnlyPkgCaps.canRunPackageManagerAction('list-installed'),
+          isTrue,
+        );
+        expect(readOnlyPkgCaps.hasPackageManagerAccess, isFalse);
+        AppState.instance.setCapabilitiesForTesting(readOnlyPkgCaps);
+        expect(AppState.instance.isMissingPackageManagerPermissions, isTrue);
+
+        // Unpopulated cgiIoPermissions stays optimistic for legacy/synthetic caches
+        expect(
+          stockCaps.copyWith(cgiIoPermissions: const {}).hasCgiExec,
+          isTrue,
+        );
+
+        // Populated cgi-io without 'exec' (e.g., luci-base only) -> lacks access
+        final noCgiExecCaps = stockCaps.copyWith(
+          cgiIoPermissions: const {'download'},
+        );
+        expect(noCgiExecCaps.hasCgiExec, isFalse);
+        expect(noCgiExecCaps.hasPackageManagerAccess, isFalse);
+        AppState.instance.setCapabilitiesForTesting(noCgiExecCaps);
+        expect(AppState.instance.isMissingPackageManagerPermissions, isTrue);
+
+        // Missing package-manager file entries -> lacks package manager access
+        final noPkgFilesCaps = stockCaps.copyWith(filePermissions: const {});
+        expect(noPkgFilesCaps.hasPackageManagerAccess, isFalse);
+        AppState.instance.setCapabilitiesForTesting(noPkgFilesCaps);
+        expect(AppState.instance.isMissingPackageManagerPermissions, isTrue);
+      },
+    );
+
+    test('Serializes and deserializes cgiIoPermissions correctly', () {
+      final caps = RouterCapabilities(
+        routerId: 'test-router',
+        ubusObjects: const {'uci', 'system', 'luci-rpc', 'file'},
+        ubusMethods: const {
+          'file': ['exec'],
+        },
+        cgiIoPermissions: const {'exec'},
+        packageEngine: PackageManagerEngine.apk,
+        firewallBackend: FirewallBackend.fw4,
+        networkModel: NetworkModel.dsa,
+        releaseVersion: 'OpenWrt SNAPSHOT',
+        boardName: 'test-board',
+        probedAt: DateTime.now(),
+      );
+
+      final roundTripped = RouterCapabilities.fromJson(caps.toJson());
+      expect(roundTripped.cgiIoPermissions, equals({'exec'}));
+      expect(roundTripped.hasCgiExec, isTrue);
+    });
+
+    testWidgets(
+      'PackageManagerScreen unlocks toolbar and hides banner with stock luci-app-package-manager ACLs',
+      (tester) async {
+        tester.view.physicalSize = const Size(1080, 2400);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+
+        FlutterSecureStorage.setMockInitialValues({});
+        SharedPreferences.setMockInitialValues({});
+        final appState = AppState.instance;
+
+        final stockCaps = RouterCapabilities(
+          routerId: 'test-router',
+          ubusObjects: const {'uci', 'system', 'luci-rpc', 'iwinfo', 'file'},
+          ubusMethods: const {
+            'uci': ['get', 'set', 'commit'],
+            'system': ['info', 'reboot'],
+            'luci-rpc': ['getNetworkDevices'],
+            'file': ['read', 'stat', 'exec'],
+          },
+          uciPermissions: const {
+            '*': ['read', 'write'],
+          },
+          filePermissions: const {
+            '/usr/libexec/package-manager-call list-installed': ['exec'],
+            '/usr/libexec/package-manager-call list-available': ['exec'],
+            '/usr/libexec/package-manager-call update': ['exec'],
+            '/usr/libexec/package-manager-call install': ['exec'],
+            '/usr/libexec/package-manager-call install *': ['exec'],
+            '/usr/libexec/package-manager-call remove *': ['exec'],
+            '/usr/libexec/package-manager-call upgrade': ['exec'],
+            '/usr/libexec/package-manager-call upgrade *': ['exec'],
+          },
+          cgiIoPermissions: const {'exec'},
+          shellExecProbed: true,
+          shellExecAllowed: false,
+          packageEngine: PackageManagerEngine.apk,
+          firewallBackend: FirewallBackend.fw4,
+          networkModel: NetworkModel.dsa,
+          releaseVersion: 'OpenWrt 24.10.0',
+          boardName: 'test-board',
+          probedAt: DateTime.now(),
+        );
+        appState.setCapabilitiesForTesting(stockCaps);
+        expect(appState.isMissingRpcPackages, isTrue);
+        expect(appState.isMissingPackageManagerPermissions, isFalse);
+
+        await tester.pumpWidget(
+          const ProviderScope(child: MaterialApp(home: PackageManagerScreen())),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('Permissions Required'), findsNothing);
+        expect(find.byIcon(Icons.lock_outline_rounded), findsNothing);
+        expect(find.byIcon(Icons.sync_rounded), findsWidgets);
+        expect(find.byIcon(Icons.add_box_outlined), findsOneWidget);
+      },
+    );
   });
 }

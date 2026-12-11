@@ -1,13 +1,18 @@
 // Copyright (C) 2026 @nightcodex7
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import 'dart:async';
+import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:yet_another_luci_app/l10n/app_localizations.dart';
 import 'package:yet_another_luci_app/modules/sqm/controllers/sqm_controller.dart';
 import 'package:yet_another_luci_app/modules/sqm/models/sqm_queue.dart';
 import 'package:yet_another_luci_app/main.dart';
+import 'package:yet_another_luci_app/models/router.dart' as model;
 import 'package:yet_another_luci_app/models/router_capabilities.dart';
 import 'package:yet_another_luci_app/models/rpc_result.dart';
 import 'package:yet_another_luci_app/modules/sqm/models/sqm_telemetry.dart';
@@ -16,9 +21,11 @@ import 'package:yet_another_luci_app/modules/sqm/widgets/sqm_install_card.dart';
 import 'package:yet_another_luci_app/modules/sqm/widgets/sqm_install_dialog.dart';
 import 'package:yet_another_luci_app/modules/sqm/widgets/sqm_queue_card.dart';
 import 'package:yet_another_luci_app/modules/sqm/widgets/sqm_status_card.dart';
+import 'package:yet_another_luci_app/services/interfaces/auth_service_interface.dart';
 import 'package:yet_another_luci_app/services/mock_api_service.dart';
 import 'package:yet_another_luci_app/state/app_state.dart';
 import 'package:yet_another_luci_app/widgets/luci_loading_view.dart';
+import 'package:yet_another_luci_app/widgets/luci_toast.dart';
 
 Widget _wrapWidget({
   required Widget child,
@@ -38,6 +45,10 @@ class _LifecycleTestController extends SqmController {
   int startTelemetryCalls = 0;
   int stopTelemetryCalls = 0;
   int refreshCalls = 0;
+  int saveQueueCalls = 0;
+  int toggleServiceCalls = 0;
+  SqmQueue? lastSavedQueue;
+  bool saveQueueResult = true;
 
   _LifecycleTestController(super.routerId, {SqmState? initialState}) {
     if (initialState != null) {
@@ -60,6 +71,36 @@ class _LifecycleTestController extends SqmController {
     refreshCalls++;
   }
 
+  @override
+  Future<bool> saveQueue(SqmQueue queue, {BuildContext? context}) async {
+    saveQueueCalls++;
+    lastSavedQueue = queue;
+    if (saveQueueResult) {
+      final nextQueues = List<SqmQueue>.from(state.queues);
+      final idx = nextQueues.indexWhere((q) => q.name == queue.name);
+      if (idx >= 0) {
+        nextQueues[idx] = queue;
+      } else {
+        nextQueues.add(queue);
+      }
+      final hasActive = nextQueues.any((q) => q.enabled && q.isConfigured);
+      state = state.copyWith(
+        queues: List.unmodifiable(nextQueues),
+        isServiceRunning: hasActive,
+        operatingState: hasActive
+            ? SqmOperatingState.active
+            : SqmOperatingState.inactive,
+      );
+    }
+    return saveQueueResult;
+  }
+
+  @override
+  Future<bool> toggleService(bool enable, {BuildContext? context}) async {
+    toggleServiceCalls++;
+    return true;
+  }
+
   RpcResult<String>? installResultOverride;
 
   @override
@@ -73,6 +114,12 @@ class _LifecycleTestController extends SqmController {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  setUpAll(() async {
+    FlutterSecureStorage.setMockInitialValues({});
+    SharedPreferences.setMockInitialValues({});
+    await AppState.instance.initializationFuture;
+  });
 
   group('SqmStatusCard Widget Tests', () {
     testWidgets('1. Displays running state, live badge, and active chip', (
@@ -665,6 +712,7 @@ void main() {
     });
 
     tearDown(() {
+      LuciToastManager.dismissAll();
       appState.clearFreeDiskSpaceForTesting();
     });
 
@@ -1008,4 +1056,766 @@ void main() {
       },
     );
   });
+
+  group('Truthful SQM Status & Add Queue Flow Regression Tests', () {
+    testWidgets(
+      '20. SqmStatusCard hides Live (3s) when stopped/inactive and displays tc Unavailable chip + 0 Mbps guidance',
+      (tester) async {
+        const zeroQueue = SqmQueue(
+          name: 'sqm1',
+          enabled: true,
+          interface: 'wan',
+          download: 0,
+          upload: 0,
+          qdisc: 'cake',
+        );
+        const stoppedPollingState = SqmState(
+          isInstalled: true,
+          isServiceRunning: false,
+          isServiceEnabled: true,
+          operatingState: SqmOperatingState.inactive,
+          isTelemetryPolling: true,
+          queues: [zeroQueue],
+        );
+
+        await tester.pumpWidget(
+          _wrapWidget(
+            child: SqmStatusCard(
+              routerId: 'test-router',
+              sqmState: stoppedPollingState,
+              onRefresh: () {},
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('Live (3s)'), findsNothing);
+        expect(find.text('Stopped (Enabled at boot)'), findsOneWidget);
+        expect(
+          find.textContaining('Enabled queues have 0 Mbps speeds'),
+          findsOneWidget,
+        );
+
+        const tcUnavailableState = SqmState(
+          isInstalled: true,
+          isServiceRunning: false,
+          operatingState: SqmOperatingState.tcCommandUnavailable,
+          isTelemetryPolling: true,
+          queues: [
+            SqmQueue(
+              name: 'wan',
+              enabled: true,
+              interface: 'wan',
+              download: 100000,
+              upload: 20000,
+            ),
+          ],
+        );
+
+        await tester.pumpWidget(
+          _wrapWidget(
+            child: SqmStatusCard(
+              routerId: 'test-router',
+              sqmState: tcUnavailableState,
+              onRefresh: () {},
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('Live (3s)'), findsNothing);
+        expect(find.text('tc Unavailable'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      '21. SqmStatusCard blocks starting SQM service when only 0/0 queues exist',
+      (tester) async {
+        ActionRateLimiter.reset();
+        const zeroQueue = SqmQueue(
+          name: 'sqm1',
+          enabled: true,
+          interface: 'wan',
+          download: 0,
+          upload: 0,
+        );
+        final mockController = _LifecycleTestController(
+          'zero-toggle-router',
+          initialState: const SqmState(
+            isInstalled: true,
+            isServiceRunning: false,
+            operatingState: SqmOperatingState.inactive,
+            queues: [zeroQueue],
+          ),
+        );
+
+        await tester.pumpWidget(
+          _wrapWidget(
+            overrides: [
+              sqmControllerProvider(
+                'zero-toggle-router',
+              ).overrideWith((ref) => mockController),
+            ],
+            child: SqmStatusCard(
+              routerId: 'zero-toggle-router',
+              sqmState: mockController.state,
+              onRefresh: () {},
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byType(Switch));
+        await tester.pump(const Duration(seconds: 5));
+        await tester.pumpAndSettle();
+
+        expect(mockController.toggleServiceCalls, equals(0));
+      },
+    );
+
+    testWidgets(
+      '22. SqmQueueCard never claims Active & Shaping Traffic for 0/0 or unshaped noqueue, and preserves edits across polling rebuilds',
+      (tester) async {
+        const zeroQueue = SqmQueue(
+          name: 'sqm1',
+          enabled: true,
+          interface: 'wan',
+          download: 0,
+          upload: 0,
+          qdisc: 'cake',
+        );
+        const zeroState = SqmState(
+          isInstalled: true,
+          isServiceRunning: false,
+          operatingState: SqmOperatingState.inactive,
+          queues: [zeroQueue],
+        );
+
+        await tester.pumpWidget(
+          _wrapWidget(
+            child: SingleChildScrollView(
+              child: SqmQueueCard(
+                queue: zeroQueue,
+                sqmState: zeroState,
+                availableInterfaces: const ['wan'],
+                availableQdiscs: const ['cake', 'fq_codel'],
+                availableScripts: const ['piece_of_cake.qos'],
+                onSaved: () {},
+                onDeleted: () {},
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('Active & Shaping Traffic'), findsNothing);
+        expect(find.text('0 Mbps — Not Shaping'), findsOneWidget);
+        expect(find.text('Waiting for queue traffic on wan...'), findsNothing);
+
+        // Configured queue receiving kernel `noqueue` must report Unshaped warning, not Clean
+        const configuredQueue = SqmQueue(
+          name: 'sqm2',
+          enabled: true,
+          interface: 'wan',
+          download: 100000,
+          upload: 20000,
+          qdisc: 'cake',
+        );
+        final noqueueTelemetry = SqmQueueTelemetry(
+          interfaceName: 'wan',
+          qdisc: 'noqueue',
+          handle: '0:',
+          root: true,
+          timestamp: DateTime(2026, 12, 1, 22, 0),
+        );
+        final stoppedState = SqmState(
+          isInstalled: true,
+          isServiceRunning: false,
+          operatingState: SqmOperatingState.inactive,
+          queues: const [configuredQueue],
+          telemetryByInterface: {'wan': noqueueTelemetry},
+        );
+
+        await tester.pumpWidget(
+          _wrapWidget(
+            child: SingleChildScrollView(
+              child: SqmQueueCard(
+                queue: configuredQueue,
+                sqmState: stoppedState,
+                availableInterfaces: const ['wan'],
+                availableQdiscs: const ['cake', 'fq_codel'],
+                availableScripts: const ['piece_of_cake.qos'],
+                onSaved: () {},
+                onDeleted: () {},
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('Active & Shaping Traffic'), findsNothing);
+        expect(
+          find.text('Enabled in Config — Service Stopped'),
+          findsOneWidget,
+        );
+        expect(find.text('Unshaped (noqueue)'), findsOneWidget);
+
+        // Enter unsaved download speed and simulate 3s telemetry rebuild with equal SqmQueue value
+        final dlField = find.widgetWithText(TextFormField, '100.0').first;
+        await tester.enterText(dlField, '125');
+        await tester.pump();
+        expect(find.text('Unsaved'), findsOneWidget);
+
+        final nextTickState = stoppedState.copyWith(
+          telemetryByInterface: {
+            'wan': noqueueTelemetry.copyWith(
+              timestamp: DateTime(2026, 12, 1, 22, 0, 3),
+            ),
+          },
+        );
+        const clonedEqualQueue = SqmQueue(
+          name: 'sqm2',
+          enabled: true,
+          interface: 'wan',
+          download: 100000,
+          upload: 20000,
+          qdisc: 'cake',
+        );
+        await tester.pumpWidget(
+          _wrapWidget(
+            child: SingleChildScrollView(
+              child: SqmQueueCard(
+                queue: clonedEqualQueue,
+                sqmState: nextTickState,
+                availableInterfaces: const ['wan'],
+                availableQdiscs: const ['cake', 'fq_codel'],
+                availableScripts: const ['piece_of_cake.qos'],
+                onSaved: () {},
+                onDeleted: () {},
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        expect(find.text('125'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      '23. SqmScreen Add Queue opens creation modal, validates 0/0 enabled, saves valid speeds, and renders immediately',
+      (tester) async {
+        ActionRateLimiter.reset();
+        final mockController = _LifecycleTestController(
+          'add-queue-router',
+          initialState: const SqmState(
+            isInstalled: true,
+            isServiceRunning: false,
+            operatingState: SqmOperatingState.inactive,
+            primaryWanInterface: 'wan',
+            networkInterfaces: ['br-lan', 'wan'],
+            queues: [],
+          ),
+        );
+
+        await tester.pumpWidget(
+          _wrapWidget(
+            overrides: [
+              sqmControllerProvider(
+                'add-queue-router',
+              ).overrideWith((ref) => mockController),
+            ],
+            child: const SqmScreen(routerId: 'add-queue-router'),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('No Queues Configured'), findsOneWidget);
+
+        // Tap Add Queue button
+        await tester.tap(find.widgetWithText(FilledButton, 'Add Queue'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Add SQM Queue'), findsOneWidget);
+
+        // Attempting to create enabled queue with 0/0 bandwidth stays inside dialog with validation banner
+        await tester.tap(find.widgetWithText(FilledButton, 'Create & Apply'));
+        await tester.pumpAndSettle();
+        expect(find.text('Add SQM Queue'), findsOneWidget);
+        expect(mockController.saveQueueCalls, equals(0));
+
+        // Fill Download & Upload Mbps inside dialog
+        await tester.enterText(
+          find.widgetWithText(TextFormField, 'Download (Mbps)'),
+          '100',
+        );
+        await tester.enterText(
+          find.widgetWithText(TextFormField, 'Upload (Mbps)'),
+          '20',
+        );
+        await tester.pump();
+
+        await tester.tap(find.widgetWithText(FilledButton, 'Create & Apply'));
+        await tester.pump(const Duration(seconds: 5));
+        await tester.pumpAndSettle();
+
+        expect(mockController.saveQueueCalls, equals(1));
+        expect(mockController.lastSavedQueue, isNotNull);
+        expect(mockController.lastSavedQueue!.name, equals('sqm1'));
+        expect(mockController.lastSavedQueue!.interface, equals('wan'));
+        expect(mockController.lastSavedQueue!.download, equals(100000));
+        expect(mockController.lastSavedQueue!.upload, equals(20000));
+        expect(mockController.lastSavedQueue!.enabled, isTrue);
+
+        // Screen updates immediately without requiring manual refresh
+        expect(find.text('No Queues Configured'), findsNothing);
+        expect(find.text('sqm1'), findsOneWidget);
+        expect(find.text('Active & Shaping Traffic'), findsOneWidget);
+      },
+    );
+  });
+
+  group('SQM Uninstall Parity & Unmount Toast Regression Tests', () {
+    setUp(() async {
+      FlutterSecureStorage.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues({});
+      await AppState.instance.initializationFuture;
+      AppState.instance.setDashboardTabActive(false);
+      AppState.instance.cancelThroughputTimer();
+    });
+
+    tearDown(() async {
+      LuciToastManager.dismissAll();
+      AppState.instance.setDashboardTabActive(false);
+      AppState.instance.cancelThroughputTimer();
+      await AppState.instance.logout();
+    });
+
+    testWidgets(
+      '22. Uninstall removes luci-app-sqm + sqm-scripts, runs redetectCapabilities, and refreshes SQM state',
+      (tester) async {
+        final appState = AppState.instance;
+        final uninstallApi = _SqmUninstallMockApiService();
+        appState.setApiServiceForTesting(uninstallApi);
+        appState.setAuthServiceForTesting(_SqmTestAuthService());
+
+        final router = model.Router(
+          id: 'uninstall-parity-router',
+          ipAddress: '192.168.1.1',
+          username: 'root',
+          password: 'password',
+          useHttps: false,
+          name: 'SQM Test Router',
+        );
+        await appState.routerService?.addRouter(router);
+        await appState.routerService?.selectRouter(router.id);
+        appState.cancelThroughputTimer();
+        appState.setCapabilitiesForTesting(
+          RouterCapabilities.conservative(router.id),
+        );
+
+        final mockController = _LifecycleTestController(
+          router.id,
+          initialState: const SqmState(
+            isInstalled: true,
+            isServiceRunning: true,
+            operatingState: SqmOperatingState.active,
+            queues: [
+              SqmQueue(
+                name: 'wan',
+                enabled: true,
+                interface: 'wan',
+                download: 100000,
+                upload: 20000,
+                qdisc: 'cake',
+              ),
+            ],
+          ),
+        );
+
+        final probesBefore = uninstallApi.probeCalls;
+        await tester.pumpWidget(
+          _wrapWidget(
+            overrides: [
+              sqmControllerProvider(
+                router.id,
+              ).overrideWith((ref) => mockController),
+              appStateProvider.overrideWith((ref) => appState),
+            ],
+            child: SqmScreen(routerId: router.id),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byType(PopupMenuButton<String>));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Uninstall'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(FilledButton, 'Uninstall'));
+        for (var i = 0; i < 6; i++) {
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+
+        expect(
+          uninstallApi.removedPackages,
+          equals(['luci-app-sqm', 'sqm-scripts']),
+        );
+        expect(uninstallApi.probeCalls, greaterThan(probesBefore));
+        expect(mockController.refreshCalls, greaterThanOrEqualTo(1));
+        await tester.pump(const Duration(seconds: 4));
+      },
+    );
+
+    testWidgets(
+      '23. Uninstall aborts before removing sqm-scripts when luci-app-sqm fails with fatal error',
+      (tester) async {
+        final appState = AppState.instance;
+        final uninstallApi = _SqmUninstallMockApiService(
+          luciRemoveResponse: jsonEncode({
+            'code': 1,
+            'pkmcmd': 'opkg remove luci-app-sqm',
+            'stdout': '',
+            'stderr': 'Overlay error: Read-only file system',
+          }),
+        );
+        appState.setApiServiceForTesting(uninstallApi);
+        appState.setAuthServiceForTesting(_SqmTestAuthService());
+
+        final router = model.Router(
+          id: 'uninstall-fatal-router',
+          ipAddress: '192.168.1.2',
+          username: 'root',
+          password: 'password',
+          useHttps: false,
+          name: 'SQM Fatal Router',
+        );
+        await appState.routerService?.addRouter(router);
+        await appState.routerService?.selectRouter(router.id);
+        appState.cancelThroughputTimer();
+        appState.setCapabilitiesForTesting(
+          RouterCapabilities.conservative(router.id),
+        );
+
+        final mockController = _LifecycleTestController(
+          router.id,
+          initialState: const SqmState(
+            isInstalled: true,
+            isServiceRunning: false,
+            operatingState: SqmOperatingState.inactive,
+            queues: [],
+          ),
+        );
+
+        await tester.pumpWidget(
+          _wrapWidget(
+            overrides: [
+              sqmControllerProvider(
+                router.id,
+              ).overrideWith((ref) => mockController),
+              appStateProvider.overrideWith((ref) => appState),
+            ],
+            child: SqmScreen(routerId: router.id),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final probesBefore = uninstallApi.probeCalls;
+        final refreshesBefore = mockController.refreshCalls;
+
+        await tester.tap(find.byType(PopupMenuButton<String>));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Uninstall'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(FilledButton, 'Uninstall'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 250));
+
+        expect(uninstallApi.removedPackages, equals(['luci-app-sqm']));
+        expect(uninstallApi.probeCalls, equals(probesBefore));
+        expect(mockController.refreshCalls, equals(refreshesBefore));
+        expect(find.text('Failed to remove SQM packages.'), findsOneWidget);
+        await tester.pump(const Duration(seconds: 6));
+      },
+    );
+
+    testWidgets(
+      '24. Uninstall resolves toast cleanly and updates capabilities if SqmScreen pops before completion',
+      (tester) async {
+        final navKey = LuciToastManager.navigatorKey;
+
+        final appState = AppState.instance;
+        final sqmRemoveStarted = Completer<void>();
+        final removeGate = Completer<void>();
+        final uninstallApi = _SqmUninstallMockApiService(
+          onSqmRemoveStarted: sqmRemoveStarted,
+          sqmRemoveGate: removeGate,
+        );
+        appState.setApiServiceForTesting(uninstallApi);
+        appState.setAuthServiceForTesting(_SqmTestAuthService());
+
+        final router = model.Router(
+          id: 'uninstall-pop-router',
+          ipAddress: '192.168.1.3',
+          username: 'root',
+          password: 'password',
+          useHttps: false,
+          name: 'SQM Pop Router',
+        );
+        await appState.routerService?.addRouter(router);
+        await appState.routerService?.selectRouter(router.id);
+        appState.cancelThroughputTimer();
+        appState.setCapabilitiesForTesting(
+          RouterCapabilities.conservative(router.id),
+        );
+
+        final mockController = _LifecycleTestController(
+          router.id,
+          initialState: const SqmState(
+            isInstalled: true,
+            isServiceRunning: false,
+            operatingState: SqmOperatingState.inactive,
+            queues: [],
+          ),
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              sqmControllerProvider(
+                router.id,
+              ).overrideWith((ref) => mockController),
+              appStateProvider.overrideWith((ref) => appState),
+            ],
+            child: MaterialApp(
+              navigatorKey: navKey,
+              localizationsDelegates: AppLocalizations.localizationsDelegates,
+              supportedLocales: AppLocalizations.supportedLocales,
+              home: Scaffold(
+                body: Builder(
+                  builder: (homeContext) => ElevatedButton(
+                    onPressed: () {
+                      Navigator.of(homeContext).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => SqmScreen(routerId: router.id),
+                        ),
+                      );
+                    },
+                    child: const Text('Open SQM'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('Open SQM'));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byType(PopupMenuButton<String>));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Uninstall'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(FilledButton, 'Uninstall'));
+        for (var i = 0; i < 30 && !sqmRemoveStarted.isCompleted; i++) {
+          await tester.pump(const Duration(milliseconds: 50));
+        }
+        expect(sqmRemoveStarted.isCompleted, isTrue);
+
+        // Leave SqmScreen while uninstall RPC is still running.
+        navKey.currentState!.pop();
+        for (var i = 0; i < 12; i++) {
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+        expect(find.byType(SqmScreen), findsNothing);
+
+        final probesBefore = uninstallApi.probeCalls;
+        removeGate.complete();
+        for (
+          var i = 0;
+          i < 20 && find.text('SQM removed successfully.').evaluate().isEmpty;
+          i++
+        ) {
+          await tester.pump(const Duration(milliseconds: 50));
+        }
+        // Allow dismissed loading toast exit animation to finish removing its OverlayEntry.
+        for (var i = 0; i < 8; i++) {
+          await tester.pump(const Duration(milliseconds: 50));
+        }
+
+        expect(
+          uninstallApi.removedPackages,
+          equals(['luci-app-sqm', 'sqm-scripts']),
+        );
+        expect(uninstallApi.probeCalls, greaterThan(probesBefore));
+        expect(find.text('Uninstalling SQM...'), findsNothing);
+        expect(find.text('SQM removed successfully.'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+        await tester.pump(const Duration(seconds: 4));
+      },
+    );
+  });
+}
+
+class _SqmTestAuthService implements IAuthService {
+  @override
+  String? get sysauth => 'test_sysauth_token';
+
+  @override
+  bool get isAuthenticated => true;
+
+  @override
+  bool get useHttps => false;
+
+  @override
+  Future<void> login(
+    String ip,
+    String username,
+    String password,
+    bool useHttps, {
+    dynamic context,
+  }) async {}
+
+  @override
+  Future<void> logout() async {}
+
+  @override
+  Future<bool> tryAutoLogin(
+    String? ip,
+    String? username,
+    String? password,
+    bool? useHttps, {
+    bool force = false,
+    dynamic context,
+  }) async => true;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _SqmUninstallMockApiService extends MockApiService {
+  final List<String> removedPackages = [];
+  final String? luciRemoveResponse;
+  final Completer<void>? onSqmRemoveStarted;
+  final Completer<void>? sqmRemoveGate;
+  int probeCalls = 0;
+
+  _SqmUninstallMockApiService({
+    this.luciRemoveResponse,
+    this.onSqmRemoveStarted,
+    this.sqmRemoveGate,
+  });
+
+  @override
+  Future<dynamic> callSimple(
+    String object,
+    String method,
+    Map<String, dynamic> params,
+  ) async => [0, <String, dynamic>{}];
+
+  @override
+  Future<Map<String, Set<String>>> fetchAssociatedStations() async => {};
+
+  @override
+  Future<Map<String, Set<String>>> fetchAllAssociatedWirelessMacsWithContext({
+    required String ipAddress,
+    required String sysauth,
+    required bool useHttps,
+  }) async => {};
+
+  @override
+  Future<Map<String, List<Map<String, dynamic>>>>
+  fetchAllAssociatedWirelessStationsWithDetailsContext({
+    required String ipAddress,
+    required String sysauth,
+    required bool useHttps,
+  }) async => {};
+
+  @override
+  Future<Map<String, Map<String, dynamic>>> fetchHostHintsWithContext({
+    required String ipAddress,
+    required String sysauth,
+    required bool useHttps,
+  }) async => {};
+
+  @override
+  Future<Map<String, dynamic>?> fetchWireGuardPeers({
+    required String ipAddress,
+    required String sysauth,
+    required bool useHttps,
+    required String interface,
+  }) async => null;
+
+  @override
+  Future<List<String>> fetchNetworkInterfaces({
+    required String ipAddress,
+    required String sysauth,
+    required bool useHttps,
+  }) async => ['lan', 'wan'];
+
+  @override
+  Future<dynamic> call(
+    String ipAddress,
+    String sysauth,
+    bool useHttps, {
+    required String object,
+    required String method,
+    Map<String, dynamic>? params,
+  }) async {
+    if (object == 'system' && method == 'board') {
+      probeCalls++;
+      return [
+        0,
+        {
+          'model': 'SQM Test Router',
+          'board_name': 'test-board',
+          'release': {'version': '25.12.0'},
+        },
+      ];
+    }
+    return [0, <String, dynamic>{}];
+  }
+
+  @override
+  Future<String?> execDirectCgi(
+    String ipAddress,
+    String sysauth,
+    bool useHttps, {
+    required String command,
+    List<String>? params,
+    int stderr = 0,
+  }) async {
+    if (command == '/usr/libexec/package-manager-call') {
+      final args = params ?? const <String>[];
+      if (args.length >= 2 && args[0] == 'remove') {
+        final pkg = args[1];
+        removedPackages.add(pkg);
+        if (pkg == 'luci-app-sqm' && luciRemoveResponse != null) {
+          return luciRemoveResponse;
+        }
+        if (pkg == 'sqm-scripts') {
+          if (onSqmRemoveStarted != null && !onSqmRemoveStarted!.isCompleted) {
+            onSqmRemoveStarted!.complete();
+          }
+          if (sqmRemoveGate != null) {
+            await sqmRemoveGate!.future;
+          }
+        }
+        return jsonEncode({
+          'code': 0,
+          'pkmcmd': 'opkg remove $pkg',
+          'stdout': 'Removing package $pkg from root...',
+          'stderr': '',
+        });
+      }
+    }
+    return super.execDirectCgi(
+      ipAddress,
+      sysauth,
+      useHttps,
+      command: command,
+      params: params,
+      stderr: stderr,
+    );
+  }
 }

@@ -5,7 +5,6 @@
 import 'dart:convert';
 import 'dart:math';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:yet_another_luci_app/modules/parental_controls/models/parental_profile.dart';
 import 'package:yet_another_luci_app/modules/services_system/models/ddns_info.dart';
@@ -323,9 +322,8 @@ class MockApiService implements IApiService {
     String ipAddress,
     String username,
     String password,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     await Future.delayed(const Duration(milliseconds: 300));
     return AuthResult.success(
       'mock_sysauth_token_12345',
@@ -338,16 +336,9 @@ class MockApiService implements IApiService {
     String ipAddress,
     String username,
     String password,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
-    final res = await authenticate(
-      ipAddress,
-      username,
-      password,
-      useHttps,
-      context: context,
-    );
+    bool useHttps,
+  ) async {
+    final res = await authenticate(ipAddress, username, password, useHttps);
     return res.token ?? 'mock_sysauth_token_12345';
   }
 
@@ -359,7 +350,6 @@ class MockApiService implements IApiService {
     required String object,
     required String method,
     Map<String, dynamic>? params,
-    BuildContext? context,
   }) async {
     final endpointKey = '$object.$method';
     try {
@@ -612,12 +602,7 @@ class MockApiService implements IApiService {
   }
 
   @override
-  Future<bool> reboot(
-    String ipAddress,
-    String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+  Future<bool> reboot(String ipAddress, String sysauth, bool useHttps) async {
     // Simulate a short delay for realism
     await Future.delayed(const Duration(seconds: 1));
     // Mock reboot always succeeds
@@ -675,7 +660,6 @@ class MockApiService implements IApiService {
     required String sysauth,
     required bool useHttps,
     required String interface,
-    BuildContext? context,
   }) async {
     // Simulate a short delay for realism
     await Future.delayed(const Duration(milliseconds: 300));
@@ -1474,7 +1458,6 @@ class MockApiService implements IApiService {
     required String sysauth,
     required bool useHttps,
     required String interface,
-    BuildContext? context,
   }) async {
     await Future.delayed(const Duration(milliseconds: 200));
     // Return mock associated stations
@@ -1489,7 +1472,6 @@ class MockApiService implements IApiService {
     required String config,
     required String section,
     required Map<String, String> values,
-    BuildContext? context,
   }) async {
     if (activeProfile == MockCapabilityProfile.readOnlyLuci) {
       return [1, 'Permission denied: Read-only access'];
@@ -1504,7 +1486,6 @@ class MockApiService implements IApiService {
     String sysauth,
     bool useHttps, {
     required String config,
-    BuildContext? context,
   }) async {
     if (activeProfile == MockCapabilityProfile.readOnlyLuci) {
       return [1, 'Permission denied: Read-only access'];
@@ -1519,7 +1500,6 @@ class MockApiService implements IApiService {
     String sysauth,
     bool useHttps, {
     required String config,
-    BuildContext? context,
   }) async {
     await Future.delayed(const Duration(milliseconds: 50));
     return [0, 'success'];
@@ -1576,7 +1556,6 @@ class MockApiService implements IApiService {
     required String ipAddress,
     required String sysauth,
     required bool useHttps,
-    BuildContext? context,
   }) async {
     await Future.delayed(const Duration(milliseconds: 100));
     return ['lan', 'wan', 'guest'];
@@ -1588,7 +1567,6 @@ class MockApiService implements IApiService {
     String sysauth,
     bool useHttps, {
     required String command,
-    BuildContext? context,
   }) async {
     await Future.delayed(const Duration(milliseconds: 500));
     // Return success response for mock system exec operation
@@ -1608,7 +1586,6 @@ class MockApiService implements IApiService {
     required String ipAddress,
     required String sysauth,
     required bool useHttps,
-    BuildContext? context,
   }) async {
     // For mock service, just delegate to fetchAssociatedStations
     return await fetchAssociatedStations();
@@ -1620,7 +1597,6 @@ class MockApiService implements IApiService {
     required String ipAddress,
     required String sysauth,
     required bool useHttps,
-    BuildContext? context,
   }) async {
     final macMap = await fetchAssociatedStations();
     final result = <String, List<Map<String, dynamic>>>{};
@@ -1661,7 +1637,6 @@ class MockApiService implements IApiService {
     required String ipAddress,
     required String sysauth,
     required bool useHttps,
-    BuildContext? context,
   }) async {
     try {
       final jsonString = await rootBundle.loadString(
@@ -1705,7 +1680,6 @@ class MockApiService implements IApiService {
     required String macAddress,
     String? iface,
     int banTimeSeconds = 300,
-    BuildContext? context,
   }) async {
     await Future.delayed(const Duration(milliseconds: 200));
     return true;
@@ -1718,7 +1692,6 @@ class MockApiService implements IApiService {
     bool useHttps, {
     required String ifaceSection,
     required bool enabled,
-    BuildContext? context,
   }) async {
     await Future.delayed(const Duration(milliseconds: 200));
     return true;
@@ -1731,7 +1704,6 @@ class MockApiService implements IApiService {
     bool useHttps, {
     required String radioName,
     required bool enabled,
-    BuildContext? context,
   }) async {
     await Future.delayed(const Duration(milliseconds: 200));
     return true;
@@ -1744,7 +1716,6 @@ class MockApiService implements IApiService {
     bool useHttps, {
     required Map<String, List<String>> maclistByIface,
     required Map<String, String> macfilterByIface,
-    BuildContext? context,
   }) async {
     await Future.delayed(const Duration(milliseconds: 200));
     return true;
@@ -1754,9 +1725,8 @@ class MockApiService implements IApiService {
   Future<bool> confirmWifiAccessControl(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     await Future.delayed(const Duration(milliseconds: 200));
     return true;
   }
@@ -1768,7 +1738,6 @@ class MockApiService implements IApiService {
     bool useHttps, {
     required Map<String, List<String>> maclistByIface,
     required Map<String, String> macfilterByIface,
-    BuildContext? context,
   }) async {
     await Future.delayed(const Duration(milliseconds: 200));
     return true;
@@ -1778,9 +1747,8 @@ class MockApiService implements IApiService {
   Future<bool> autoFixPermissions(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     await Future.delayed(const Duration(milliseconds: 500));
     return true;
   }
@@ -1792,7 +1760,6 @@ class MockApiService implements IApiService {
     bool useHttps, {
     required String serviceName,
     required String action,
-    BuildContext? context,
   }) async {
     await Future.delayed(const Duration(milliseconds: 300));
     return true;
@@ -1805,7 +1772,6 @@ class MockApiService implements IApiService {
     bool useHttps, {
     required String macAddress,
     required bool pause,
-    BuildContext? context,
   }) async {
     await Future.delayed(const Duration(milliseconds: 200));
     return true;
@@ -1817,7 +1783,6 @@ class MockApiService implements IApiService {
     String sysauth,
     bool useHttps, {
     required FirewallPortForwarding portForward,
-    BuildContext? context,
   }) async {
     if (activeProfile == MockCapabilityProfile.readOnlyLuci) return false;
     if (activeProfile == MockCapabilityProfile.constrainedFailure ||
@@ -1840,7 +1805,6 @@ class MockApiService implements IApiService {
     String sysauth,
     bool useHttps, {
     required FirewallPortForwarding portForward,
-    BuildContext? context,
   }) async {
     if (activeProfile == MockCapabilityProfile.readOnlyLuci) return false;
     if (activeProfile == MockCapabilityProfile.constrainedFailure ||
@@ -1867,7 +1831,6 @@ class MockApiService implements IApiService {
     String sysauth,
     bool useHttps, {
     required String sectionKey,
-    BuildContext? context,
   }) async {
     if (activeProfile == MockCapabilityProfile.readOnlyLuci) return false;
     if (activeProfile == MockCapabilityProfile.constrainedFailure ||
@@ -1887,7 +1850,6 @@ class MockApiService implements IApiService {
     String sysauth,
     bool useHttps, {
     required FirewallCustomRule rule,
-    BuildContext? context,
   }) async {
     if (activeProfile == MockCapabilityProfile.readOnlyLuci) return false;
     if (activeProfile == MockCapabilityProfile.constrainedFailure ||
@@ -1902,9 +1864,13 @@ class MockApiService implements IApiService {
       destZone: rule.destZone,
       srcMac: rule.srcMac,
       srcIp: rule.srcIp,
+      destIp: rule.destIp,
       destPort: rule.destPort,
       proto: rule.proto,
+      family: rule.family,
+      enabled: rule.enabled,
       managementPorts: mockDiscoveredManagementPorts,
+      targetRouterIp: ipAddress,
     );
     if (isLockout) return false;
     await Future.delayed(const Duration(milliseconds: 50));
@@ -1921,7 +1887,6 @@ class MockApiService implements IApiService {
     String sysauth,
     bool useHttps, {
     required FirewallCustomRule rule,
-    BuildContext? context,
   }) async {
     if (activeProfile == MockCapabilityProfile.readOnlyLuci) return false;
     if (activeProfile == MockCapabilityProfile.constrainedFailure ||
@@ -1936,9 +1901,13 @@ class MockApiService implements IApiService {
       destZone: rule.destZone,
       srcMac: rule.srcMac,
       srcIp: rule.srcIp,
+      destIp: rule.destIp,
       destPort: rule.destPort,
       proto: rule.proto,
+      family: rule.family,
+      enabled: rule.enabled,
       managementPorts: mockDiscoveredManagementPorts,
+      targetRouterIp: ipAddress,
     );
     if (isLockout) return false;
     await Future.delayed(const Duration(milliseconds: 50));
@@ -1959,7 +1928,6 @@ class MockApiService implements IApiService {
     String sysauth,
     bool useHttps, {
     required String sectionKey,
-    BuildContext? context,
   }) async {
     if (activeProfile == MockCapabilityProfile.readOnlyLuci) return false;
     if (activeProfile == MockCapabilityProfile.constrainedFailure ||
@@ -1981,7 +1949,6 @@ class MockApiService implements IApiService {
     required String targetSectionKey,
     required String siblingSectionKey,
     required List<String> expectedRuleOrder,
-    BuildContext? context,
   }) async {
     if (activeProfile == MockCapabilityProfile.readOnlyLuci) return false;
     if (activeProfile == MockCapabilityProfile.constrainedFailure ||
@@ -2014,9 +1981,8 @@ class MockApiService implements IApiService {
   Future<Set<int>> discoverManagementPorts(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     return Set<int>.from(mockDiscoveredManagementPorts);
   }
 
@@ -2027,7 +1993,6 @@ class MockApiService implements IApiService {
     bool useHttps, {
     required NetworkAccessPolicy policy,
     required RouterCapabilities capabilities,
-    BuildContext? context,
   }) async {
     if (!capabilities.hasUciWriteAccess ||
         activeProfile == MockCapabilityProfile.readOnlyLuci) {
@@ -2057,7 +2022,6 @@ class MockApiService implements IApiService {
     bool useHttps, {
     required List<ClientSpeedLimit> limits,
     required RouterCapabilities capabilities,
-    BuildContext? context,
   }) async {
     final result = await applyClientSpeedLimitsDetailed(
       ipAddress,
@@ -2065,7 +2029,6 @@ class MockApiService implements IApiService {
       useHttps,
       limits: limits,
       capabilities: capabilities,
-      context: context,
     );
     return result.isSuccess;
   }
@@ -2077,7 +2040,6 @@ class MockApiService implements IApiService {
     bool useHttps, {
     required List<ClientSpeedLimit> limits,
     required RouterCapabilities capabilities,
-    BuildContext? context,
   }) async {
     if (!capabilities.hasUciWriteAccess ||
         activeProfile == MockCapabilityProfile.readOnlyLuci) {
@@ -2109,9 +2071,8 @@ class MockApiService implements IApiService {
   checkBandwidthThrottlingPrerequisites(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     // Reviewer Mode / Mock: all capabilities present, no offloading active
     if (activeProfile == MockCapabilityProfile.constrainedFailure) {
       return const BandwidthThrottlingPrerequisites.failed();
@@ -2123,9 +2084,8 @@ class MockApiService implements IApiService {
   Future<FlowOffloadingRuntimeProbe> probeFlowOffloadingRuntime(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     if (activeProfile == MockCapabilityProfile.constrainedFailure) {
       return const FlowOffloadingRuntimeProbe.failed();
     }
@@ -2140,7 +2100,6 @@ class MockApiService implements IApiService {
     required String macAddress,
     String? iface,
     int banTimeSeconds = 300,
-    BuildContext? context,
   }) async {
     await Future.delayed(const Duration(milliseconds: 200));
     final macUpper = macAddress.toUpperCase().replaceAll('-', ':');
@@ -2156,7 +2115,6 @@ class MockApiService implements IApiService {
     String sysauth,
     bool useHttps, {
     required String macAddress,
-    BuildContext? context,
   }) async {
     await Future.delayed(const Duration(milliseconds: 200));
     final macUpper = macAddress.toUpperCase().replaceAll('-', ':');
@@ -2170,9 +2128,8 @@ class MockApiService implements IApiService {
   fetchRestrictedAndBannedClientsLive(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     await Future.delayed(const Duration(milliseconds: 300));
     return {
       'restricted': _mockRestrictedMacs
@@ -2211,7 +2168,6 @@ class MockApiService implements IApiService {
     String? targetIp6,
     String? duid,
     String? leaseTime,
-    BuildContext? context,
   }) async {
     await Future.delayed(const Duration(milliseconds: 300));
     return true;
@@ -2226,7 +2182,6 @@ class MockApiService implements IApiService {
     String? targetIp,
     String? hostname,
     String? duid,
-    BuildContext? context,
   }) async {
     await Future.delayed(const Duration(milliseconds: 300));
     return true;
@@ -2238,7 +2193,6 @@ class MockApiService implements IApiService {
     String sysauth,
     bool useHttps, {
     required String macAddress,
-    BuildContext? context,
   }) async {
     await Future.delayed(const Duration(milliseconds: 300));
     return true;
@@ -2250,7 +2204,6 @@ class MockApiService implements IApiService {
     String sysauth,
     bool useHttps, {
     required List<String> macsToFlush,
-    BuildContext? context,
   }) async {
     await Future.delayed(const Duration(milliseconds: 300));
     return macsToFlush.length;
@@ -2260,9 +2213,8 @@ class MockApiService implements IApiService {
   Future<Map<String, String?>> fetchPublicIps(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     await Future.delayed(const Duration(milliseconds: 300));
     return {'ipv4': '203.0.113.195', 'ipv6': '2001:db8:85a3::8a2e:0370:7334'};
   }
@@ -2271,9 +2223,8 @@ class MockApiService implements IApiService {
   Future<bool> forceRefreshDhcpLeases(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     await Future.delayed(const Duration(milliseconds: 300));
     return true;
   }
@@ -2284,7 +2235,6 @@ class MockApiService implements IApiService {
     String sysauth,
     bool useHttps, {
     required List<String> cronLines,
-    BuildContext? context,
   }) async {
     await Future.delayed(const Duration(milliseconds: 300));
     return true;
@@ -2296,7 +2246,6 @@ class MockApiService implements IApiService {
     String sysauth,
     bool useHttps, {
     required DdnsInstance instance,
-    BuildContext? context,
   }) async {
     await Future.delayed(const Duration(milliseconds: 300));
     return true;
@@ -2308,7 +2257,6 @@ class MockApiService implements IApiService {
     String sysauth,
     bool useHttps, {
     required String instanceName,
-    BuildContext? context,
   }) async {
     await Future.delayed(const Duration(milliseconds: 300));
     return true;
@@ -2320,7 +2268,6 @@ class MockApiService implements IApiService {
     String sysauth,
     bool useHttps, {
     required DdnsInstance instance,
-    BuildContext? context,
   }) async {
     await Future.delayed(const Duration(milliseconds: 400));
     if (instance.lookupHost.contains('error') ||
@@ -2342,7 +2289,6 @@ class MockApiService implements IApiService {
     String sysauth,
     bool useHttps, {
     required bool enable,
-    BuildContext? context,
   }) async {
     await Future.delayed(const Duration(milliseconds: 300));
     return true;
@@ -2354,7 +2300,6 @@ class MockApiService implements IApiService {
     String sysauth,
     bool useHttps, {
     required SqmQueue queue,
-    BuildContext? context,
   }) async {
     await Future.delayed(const Duration(milliseconds: 300));
     return true;
@@ -2366,7 +2311,6 @@ class MockApiService implements IApiService {
     String sysauth,
     bool useHttps, {
     required String sectionName,
-    BuildContext? context,
   }) async {
     await Future.delayed(const Duration(milliseconds: 300));
     return true;
@@ -2378,7 +2322,6 @@ class MockApiService implements IApiService {
     String sysauth,
     bool useHttps, {
     required bool enable,
-    BuildContext? context,
   }) async {
     await Future.delayed(const Duration(milliseconds: 300));
     return true;
@@ -2392,7 +2335,6 @@ class MockApiService implements IApiService {
     required String sectionName,
     required Map<String, String> values,
     List<String>? deleteOptions,
-    BuildContext? context,
   }) async {
     await Future.delayed(const Duration(milliseconds: 300));
     return true;
@@ -2405,7 +2347,6 @@ class MockApiService implements IApiService {
     bool useHttps, {
     required String sectionName,
     required Map<String, String> priorValues,
-    BuildContext? context,
   }) async {
     await Future.delayed(const Duration(milliseconds: 300));
     return true;
@@ -2419,7 +2360,6 @@ class MockApiService implements IApiService {
     required String sectionName,
     required Map<String, String> values,
     List<String>? deleteOptions,
-    BuildContext? context,
   }) async {
     await Future.delayed(const Duration(milliseconds: 300));
     return true;
@@ -2432,7 +2372,6 @@ class MockApiService implements IApiService {
     bool useHttps, {
     required String sectionName,
     required Map<String, String> priorValues,
-    BuildContext? context,
   }) async {
     await Future.delayed(const Duration(milliseconds: 300));
     return true;
@@ -2449,7 +2388,6 @@ class MockApiService implements IApiService {
     required String key,
     required String network,
     Map<String, String>? extraOptions,
-    BuildContext? context,
   }) async {
     await Future.delayed(const Duration(milliseconds: 300));
     return true;
@@ -2461,7 +2399,6 @@ class MockApiService implements IApiService {
     String sysauth,
     bool useHttps, {
     required String sectionName,
-    BuildContext? context,
   }) async {
     await Future.delayed(const Duration(milliseconds: 300));
     return true;
@@ -2474,7 +2411,6 @@ class MockApiService implements IApiService {
     bool useHttps, {
     required String interface,
     required Map<String, dynamic> values,
-    BuildContext? context,
   }) async {
     await Future.delayed(const Duration(milliseconds: 200));
     return true;
@@ -2515,7 +2451,6 @@ class MockApiService implements IApiService {
     // MAC filtering
     String? macfilter,
     List<String>? maclist,
-    BuildContext? context,
   }) async {
     await Future.delayed(const Duration(milliseconds: 300));
     return true;
@@ -2529,7 +2464,6 @@ class MockApiService implements IApiService {
     required String ipAddress,
     required String sysauth,
     required bool useHttps,
-    BuildContext? context,
   }) async {
     await Future.delayed(const Duration(milliseconds: 100));
     // Return mock hardware capabilities matching the fallback data
@@ -2558,7 +2492,6 @@ class MockApiService implements IApiService {
     required String ipAddress,
     required String sysauth,
     required bool useHttps,
-    BuildContext? context,
   }) async {
     await Future.delayed(const Duration(milliseconds: 100));
     return {
@@ -2604,9 +2537,8 @@ class MockApiService implements IApiService {
   Future<int> migrateAnonymousWirelessSections(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     // No anonymous sections exist in mock data — always clean
     return 0;
   }
@@ -2619,7 +2551,6 @@ class MockApiService implements IApiService {
     required String profileId,
     required List<String> macAddresses,
     required List<String>? dnsServers,
-    BuildContext? context,
   }) async {
     await Future.delayed(const Duration(milliseconds: 300));
     return true;
@@ -2640,9 +2571,8 @@ class MockApiService implements IApiService {
   Future<List<ParentalProfile>?> fetchParentalProfiles(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     await Future.delayed(const Duration(milliseconds: 100));
     return List<ParentalProfile>.from(_mockParentalProfiles);
   }
@@ -2653,7 +2583,6 @@ class MockApiService implements IApiService {
     String sysauth,
     bool useHttps, {
     required ParentalProfile profile,
-    BuildContext? context,
   }) async {
     await Future.delayed(const Duration(milliseconds: 100));
     final idx = _mockParentalProfiles.indexWhere((p) => p.id == profile.id);
@@ -2671,7 +2600,6 @@ class MockApiService implements IApiService {
     String sysauth,
     bool useHttps, {
     required String profileId,
-    BuildContext? context,
   }) async {
     await Future.delayed(const Duration(milliseconds: 100));
     _mockParentalProfiles.removeWhere((p) => p.id == profileId);
@@ -3050,9 +2978,8 @@ Description: Command line tool for transferring data
   Future<bool> installNativeTemperatureHandler(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     return installNativeTemperatureHandlerReturns;
   }
 
@@ -3065,7 +2992,6 @@ Description: Command line tool for transferring data
     int count = 3,
     int timeoutSec = 2,
     bool isIpv6 = false,
-    BuildContext? context,
   }) async {
     await Future.delayed(const Duration(milliseconds: 300));
     return PingResult(
@@ -3108,7 +3034,6 @@ Description: Command line tool for transferring data
     int maxHops = 15,
     int timeoutSec = 1,
     bool isIpv6 = false,
-    BuildContext? context,
   }) async {
     await Future.delayed(const Duration(milliseconds: 500));
     return TracerouteResult(
@@ -3153,7 +3078,6 @@ Description: Command line tool for transferring data
     bool useHttps, {
     required String host,
     String? server,
-    BuildContext? context,
   }) async {
     await Future.delayed(const Duration(milliseconds: 250));
     return DnsLookupResult(
@@ -3175,9 +3099,8 @@ Description: Command line tool for transferring data
   Future<InternetReachability> testInternetReachability(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     await Future.delayed(const Duration(milliseconds: 300));
     return InternetReachability(
       status: ReachabilityStatus.online,
@@ -3199,9 +3122,8 @@ Description: Command line tool for transferring data
   Future<List<RouteEntry>> fetchRoutingTable(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     return const [
       RouteEntry(
         destination: 'default',
@@ -3226,9 +3148,8 @@ Description: Command line tool for transferring data
   Future<List<NeighborEntry>> fetchNeighborTable(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     return const [
       NeighborEntry(
         ip: '10.0.0.1',
@@ -3255,9 +3176,8 @@ Description: Command line tool for transferring data
   Future<ConntrackInfo?> fetchConntrackInfo(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     return const ConntrackInfo(count: 142, max: 16384);
   }
 
@@ -3265,9 +3185,8 @@ Description: Command line tool for transferring data
   Future<List<ConntrackFlow>?> fetchConntrackFlows(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     return const <ConntrackFlow>[];
   }
 
@@ -3275,9 +3194,8 @@ Description: Command line tool for transferring data
   Future<DiagnosticReport> generateFullDiagnosticReport(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     final reach = await testInternetReachability(ipAddress, sysauth, useHttps);
     final routes = await fetchRoutingTable(ipAddress, sysauth, useHttps);
     final neighbors = await fetchNeighborTable(ipAddress, sysauth, useHttps);
@@ -3314,9 +3232,8 @@ Description: Command line tool for transferring data
   Future<FlushDnsResult> flushDns(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     await Future.delayed(const Duration(milliseconds: 300));
     return FlushDnsResult.success(
       flushedResolvers: const ['dnsmasq'],
@@ -3334,7 +3251,6 @@ Description: Command line tool for transferring data
     required String command,
     List<String>? params,
     int stderr = 0,
-    BuildContext? context,
   }) async {
     final execRes = _handleFileExec({
       'command': command,
@@ -3356,7 +3272,6 @@ Description: Command line tool for transferring data
     bool useHttps, {
     required String mode,
     String? device,
-    BuildContext? context,
   }) async {
     final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
     final points = <RealtimeTrafficPoint>[];
@@ -3384,9 +3299,8 @@ Description: Command line tool for transferring data
   Future<bool> checkNlbwmonInstalled(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     return true;
   }
 
@@ -3423,7 +3337,6 @@ Description: Command line tool for transferring data
     bool useHttps, {
     String groupBy = 'mac',
     String? period,
-    BuildContext? context,
   }) async {
     final isArchived = period != null && period.isNotEmpty;
     final mockJson = {
@@ -3547,9 +3460,8 @@ Description: Command line tool for transferring data
   Future<List<String>> fetchNlbwmonPeriods(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     return _defaultMockNlbwmonPeriods();
   }
 
@@ -3558,9 +3470,8 @@ Description: Command line tool for transferring data
     String ipAddress,
     String sysauth,
     bool useHttps,
-    String newHostname, {
-    BuildContext? context,
-  }) async {
+    String newHostname,
+  ) async {
     await Future.delayed(const Duration(milliseconds: 300));
     _mockHostname = newHostname;
     return true;
@@ -3570,9 +3481,8 @@ Description: Command line tool for transferring data
   Future<List<String>> getDnsmasqBlockedDomains(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     getDnsmasqBlockedDomainsCallCount++;
     if (simulateDnsmasqFailure) {
       throw Exception('Simulated dnsmasq get failure');
@@ -3585,9 +3495,8 @@ Description: Command line tool for transferring data
     String ipAddress,
     String sysauth,
     bool useHttps,
-    String domain, {
-    BuildContext? context,
-  }) async {
+    String domain,
+  ) async {
     addDnsmasqBlockedDomainCallCount++;
     if (simulateDnsmasqFailure) return false;
     final normalized = DomainValidator.normalize(domain);
@@ -3603,9 +3512,8 @@ Description: Command line tool for transferring data
     String ipAddress,
     String sysauth,
     bool useHttps,
-    String domain, {
-    BuildContext? context,
-  }) async {
+    String domain,
+  ) async {
     removeDnsmasqBlockedDomainCallCount++;
     if (simulateDnsmasqFailure) return false;
     final normalized = DomainValidator.normalize(domain);
@@ -3618,9 +3526,8 @@ Description: Command line tool for transferring data
   Future<DnsmasqServiceResult> reloadDnsmasq(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     if (simulateDnsmasqFailure) {
       return DnsmasqServiceResult.failure('Simulated dnsmasq reload failure');
     }
@@ -3633,7 +3540,6 @@ Description: Command line tool for transferring data
     String sysauth,
     bool useHttps, {
     int lines = 200,
-    BuildContext? context,
   }) async {
     final mockEntries = List.generate(
       lines > 10 ? 10 : lines,
@@ -3653,7 +3559,6 @@ Description: Command line tool for transferring data
     String sysauth,
     bool useHttps, {
     int lines = 200,
-    BuildContext? context,
   }) async {
     final mockEntries = List.generate(
       lines > 10 ? 10 : lines,

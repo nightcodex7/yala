@@ -22,6 +22,14 @@ class DashboardPreferences {
     'refresh',
   };
 
+  static const List<String> defaultQuickActionsOrder = [
+    'reboot',
+    'flush_dns',
+    'guest_wifi',
+    'vpn',
+    'refresh',
+  ];
+
   final Set<String> enabledWirelessInterfaces;
   final Set<String> enabledWiredInterfaces;
   final String? primaryThroughputInterface;
@@ -54,8 +62,9 @@ class DashboardPreferences {
   final String temperatureUnit; // 'celsius' or 'fahrenheit'
   final bool showInactiveInterfaces;
 
-  // Quick Action Shortcuts selection
+  // Quick Action Shortcuts selection and order
   final Set<String> enabledQuickActions;
+  final List<String> quickActionsOrder;
 
   DashboardPreferences({
     Set<String>? enabledWirelessInterfaces,
@@ -82,20 +91,32 @@ class DashboardPreferences {
     this.temperatureUnit = 'celsius',
     this.showInactiveInterfaces = true,
     Set<String>? enabledQuickActions,
+    List<String>? quickActionsOrder,
   }) : enabledWirelessInterfaces = enabledWirelessInterfaces ?? {},
        enabledWiredInterfaces = enabledWiredInterfaces ?? {},
-       cardOrder = _sanitizeCardOrder(cardOrder),
-       enabledQuickActions =
-           enabledQuickActions ?? Set.from(defaultQuickActions);
+       cardOrder = _sanitizeOrder(cardOrder, defaultCardOrder),
+       enabledQuickActions = enabledQuickActions != null
+           ? enabledQuickActions.where(defaultQuickActions.contains).toSet()
+           : Set.from(defaultQuickActions),
+       quickActionsOrder = _sanitizeOrder(
+         quickActionsOrder,
+         defaultQuickActionsOrder,
+       );
 
-  static List<String> _sanitizeCardOrder(List<String>? inputOrder) {
+  static List<String> _sanitizeOrder(
+    List<String>? inputOrder,
+    List<String> defaultOrder,
+  ) {
     if (inputOrder == null || inputOrder.isEmpty) {
-      return List.from(defaultCardOrder);
+      return List.from(defaultOrder);
     }
-    final sanitized = inputOrder
-        .where((id) => defaultCardOrder.contains(id))
-        .toList();
-    for (final id in defaultCardOrder) {
+    final sanitized = <String>[];
+    for (final id in inputOrder) {
+      if (defaultOrder.contains(id) && !sanitized.contains(id)) {
+        sanitized.add(id);
+      }
+    }
+    for (final id in defaultOrder) {
       if (!sanitized.contains(id)) {
         sanitized.add(id);
       }
@@ -151,6 +172,7 @@ class DashboardPreferences {
     String? temperatureUnit,
     bool? showInactiveInterfaces,
     Set<String>? enabledQuickActions,
+    List<String>? quickActionsOrder,
   }) {
     return DashboardPreferences(
       enabledWirelessInterfaces:
@@ -183,6 +205,9 @@ class DashboardPreferences {
       showInactiveInterfaces:
           showInactiveInterfaces ?? this.showInactiveInterfaces,
       enabledQuickActions: enabledQuickActions ?? this.enabledQuickActions,
+      quickActionsOrder: quickActionsOrder != null
+          ? _sanitizeOrder(quickActionsOrder, defaultQuickActionsOrder)
+          : this.quickActionsOrder,
     );
   }
 
@@ -211,6 +236,7 @@ class DashboardPreferences {
     'temperatureUnit': temperatureUnit,
     'showInactiveInterfaces': showInactiveInterfaces,
     'enabledQuickActions': enabledQuickActions.toList(),
+    'quickActionsOrder': quickActionsOrder,
   };
 
   factory DashboardPreferences.fromJson(Map<String, dynamic> json) {
@@ -249,6 +275,9 @@ class DashboardPreferences {
       showInactiveInterfaces: json['showInactiveInterfaces'] ?? true,
       enabledQuickActions: json['enabledQuickActions'] != null
           ? Set<String>.from(json['enabledQuickActions'])
+          : null,
+      quickActionsOrder: json['quickActionsOrder'] != null
+          ? List<String>.from(json['quickActionsOrder'])
           : null,
     );
   }

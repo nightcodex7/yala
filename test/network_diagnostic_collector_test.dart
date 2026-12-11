@@ -22,7 +22,6 @@ class StubCollectorApiService extends MockApiService {
     required String object,
     required String method,
     Map<String, dynamic>? params,
-    dynamic context,
   }) async {
     if (object == 'network.interface' && method == 'dump') {
       if (customDump != null) {
@@ -44,7 +43,6 @@ class StubCollectorApiService extends MockApiService {
       object: object,
       method: method,
       params: params,
-      context: context,
     );
   }
 
@@ -52,16 +50,10 @@ class StubCollectorApiService extends MockApiService {
   Future<List<RouteEntry>> fetchRoutingTable(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    dynamic context,
-  }) async {
+    bool useHttps,
+  ) async {
     if (customRoutes != null) return customRoutes!;
-    return super.fetchRoutingTable(
-      ipAddress,
-      sysauth,
-      useHttps,
-      context: context,
-    );
+    return super.fetchRoutingTable(ipAddress, sysauth, useHttps);
   }
 }
 

@@ -10,6 +10,7 @@ import 'package:yet_another_luci_app/main.dart';
 import 'package:yet_another_luci_app/design/luci_design_system.dart';
 import 'package:yet_another_luci_app/models/router_capabilities.dart';
 import 'package:yet_another_luci_app/widgets/luci_collapsible_card.dart';
+import 'package:yet_another_luci_app/widgets/luci_refresh_components.dart';
 import 'package:yet_another_luci_app/widgets/luci_toast.dart';
 import 'package:yet_another_luci_app/widgets/luci_guardrail.dart';
 import '../models/firewall_info.dart';
@@ -377,12 +378,14 @@ class _FirewallSecurityScreenState
               ),
           ],
         ),
-        body: RefreshIndicator(
+        body: LuciPullToRefresh(
           onRefresh: () async {
             await ref.read(appStateProvider).refreshFirewallState();
           },
           child: !overview.isAvailable
-              ? _buildUnavailableView(context, ref, overview)
+              ? LuciScrollableFill(
+                  child: _buildUnavailableView(context, ref, overview),
+                )
               : ListView(
                   padding: const EdgeInsets.fromLTRB(16.0, 16.0, 16.0, 100.0),
                   children: [

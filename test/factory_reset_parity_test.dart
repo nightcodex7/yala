@@ -29,7 +29,6 @@ class _RecordingApiService extends MockApiService {
     required String object,
     required String method,
     Map<String, dynamic>? params,
-    BuildContext? context,
   }) async {
     recordedCalls.add({'object': object, 'method': method, 'params': params});
 
@@ -50,7 +49,6 @@ class _RecordingApiService extends MockApiService {
       object: object,
       method: method,
       params: params,
-      context: context,
     );
   }
 }

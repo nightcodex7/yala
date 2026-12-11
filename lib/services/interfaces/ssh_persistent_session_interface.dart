@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import 'dart:async';
+import 'package:yet_another_luci_app/modules/ssh_console/models/ssh_profile_config.dart';
 import 'ssh_service_interface.dart';
 
 enum SshSessionStatus {
@@ -17,7 +18,7 @@ enum SshSessionStatus {
 class SshConnectResult {
   final SshSessionStatus status;
   final SshTransportErrorType? errorType; // null if connected successfully
-  final String? errorMessage; // human-readable, no passwords
+  final String? errorMessage; // human-readable, no secrets
 
   const SshConnectResult({
     required this.status,
@@ -88,4 +89,76 @@ abstract class ISshPersistentSession {
   Future<void> disconnect();
 
   bool get isConnected;
+}
+
+/// Optional capability interface for [ISshPersistentSession] supporting key and
+/// keyboard-interactive authentication without breaking password-only mocks.
+abstract interface class ISshConfigurablePersistentSession
+    implements ISshPersistentSession {
+  Future<SshConnectResult> connectWithConfig({
+    required String host,
+    required String username,
+    required String password,
+    int port = 22,
+    Duration connectTimeout = const Duration(seconds: 15),
+    SshAuthOptions authOptions = const SshAuthOptions.password(),
+    bool Function()? isCancelled,
+  });
+}
+
+/// Connects [session] with [authOptions], preserving legacy [ISshPersistentSession]
+/// compatibility for password-only test doubles.
+Future<SshConnectResult> connectSshSessionWithConfig(
+  ISshPersistentSession session, {
+  required String host,
+  required String username,
+  required String password,
+  int port = 22,
+  Duration connectTimeout = const Duration(seconds: 15),
+  SshAuthOptions authOptions = const SshAuthOptions.password(),
+  bool Function()? isCancelled,
+}) {
+  if (session is ISshConfigurablePersistentSession) {
+    return session.connectWithConfig(
+      host: host,
+      username: username,
+      password: password,
+      port: port,
+      connectTimeout: connectTimeout,
+      authOptions: authOptions,
+      isCancelled: isCancelled,
+    );
+  }
+  if (authOptions.authMethod != SshAuthMethod.password) {
+    return Future.value(
+      const SshConnectResult(
+        status: SshSessionStatus.authFailed,
+        errorType: SshTransportErrorType.unsupportedAuthMethod,
+        errorMessage:
+            'Configured SSH authentication method is unsupported by the active session adapter.',
+      ),
+    );
+  }
+  return session.connect(
+    host: host,
+    username: username,
+    password: password,
+    port: port,
+    connectTimeout: connectTimeout,
+  );
+}
+
+/// Optional capability interface allowing lifecycle resume handlers to check
+/// whether an underlying SSH transport died while the app was backgrounded.
+abstract interface class ISshLivenessCheckableSession
+    implements ISshPersistentSession {
+  Future<bool> checkConnectionAlive();
+}
+
+/// Checks [session] liveness safely without breaking legacy adapters.
+Future<bool> checkPersistentSessionAlive(ISshPersistentSession session) async {
+  if (session is ISshLivenessCheckableSession) {
+    return await session.checkConnectionAlive();
+  }
+  return session.isConnected;
 }

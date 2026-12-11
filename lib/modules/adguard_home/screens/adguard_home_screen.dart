@@ -1,12 +1,15 @@
 // Copyright (C) 2026 @nightcodex7
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:yet_another_luci_app/l10n/app_localizations.dart';
 import 'package:yet_another_luci_app/main.dart';
 import 'package:yet_another_luci_app/widgets/luci_loading_view.dart';
 import 'package:yet_another_luci_app/widgets/luci_loading_states.dart';
+import 'package:yet_another_luci_app/widgets/luci_refresh_components.dart';
 import 'package:yet_another_luci_app/widgets/luci_toast.dart';
 import '../controllers/adguard_controller.dart';
 import '../models/adguard_models.dart';
@@ -382,7 +385,7 @@ class _AdGuardHomeScreenState extends ConsumerState<AdGuardHomeScreen> {
           ),
         ],
       ),
-      body: RefreshIndicator(
+      body: LuciPullToRefresh(
         onRefresh: () => controller.refresh(),
         child: ListView(
           padding: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 8.0),
@@ -435,6 +438,24 @@ class _AdGuardHomeScreenState extends ConsumerState<AdGuardHomeScreen> {
                   ),
                 ),
 
+              if (state.connectionStatus ==
+                  AdGuardConnectionStatus.localNetworkDenied)
+                _buildBanner(
+                  context,
+                  icon: Icons.gpp_bad_rounded,
+                  color: Colors.red.shade700,
+                  message:
+                      state.statusError ??
+                      (l10n?.localNetworkPermissionDeniedDesc ??
+                          'Local network access is required to reach this local AdGuard Home instance.'),
+                  keyName: 'agh_local_network_denied_banner',
+                  trailing: TextButton(
+                    onPressed: () => controller
+                        .grantLocalNetworkPermissionAndRefresh(context),
+                    child: Text(l10n?.actionRetry ?? 'Allow'),
+                  ),
+                ),
+
               if (state.connectionStatus == AdGuardConnectionStatus.degraded)
                 _buildBanner(
                   context,
@@ -449,6 +470,8 @@ class _AdGuardHomeScreenState extends ConsumerState<AdGuardHomeScreen> {
               if (state.generalError != null &&
                   state.connectionStatus !=
                       AdGuardConnectionStatus.apiUnreachable &&
+                  state.connectionStatus !=
+                      AdGuardConnectionStatus.localNetworkDenied &&
                   state.connectionStatus !=
                       AdGuardConnectionStatus.invalidEndpoint &&
                   state.connectionStatus !=
@@ -595,6 +618,8 @@ class _AdGuardHomeScreenState extends ConsumerState<AdGuardHomeScreen> {
     AppLocalizations? l10n,
     ThemeData theme,
   ) {
+    final bool isLanDenied =
+        state.connectionStatus == AdGuardConnectionStatus.localNetworkDenied;
     return Center(
       key: const Key('agh_discovery_error_view'),
       child: Padding(
@@ -604,23 +629,30 @@ class _AdGuardHomeScreenState extends ConsumerState<AdGuardHomeScreen> {
           children: [
             const SizedBox(height: 32),
             Icon(
-              Icons.cloud_off_rounded,
+              isLanDenied ? Icons.gpp_bad_rounded : Icons.cloud_off_rounded,
               size: 56,
               color: theme.colorScheme.error,
             ),
             const SizedBox(height: 16),
             Text(
-              l10n?.aghUnreachableTitle ?? 'AdGuard Home Unreachable',
+              isLanDenied
+                  ? (l10n?.localNetworkPermissionDeniedTitle ??
+                        'Local Network Access Denied')
+                  : (l10n?.aghUnreachableTitle ?? 'AdGuard Home Unreachable'),
               style: theme.textTheme.titleMedium?.copyWith(
                 fontWeight: FontWeight.bold,
               ),
             ),
             const SizedBox(height: 8),
             Text(
-              _getLocalizedAghError(
-                state.statusError ?? state.generalError,
-                l10n,
-              ),
+              isLanDenied
+                  ? (state.statusError ??
+                        l10n?.localNetworkPermissionDeniedDesc ??
+                        'Local network access was denied. Allow Local Network access to connect to your AdGuard Home instance.')
+                  : _getLocalizedAghError(
+                      state.statusError ?? state.generalError,
+                      l10n,
+                    ),
               textAlign: TextAlign.center,
               style: theme.textTheme.bodyMedium?.copyWith(
                 color: theme.colorScheme.onSurfaceVariant,
@@ -628,10 +660,28 @@ class _AdGuardHomeScreenState extends ConsumerState<AdGuardHomeScreen> {
             ),
             const SizedBox(height: 20),
             FilledButton.icon(
-              key: const Key('agh_error_retry_button'),
-              onPressed: () => controller.refresh(),
-              icon: const Icon(Icons.refresh_rounded),
-              label: Text(l10n?.actionRetry ?? 'Retry'),
+              key: Key(
+                isLanDenied
+                    ? 'agh_grant_lan_permission_button'
+                    : 'agh_error_retry_button',
+              ),
+              onPressed: () {
+                if (isLanDenied) {
+                  unawaited(
+                    controller.grantLocalNetworkPermissionAndRefresh(context),
+                  );
+                } else {
+                  controller.refresh();
+                }
+              },
+              icon: Icon(
+                isLanDenied ? Icons.security_rounded : Icons.refresh_rounded,
+              ),
+              label: Text(
+                isLanDenied
+                    ? (l10n?.actionRetry ?? 'Allow Access')
+                    : (l10n?.actionRetry ?? 'Retry'),
+              ),
             ),
             if (!state.isExternal) ...[
               const SizedBox(height: 24),

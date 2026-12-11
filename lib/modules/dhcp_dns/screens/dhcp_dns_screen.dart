@@ -14,6 +14,7 @@ import '../models/dnsmasq_service_result.dart';
 import '../widgets/adguard_dns_status_card.dart';
 
 import 'package:yet_another_luci_app/widgets/luci_collapsible_card.dart';
+import 'package:yet_another_luci_app/widgets/luci_refresh_components.dart';
 import 'package:yet_another_luci_app/widgets/luci_toast.dart';
 import 'package:yet_another_luci_app/utils/client_naming_helper.dart';
 import 'package:yet_another_luci_app/l10n/app_localizations.dart';
@@ -64,7 +65,7 @@ class _DhcpDnsScreenState extends ConsumerState<DhcpDnsScreen> {
       appBar: AppBar(
         title: Text(l10n?.dhcpDnsTitle ?? 'DHCP & DNS Management'),
       ),
-      body: RefreshIndicator(
+      body: LuciPullToRefresh(
         onRefresh: () async {
           final state = ref.read(appStateProvider);
           final futures = <Future>[
@@ -319,7 +320,7 @@ class _DhcpDnsScreenState extends ConsumerState<DhcpDnsScreen> {
       ),
     );
 
-    if (confirmed != true || !mounted) return;
+    if (confirmed != true || !mounted || !context.mounted) return;
 
     setState(() => _isReloading = true);
     try {
@@ -339,10 +340,9 @@ class _DhcpDnsScreenState extends ConsumerState<DhcpDnsScreen> {
         router.ipAddress,
         appState.sysauth ?? '',
         router.useHttps,
-        context: context,
       );
 
-      if (!mounted) return;
+      if (!mounted || !context.mounted) return;
 
       if (result.isSuccess) {
         LuciToastManager.showSuccess(
@@ -362,7 +362,7 @@ class _DhcpDnsScreenState extends ConsumerState<DhcpDnsScreen> {
         );
       }
     } catch (e) {
-      if (mounted) {
+      if (mounted && context.mounted) {
         LuciToastManager.showError(
           context,
           '${l10n?.dnsmasqReloadError ?? 'Failed to reload dnsmasq'}: ${LuciToastManager.parseErrorReason(e, context)}',

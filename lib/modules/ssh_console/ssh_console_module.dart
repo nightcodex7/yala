@@ -34,6 +34,7 @@ class SshConsoleModule extends LuciModule {
 
   @override
   Widget buildScreen(BuildContext context, {Map<String, dynamic>? params}) {
-    return const SshConsoleScreen();
+    final preVerified = params?['biometricallyVerified'] == true;
+    return SshConsoleScreen(biometricallyVerified: preVerified);
   }
 }

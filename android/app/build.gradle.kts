@@ -3,7 +3,7 @@
 
 import java.util.Properties
 import java.io.FileInputStream
-import com.android.build.gradle.internal.api.ApkVariantOutputImpl
+import com.android.build.api.variant.FilterConfiguration
 
 val keystoreProperties = Properties()
 val keystorePropertiesFile = rootProject.file("key.properties")
@@ -37,7 +37,7 @@ android {
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
         minSdk = flutter.minSdkVersion
-        targetSdk = 36
+        targetSdk = 37
         versionCode = flutter.versionCode
         versionName = flutter.versionName
         resourceConfigurations += listOf("en", "ru", "es", "b+pt+BR", "pt-rBR", "pt", "de", "id", "fr", "zh", "it", "ja", "uk")
@@ -135,6 +135,8 @@ kotlin {
 
 dependencies {
     implementation("androidx.core:core:1.13.1")
+    implementation("androidx.appcompat:appcompat:1.7.0")
+    testImplementation("junit:junit:4.13.2")
 }
 
 flutter {
@@ -142,12 +144,17 @@ flutter {
 }
 
 val abiCodes = mapOf("armeabi-v7a" to 1, "arm64-v8a" to 2, "x86_64" to 3)
-android.applicationVariants.configureEach {
-    val variant = this
-    variant.outputs.forEach { output ->
-        val abiVersionCode = abiCodes[output.filters.find { it.filterType == "ABI" }?.identifier]
-        if (abiVersionCode != null) {
-            (output as ApkVariantOutputImpl).versionCodeOverride = variant.versionCode * 10 + abiVersionCode
+androidComponents {
+    onVariants { variant ->
+        val baseVersionCode = android.defaultConfig.versionCode ?: flutter.versionCode
+        variant.outputs.forEach { output ->
+            val abiIdentifier = output.filters
+                .find { it.filterType == FilterConfiguration.FilterType.ABI }
+                ?.identifier
+            val abiVersionCode = abiCodes[abiIdentifier]
+            if (abiVersionCode != null) {
+                output.versionCode.set(baseVersionCode * 10 + abiVersionCode)
+            }
         }
     }
 }

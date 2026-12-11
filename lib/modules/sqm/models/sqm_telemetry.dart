@@ -132,6 +132,14 @@ class SqmQueueTelemetry {
   final String rawOutput;
   final DateTime timestamp;
 
+  /// Actual kernel device reporting shaping telemetry when traffic is redirected
+  /// via an IFB device (e.g. `ifb4wan` for ingress-only queues on `wan`).
+  final String? shapingDevice;
+
+  /// True when telemetry was collected from a companion ingress IFB device rather
+  /// than an egress root qdisc on [interfaceName].
+  final bool isIngressOnlyRedirect;
+
   const SqmQueueTelemetry({
     required this.interfaceName,
     required this.qdisc,
@@ -154,6 +162,8 @@ class SqmQueueTelemetry {
     this.tinStats = const [],
     this.rawOutput = '',
     required this.timestamp,
+    this.shapingDevice,
+    this.isIngressOnlyRedirect = false,
   });
 
   /// Drop rate percentage: droppedPackets / (sentPackets + droppedPackets) * 100.
@@ -187,11 +197,32 @@ class SqmQueueTelemetry {
         overlimits > previous.overlimits;
   }
 
-  /// Whether this queue discipline is CAKE.
-  bool get isCake => qdisc.toLowerCase() == 'cake';
+  /// Whether this queue discipline is CAKE (including multi-queue `cake_mq`).
+  bool get isCake {
+    final normalized = qdisc.toLowerCase();
+    return normalized == 'cake' || normalized == 'cake_mq';
+  }
 
   /// Whether this queue discipline is FQ-CoDel.
   bool get isFqCodel => qdisc.toLowerCase() == 'fq_codel';
+
+  /// Whether this telemetry describes an active Linux Traffic Control shaping qdisc,
+  /// excluding kernel unshaped defaults (`noqueue`, `pfifo_fast`, `mq`, bare `fq_codel 0:`).
+  bool get isKernelShapingQdisc {
+    final normalized = qdisc.toLowerCase();
+    if (!root) return false;
+    if (normalized == 'unknown' ||
+        normalized == 'none' ||
+        normalized == 'noqueue' ||
+        normalized == 'pfifo_fast' ||
+        normalized == 'mq') {
+      return false;
+    }
+    if (normalized == 'fq_codel' && handle == '0:') {
+      return false;
+    }
+    return true;
+  }
 
   /// Returns an empty placeholder telemetry instance for an interface.
   factory SqmQueueTelemetry.empty(String interfaceName) {
@@ -224,6 +255,8 @@ class SqmQueueTelemetry {
     List<CakeTinStats>? tinStats,
     String? rawOutput,
     DateTime? timestamp,
+    String? shapingDevice,
+    bool? isIngressOnlyRedirect,
   }) {
     return SqmQueueTelemetry(
       interfaceName: interfaceName ?? this.interfaceName,
@@ -247,6 +280,9 @@ class SqmQueueTelemetry {
       tinStats: tinStats ?? this.tinStats,
       rawOutput: rawOutput ?? this.rawOutput,
       timestamp: timestamp ?? this.timestamp,
+      shapingDevice: shapingDevice ?? this.shapingDevice,
+      isIngressOnlyRedirect:
+          isIngressOnlyRedirect ?? this.isIngressOnlyRedirect,
     );
   }
 
@@ -273,10 +309,12 @@ class SqmQueueTelemetry {
           dropOverlimit == other.dropOverlimit &&
           maxPacket == other.maxPacket &&
           newFlowCount == other.newFlowCount &&
+          shapingDevice == other.shapingDevice &&
+          isIngressOnlyRedirect == other.isIngressOnlyRedirect &&
           listEquals(tinStats, other.tinStats);
 
   @override
-  int get hashCode => Object.hash(
+  int get hashCode => Object.hashAll([
     interfaceName,
     qdisc,
     handle,
@@ -295,8 +333,50 @@ class SqmQueueTelemetry {
     dropOverlimit,
     maxPacket,
     newFlowCount,
+    shapingDevice,
+    isIngressOnlyRedirect,
     Object.hashAll(tinStats),
-  );
+  ]);
+}
+
+/// Structured diagnostic reason when a Linux `tc` probe fails.
+enum SqmTelemetryFailureReason {
+  none,
+  aclDenied,
+  commandNotFound,
+  interfaceNotFound,
+  transientError,
+}
+
+/// Result wrapper returned by detailed Linux `tc` telemetry probes.
+@immutable
+class SqmTelemetryFetchResult {
+  final SqmQueueTelemetry? telemetry;
+  final SqmTelemetryFailureReason failureReason;
+  final bool verifiedActiveByStateFile;
+  final String? diagnosticMessage;
+
+  const SqmTelemetryFetchResult({
+    this.telemetry,
+    this.failureReason = SqmTelemetryFailureReason.none,
+    this.verifiedActiveByStateFile = false,
+    this.diagnosticMessage,
+  });
+
+  bool get isCommandUnavailable =>
+      failureReason == SqmTelemetryFailureReason.aclDenied ||
+      failureReason == SqmTelemetryFailureReason.commandNotFound;
+}
+
+/// Per-queue effective operational status combining UCI config, runtime state,
+/// firewall flow offloading, and kernel Traffic Control verification.
+enum SqmQueueOperationalStatus {
+  disabled,
+  needsBandwidth,
+  flowOffloadingBypassed,
+  activeShaping,
+  kernelUnverified,
+  serviceStopped,
 }
 
 /// Precise operational classification of SQM state on the router.
@@ -362,9 +442,18 @@ class SqmState {
   bool get hasAnyFlowOffloading =>
       hasSoftwareFlowOffload || hasHardwareFlowOffload;
 
-  /// Returns the primary active queue (configured for primary WAN or the first available queue).
+  /// Returns the primary active queue (prioritizing enabled + configured WAN queue).
   SqmQueue? get primaryQueue {
     if (queues.isEmpty) return null;
+    if (primaryWanInterface != null) {
+      final activeWan = queues.where(
+        (q) =>
+            q.enabled && q.isConfigured && q.interface == primaryWanInterface,
+      );
+      if (activeWan.isNotEmpty) return activeWan.first;
+    }
+    final activeAny = queues.where((q) => q.enabled && q.isConfigured);
+    if (activeAny.isNotEmpty) return activeAny.first;
     if (primaryWanInterface != null) {
       final wanMatch = queues.where((q) => q.interface == primaryWanInterface);
       if (wanMatch.isNotEmpty) return wanMatch.first;
@@ -372,6 +461,40 @@ class SqmState {
     final enabledMatch = queues.where((q) => q.enabled);
     if (enabledMatch.isNotEmpty) return enabledMatch.first;
     return queues.first;
+  }
+
+  /// Derives the truthful operational state for a single configured [queue]
+  /// by cross-checking UCI enablement/bandwidth, firewall offloading, daemon state,
+  /// and live Linux `tc` telemetry.
+  SqmQueueOperationalStatus queueOperationalStatus(SqmQueue queue) {
+    if (!queue.enabled) {
+      return SqmQueueOperationalStatus.disabled;
+    }
+    if (!queue.isConfigured) {
+      return SqmQueueOperationalStatus.needsBandwidth;
+    }
+    if (hasAnyFlowOffloading) {
+      return SqmQueueOperationalStatus.flowOffloadingBypassed;
+    }
+
+    final telem = telemetryByInterface[queue.interface];
+    if (telem != null) {
+      final isShaping =
+          telem.isKernelShapingQdisc ||
+          (telem.isFqCodel && telem.root && isServiceRunning);
+      return isShaping
+          ? SqmQueueOperationalStatus.activeShaping
+          : SqmQueueOperationalStatus.serviceStopped;
+    }
+
+    if (operatingState == SqmOperatingState.tcCommandUnavailable ||
+        operatingState == SqmOperatingState.telemetryUnavailable) {
+      return SqmQueueOperationalStatus.kernelUnverified;
+    }
+    if (isServiceRunning && operatingState == SqmOperatingState.active) {
+      return SqmQueueOperationalStatus.activeShaping;
+    }
+    return SqmQueueOperationalStatus.serviceStopped;
   }
 
   /// Returns real-time telemetry for the primary active queue, if available.

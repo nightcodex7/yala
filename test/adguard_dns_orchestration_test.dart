@@ -207,7 +207,6 @@ class OrchestrationTestTrackingLuciApiService implements IApiService {
     required String object,
     required String method,
     Map<String, dynamic>? params,
-    BuildContext? context,
   }) async {
     callLog.add(
       OrchestrationTestCallRecord(
@@ -349,7 +348,6 @@ class OrchestrationTestTrackingLuciApiService implements IApiService {
     String sysauth,
     bool useHttps, {
     required String config,
-    BuildContext? context,
   }) async {
     uciRevertLog.add('uciRevert(config: $config)');
     return revertResult;

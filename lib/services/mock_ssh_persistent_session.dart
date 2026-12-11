@@ -3,11 +3,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import 'dart:async';
+import 'package:dartssh2/dartssh2.dart';
+import 'package:yet_another_luci_app/modules/ssh_console/models/ssh_profile_config.dart';
+import '../utils/ssh_key_validator.dart';
 import 'interfaces/ssh_persistent_session_interface.dart';
+import 'interfaces/ssh_service_interface.dart';
 
-class MockSshPersistentSession implements ISshPersistentSession {
+class MockSshPersistentSession
+    implements ISshConfigurablePersistentSession, ISshLivenessCheckableSession {
   final StreamController<String> _ctrl = StreamController<String>.broadcast();
   SshSessionStatus _status = SshSessionStatus.disconnected;
+  int lastPort = 22;
+  SshAuthMethod lastAuthMethod = SshAuthMethod.password;
 
   @override
   Stream<String> get outputStream => _ctrl.stream;
@@ -26,8 +33,103 @@ class MockSshPersistentSession implements ISshPersistentSession {
     int port = 22,
     Duration connectTimeout = const Duration(seconds: 15),
   }) async {
+    lastPort = port;
+    lastAuthMethod = SshAuthMethod.password;
     _status = SshSessionStatus.connected;
     _ctrl.add('[Mock SSH session — Reviewer Mode]\r\n');
+    _ctrl.add(
+      'BusyBox v1.36.1 (2023-11-01 12:00:00 UTC) built-in shell (ash)\r\n',
+    );
+    _ctrl.add('root@OpenWrt:~# ');
+    return const SshConnectResult(status: SshSessionStatus.connected);
+  }
+
+  @override
+  Future<SshConnectResult> connectWithConfig({
+    required String host,
+    required String username,
+    required String password,
+    int port = 22,
+    Duration connectTimeout = const Duration(seconds: 15),
+    SshAuthOptions authOptions = const SshAuthOptions.password(),
+    bool Function()? isCancelled,
+  }) async {
+    if (isCancelled?.call() ?? false) {
+      _status = SshSessionStatus.disconnected;
+      return const SshConnectResult(status: SshSessionStatus.disconnected);
+    }
+
+    // Preserve subclass connect() overrides (e.g. test spies) for default password auth.
+    if (authOptions.authMethod == SshAuthMethod.password) {
+      return connect(
+        host: host,
+        username: username,
+        password: password,
+        port: port,
+        connectTimeout: connectTimeout,
+      );
+    }
+
+    lastPort = port;
+    lastAuthMethod = authOptions.authMethod;
+
+    if (authOptions.authMethod == SshAuthMethod.publicKey ||
+        authOptions.authMethod == SshAuthMethod.publicKeyWithPasswordFallback) {
+      final pem = authOptions.privateKeyPem?.trim() ?? '';
+      if (pem.isEmpty) {
+        _status = SshSessionStatus.authFailed;
+        return const SshConnectResult(
+          status: SshSessionStatus.authFailed,
+          errorType: SshTransportErrorType.authenticationFailed,
+          errorMessage: 'No SSH private key configured for this profile.',
+        );
+      }
+      final inspected = await SshKeyValidator.inspectPemAsync(
+        pem,
+        passphrase: authOptions.keyPassphrase,
+      );
+      if (!inspected.isValid) {
+        _status = SshSessionStatus.authFailed;
+        return SshConnectResult(
+          status: SshSessionStatus.authFailed,
+          errorType: SshTransportErrorType.authenticationFailed,
+          errorMessage: inspected.errorMessage,
+        );
+      }
+    } else if (authOptions.authMethod == SshAuthMethod.keyboardInteractive) {
+      if (!authOptions.isForegroundInteractive ||
+          authOptions.onKeyboardInteractive == null) {
+        _status = SshSessionStatus.authFailed;
+        return const SshConnectResult(
+          status: SshSessionStatus.authFailed,
+          errorType: SshTransportErrorType.interactiveInputRequired,
+          errorMessage: 'Keyboard-interactive prompt unavailable.',
+        );
+      }
+      final answers = await authOptions.onKeyboardInteractive!(
+        SSHUserInfoRequest(
+          'Mock Challenge',
+          'Enter simulated verification code:',
+          [SSHUserInfoPrompt('Verification code: ', false)],
+        ),
+      );
+      if (answers == null || answers.length != 1) {
+        _status = SshSessionStatus.authFailed;
+        return const SshConnectResult(
+          status: SshSessionStatus.authFailed,
+          errorType: SshTransportErrorType.authenticationFailed,
+          errorMessage: 'Keyboard-interactive challenge cancelled.',
+        );
+      }
+    }
+
+    if (isCancelled?.call() ?? false) {
+      _status = SshSessionStatus.disconnected;
+      return const SshConnectResult(status: SshSessionStatus.disconnected);
+    }
+
+    _status = SshSessionStatus.connected;
+    _ctrl.add('[Mock SSH session — Reviewer Mode (port $port)]\r\n');
     _ctrl.add(
       'BusyBox v1.36.1 (2023-11-01 12:00:00 UTC) built-in shell (ash)\r\n',
     );
@@ -103,6 +205,9 @@ class MockSshPersistentSession implements ISshPersistentSession {
 
   @override
   void resizeTerminal(int width, int height) {}
+
+  @override
+  Future<bool> checkConnectionAlive() async => isConnected;
 
   @override
   Future<void> disconnect() async {

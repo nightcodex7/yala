@@ -84,14 +84,19 @@ void main() {
       },
     );
 
-    test('AppThemePalette contains strictly YALA Amber and Material You', () {
-      expect(AppThemePalette.values, [
-        AppThemePalette.amber,
-        AppThemePalette.dynamicTheme,
-      ]);
-      expect(AppThemePalette.amber.label, 'YALA Amber');
-      expect(AppThemePalette.dynamicTheme.label, 'Material You');
-    });
+    test(
+      'AppThemePalette contains YALA Amber, Material You, and LuCI Bootstrap',
+      () {
+        expect(AppThemePalette.values, [
+          AppThemePalette.amber,
+          AppThemePalette.dynamicTheme,
+          AppThemePalette.openWrtMainline,
+        ]);
+        expect(AppThemePalette.amber.label, 'YALA Amber');
+        expect(AppThemePalette.dynamicTheme.label, 'Material You');
+        expect(AppThemePalette.openWrtMainline.label, 'LuCI Bootstrap');
+      },
+    );
 
     test(
       'buildLightTheme with dynamicColorScheme applies Material You palette',
@@ -237,15 +242,20 @@ void main() {
   });
 
   group('SettingsScreen Theme Palette Widget Tests', () {
-    setUp(() {
+    setUp(() async {
       FlutterSecureStorage.setMockInitialValues({});
       SharedPreferences.setMockInitialValues({});
+      AppState.instance.sessionControllerForTesting
+          ?.resetAppearanceForTesting();
+      await AppState.preHydrate();
+      await AppState.instance.initializationFuture;
     });
 
     testWidgets(
-      'Renders strictly YALA Amber and Material You and responds to selection',
+      'Settings groups theme controls under Appearance above Language and Appearance screen selects all 3 palettes',
       (tester) async {
         final appState = AppState.instance;
+        await appState.setThemePalette(AppThemePalette.amber);
 
         await tester.pumpWidget(
           ProviderScope(
@@ -256,26 +266,46 @@ void main() {
 
         await tester.pumpAndSettle();
 
-        // Verify only 2 palettes are rendered
-        expect(find.text('YALA Amber'), findsWidgets);
+        // Settings renders single Appearance entry + summary directly above Language
+        final appearanceTile = find.byKey(
+          const ValueKey('settings_appearance_tile'),
+        );
+        expect(appearanceTile, findsOneWidget);
+        expect(find.text('System · YALA Amber'), findsOneWidget);
+        expect(find.text('Language'), findsOneWidget);
+        expect(
+          tester.getTopLeft(appearanceTile).dy,
+          lessThan(tester.getTopLeft(find.text('Language')).dy),
+        );
+
+        // Open More -> Settings -> Appearance destination
+        await tester.tap(appearanceTile);
+        await tester.pumpAndSettle();
+
+        expect(find.text('YALA Amber'), findsOneWidget);
         expect(find.text('Material You'), findsOneWidget);
+        expect(find.text('LuCI Bootstrap'), findsOneWidget);
+        expect(find.text('Blue accents and neutral surfaces.'), findsOneWidget);
 
         // Verify removed palettes are NOT present
         expect(find.text('Nordic Emerald'), findsNothing);
         expect(find.text('Ocean Teal'), findsNothing);
         expect(find.text('Deep Indigo'), findsNothing);
 
-        // Initially palette is amber
-        expect(appState.themePalette, AppThemePalette.amber);
-
-        // Tap on 'Material You'
+        // Select Material You
         await tester.tap(find.text('Material You'));
         await tester.pumpAndSettle();
         expect(appState.themePalette, AppThemePalette.dynamicTheme);
         expect(appState.useDynamicTheme, isTrue);
 
-        // Tap on 'YALA Amber'
-        await tester.tap(find.text('YALA Amber').last);
+        // Select LuCI Bootstrap
+        await tester.tap(find.text('LuCI Bootstrap'));
+        await tester.pumpAndSettle();
+        expect(appState.themePalette, AppThemePalette.openWrtMainline);
+        expect(appState.useDynamicTheme, isFalse);
+
+        // Restore YALA Amber
+        await tester.tap(find.text('YALA Amber'));
         await tester.pumpAndSettle();
         expect(appState.themePalette, AppThemePalette.amber);
         expect(appState.useDynamicTheme, isFalse);

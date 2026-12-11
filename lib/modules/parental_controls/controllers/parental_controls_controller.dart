@@ -296,11 +296,16 @@ class ParentalControlsController {
     try {
       // Run self-device guard against ALL MAC addresses assigned to profile
       if (context != null) {
+        final routerId = appState.selectedRouter?.id;
         for (final mac in profile.macAddresses) {
+          final matchedClient = appState.findClientByMac(mac);
           final safe = await SelfDeviceGuard.checkSelfActionGuardrail(
             context,
             actionName: 'Pause Internet for ${profile.name}',
             targetMac: mac,
+            targetIp: matchedClient?.ipAddress,
+            targetHostname: matchedClient?.displayName,
+            routerId: routerId,
           );
           if (!safe) {
             return const ParentalActionResult(

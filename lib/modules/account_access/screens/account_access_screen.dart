@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:yet_another_luci_app/design/luci_design_system.dart';
 import 'package:yet_another_luci_app/l10n/app_localizations.dart';
 import 'package:yet_another_luci_app/widgets/luci_app_bar.dart';
+import 'package:yet_another_luci_app/widgets/luci_refresh_components.dart';
 import '../controllers/account_access_controller.dart';
 import '../models/account_access_models.dart';
 import '../utils/account_access_l10n.dart';
@@ -52,7 +53,7 @@ class AccountAccessScreen extends ConsumerWidget {
       body: SafeArea(
         child: state.isLoading && state.snapshot == null
             ? _buildInitialLoadingView(context, theme)
-            : RefreshIndicator(
+            : LuciPullToRefresh(
                 onRefresh: () => controller.refresh(),
                 child: SingleChildScrollView(
                   physics: const AlwaysScrollableScrollPhysics(),

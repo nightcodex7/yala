@@ -3,23 +3,121 @@
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:google_fonts/google_fonts.dart';
 import 'package:yet_another_luci_app/design/luci_design_system.dart';
 import 'package:yet_another_luci_app/l10n/app_localizations.dart';
 import 'package:yet_another_luci_app/services/api_service.dart';
+import 'package:yet_another_luci_app/services/local_network_permission_service.dart';
 import 'package:yet_another_luci_app/state/app_state.dart';
 import 'package:yet_another_luci_app/widgets/luci_toast.dart';
+
+/// Shared scrollable + copyable shell command box displayed in RPC setup dialogs.
+class RpcManualCommandBox extends StatelessWidget {
+  final String? command;
+  final String title;
+  final double maxHeight;
+
+  const RpcManualCommandBox({
+    super.key,
+    this.command,
+    this.title = 'Manual SSH Command',
+    this.maxHeight = 160,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    final theme = Theme.of(context);
+    final resolvedCommand =
+        command ?? ApiService.getPermissionsFixScript().trim();
+
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.5),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(
+          color: theme.colorScheme.outlineVariant.withValues(alpha: 0.4),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(
+                Icons.terminal_rounded,
+                size: 16,
+                color: theme.colorScheme.primary,
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  title,
+                  style: theme.textTheme.labelMedium?.copyWith(
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: maxHeight),
+            child: SingleChildScrollView(
+              child: SelectableText(
+                resolvedCommand,
+                style: LuciTypography.monoStyle(
+                  fontSize: 11,
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 6),
+          Align(
+            alignment: Alignment.centerRight,
+            child: TextButton.icon(
+              onPressed: () {
+                Clipboard.setData(ClipboardData(text: resolvedCommand));
+                context.showToastSuccess(
+                  l10n?.rpcToastCommandCopied ?? 'Command Copied',
+                  subtitle:
+                      l10n?.rpcToastCommandCopiedSub ??
+                      'Paste into router SSH terminal',
+                );
+              },
+              icon: const Icon(Icons.copy_rounded, size: 14),
+              label: Text(
+                l10n?.addRpcHandlerCopyCommand ?? 'Copy Command',
+                style: const TextStyle(fontSize: 12),
+              ),
+              style: TextButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                minimumSize: Size.zero,
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
 
 /// Standard dialog displayed when a user attempts to view, configure, or repair
 /// router RPC packages or execution permissions.
 class RpcPermissionsDialog extends StatelessWidget {
   final String actionName;
   final String? customMessage;
+  final bool runtimePermissionDenied;
+  final VoidCallback? onRepaired;
 
   const RpcPermissionsDialog({
     super.key,
     required this.actionName,
     this.customMessage,
+    this.runtimePermissionDenied = false,
+    this.onRepaired,
   });
 
   /// Static helper to display the [RpcPermissionsDialog].
@@ -27,14 +125,93 @@ class RpcPermissionsDialog extends StatelessWidget {
     BuildContext context, {
     required String actionName,
     String? customMessage,
+    bool runtimePermissionDenied = false,
+    VoidCallback? onRepaired,
   }) {
     return showDialog<void>(
       context: context,
       builder: (ctx) => RpcPermissionsDialog(
         actionName: actionName,
         customMessage: customMessage,
+        runtimePermissionDenied: runtimePermissionDenied,
+        onRepaired: onRepaired,
       ),
     );
+  }
+
+  Future<void> _runRepairAction(
+    BuildContext context, {
+    required bool isVerifyMode,
+  }) async {
+    final l10n = AppLocalizations.of(context);
+    final appState = AppState.instance;
+    final parentContext = Navigator.of(context).context;
+    Navigator.of(context).pop();
+
+    final actionKey = isVerifyMode ? 'rpc_repair_dialog' : 'rpc_autofix_dialog';
+    LuciToastManager.safeShowLoading(
+      parentContext,
+      isVerifyMode
+          ? (l10n?.rpcToastRechecking ?? 'Re-checking router...')
+          : (l10n?.rpcToastFixingPermissions ?? 'Fixing permissions...'),
+      subtitle: isVerifyMode
+          ? (l10n?.rpcToastVerifying ??
+                'Verifying RPC modules and permissions...')
+          : (l10n?.rpcToastInstallingAcls ??
+                'Installing RPC packages & updating ACLs...'),
+      actionKey: actionKey,
+      timeout: const Duration(seconds: 120),
+    );
+
+    final repairResult = await appState.autoFixPermissionsDetailed(
+      context: parentContext.mounted ? parentContext : null,
+      forceRepair: true,
+    );
+
+    if (repairResult.success) {
+      onRepaired?.call();
+      LuciToastManager.safeShowSuccess(
+        null,
+        isVerifyMode
+            ? (l10n?.rpcToastPermissionsVerified ?? 'Permissions Verified')
+            : (l10n?.rpcToastAutoFixApplied ?? 'Permissions Fixed'),
+        subtitle: isVerifyMode
+            ? (l10n?.rpcToastPermissionsActive ??
+                  'RPC modules and permissions are active.')
+            : (l10n?.rpcToastRpcModulesActive ??
+                  'RPC packages and permissions granted successfully!'),
+        actionKey: actionKey,
+      );
+    } else {
+      final fallbackSub = isVerifyMode
+          ? (l10n?.rpcToastCheckSshTerminal ??
+                'Please check your router SSH terminal.')
+          : (l10n?.rpcToastAutoFixFailedSub ??
+                'Please run the manual SSH command above.');
+      final detailSub =
+          (repairResult.diagnosticMessage != null &&
+              repairResult.diagnosticMessage!.trim().isNotEmpty)
+          ? repairResult.diagnosticMessage!
+          : fallbackSub;
+
+      final canOpenOsSettings =
+          repairResult.failureReason ==
+              RpcRepairFailureReason.localNetworkPermissionBlocked ||
+          repairResult.failureReason == RpcRepairFailureReason.sshUnreachable;
+
+      LuciToastManager.safeShowError(
+        null,
+        isVerifyMode
+            ? (l10n?.rpcToastVerificationIncomplete ??
+                  'Verification Incomplete')
+            : (l10n?.rpcToastAutoFixFailed ?? 'Permission Fix Failed'),
+        subtitle: detailSub,
+        actionKey: actionKey,
+        onRetry: canOpenOsSettings
+            ? () => LocalNetworkPermissionService.openAppSettings()
+            : null,
+      );
+    }
   }
 
   @override
@@ -43,7 +220,8 @@ class RpcPermissionsDialog extends StatelessWidget {
     final theme = Theme.of(context);
     final appState = AppState.instance;
     final caps = appState.capabilities;
-    final isComplete = caps?.isRpcComplete == true;
+    final isComplete =
+        !runtimePermissionDenied && (caps?.isRpcVerified == true);
 
     final remediationCommand = ApiService.getPermissionsFixScript().trim();
 
@@ -103,8 +281,8 @@ class RpcPermissionsDialog extends StatelessWidget {
             _buildStatusItem(
               context,
               title: l10n?.rpcStatusLuciRpc ?? 'LuCI RPC Modules',
-              subtitle: 'rpcd-mod-luci, luci-mod-rpc, iwinfo',
-              isOk: caps?.hasLuciRpc ?? false,
+              subtitle: 'rpcd-mod-luci, rpcd-mod-iwinfo',
+              isOk: caps?.hasLuciRpc == true && caps?.isProbeVerified == true,
             ),
             const SizedBox(height: 8),
             _buildStatusItem(
@@ -114,7 +292,11 @@ class RpcPermissionsDialog extends StatelessWidget {
               subtitle:
                   l10n?.rpcStatusBackendExecSub ??
                   'ubus session access to file.exec',
-              isOk: caps?.hasFileExec ?? false,
+              isOk:
+                  !runtimePermissionDenied &&
+                  caps?.isProbeVerified == true &&
+                  caps?.hasFileExec == true &&
+                  caps?.hasShellExec == true,
             ),
             const SizedBox(height: 8),
             _buildStatusItem(
@@ -123,90 +305,17 @@ class RpcPermissionsDialog extends StatelessWidget {
               subtitle:
                   l10n?.rpcStatusUciAccessSub ??
                   'ubus session read/write access to uci',
-              isOk: caps?.hasUciWriteAccess ?? false,
+              isOk:
+                  caps?.isProbeVerified == true &&
+                  caps?.hasUciWriteAccess == true,
             ),
             const SizedBox(height: 14),
-            Container(
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: theme.colorScheme.surfaceContainerHighest.withValues(
-                  alpha: 0.5,
-                ),
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(
-                  color: theme.colorScheme.outlineVariant.withValues(
-                    alpha: 0.4,
-                  ),
-                ),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Icon(
-                        Icons.terminal_rounded,
-                        size: 16,
-                        color: theme.colorScheme.primary,
-                      ),
-                      const SizedBox(width: 6),
-                      Text(
-                        isComplete
-                            ? (l10n?.rpcManualSetupScript ??
-                                  'Manual Setup / Verification Script')
-                            : (l10n?.rpcManualSshCommand ??
-                                  'Manual SSH Command'),
-                        style: theme.textTheme.labelMedium?.copyWith(
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 6),
-                  ConstrainedBox(
-                    constraints: const BoxConstraints(maxHeight: 160),
-                    child: SingleChildScrollView(
-                      child: SelectableText(
-                        remediationCommand,
-                        style: GoogleFonts.geistMono(
-                          fontSize: 11,
-                          color: theme.colorScheme.onSurfaceVariant,
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 6),
-                  Align(
-                    alignment: Alignment.centerRight,
-                    child: TextButton.icon(
-                      onPressed: () {
-                        Clipboard.setData(
-                          ClipboardData(text: remediationCommand),
-                        );
-                        context.showToastSuccess(
-                          l10n?.rpcToastCommandCopied ?? 'Command Copied',
-                          subtitle:
-                              l10n?.rpcToastCommandCopiedSub ??
-                              'Paste into router SSH terminal',
-                        );
-                      },
-                      icon: const Icon(Icons.copy_rounded, size: 14),
-                      label: Text(
-                        l10n?.addRpcHandlerCopyCommand ?? 'Copy Command',
-                        style: const TextStyle(fontSize: 12),
-                      ),
-                      style: TextButton.styleFrom(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 8,
-                          vertical: 4,
-                        ),
-                        minimumSize: Size.zero,
-                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
+            RpcManualCommandBox(
+              command: remediationCommand,
+              title: isComplete
+                  ? (l10n?.rpcManualSetupScript ??
+                        'Manual Setup / Verification Script')
+                  : (l10n?.rpcManualSshCommand ?? 'Manual SSH Command'),
             ),
           ],
         ),
@@ -222,84 +331,13 @@ class RpcPermissionsDialog extends StatelessWidget {
         ),
         if (isComplete)
           OutlinedButton.icon(
-            onPressed: () async {
-              final parentContext = Navigator.of(context).context;
-              Navigator.of(context).pop();
-              const actionKey = 'rpc_repair_dialog';
-              LuciToastManager.safeShowLoading(
-                parentContext,
-                l10n?.rpcToastRechecking ?? 'Re-checking router...',
-                subtitle:
-                    l10n?.rpcToastVerifying ??
-                    'Verifying RPC modules and permissions...',
-                actionKey: actionKey,
-                timeout: const Duration(seconds: 90),
-              );
-              final success = await appState.autoFixPermissions(
-                context: parentContext.mounted ? parentContext : null,
-              );
-              if (success) {
-                LuciToastManager.safeShowSuccess(
-                  null,
-                  l10n?.rpcToastPermissionsVerified ?? 'Permissions Verified',
-                  subtitle:
-                      l10n?.rpcToastPermissionsActive ??
-                      'RPC modules and permissions are active.',
-                  actionKey: actionKey,
-                );
-              } else {
-                LuciToastManager.safeShowError(
-                  null,
-                  l10n?.rpcToastVerificationIncomplete ??
-                      'Verification Incomplete',
-                  subtitle:
-                      l10n?.rpcToastCheckSshTerminal ??
-                      'Please check your router SSH terminal.',
-                  actionKey: actionKey,
-                );
-              }
-            },
+            onPressed: () => _runRepairAction(context, isVerifyMode: true),
             icon: const Icon(Icons.refresh_rounded, size: 16),
             label: Text(l10n?.rpcBtnReverifyRepair ?? 'Re-verify / Repair'),
           )
         else
           FilledButton.icon(
-            onPressed: () async {
-              final parentContext = Navigator.of(context).context;
-              Navigator.of(context).pop();
-              const actionKey = 'rpc_autofix_dialog';
-              LuciToastManager.safeShowLoading(
-                parentContext,
-                l10n?.rpcToastFixingPermissions ?? 'Fixing permissions...',
-                subtitle:
-                    l10n?.rpcToastInstallingAcls ??
-                    'Installing RPC packages & updating ACLs...',
-                actionKey: actionKey,
-                timeout: const Duration(seconds: 90),
-              );
-              final success = await appState.autoFixPermissions(
-                context: parentContext.mounted ? parentContext : null,
-              );
-              if (success) {
-                LuciToastManager.safeShowSuccess(
-                  null,
-                  l10n?.rpcToastAutoFixApplied ?? 'Permissions Fixed',
-                  subtitle:
-                      l10n?.rpcToastRpcModulesActive ??
-                      'RPC packages and permissions granted successfully!',
-                  actionKey: actionKey,
-                );
-              } else {
-                LuciToastManager.safeShowError(
-                  null,
-                  l10n?.rpcToastAutoFixFailed ?? 'Permission Fix Failed',
-                  subtitle:
-                      l10n?.rpcToastAutoFixFailedSub ??
-                      'Please run the manual SSH command above.',
-                  actionKey: actionKey,
-                );
-              }
-            },
+            onPressed: () => _runRepairAction(context, isVerifyMode: false),
             icon: const Icon(Icons.build_circle_outlined, size: 16),
             label: Text(l10n?.btnFixAutomatically ?? 'Fix Automatically'),
           ),

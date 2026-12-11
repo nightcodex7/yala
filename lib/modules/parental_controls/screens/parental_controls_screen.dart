@@ -9,6 +9,7 @@ import 'package:yet_another_luci_app/l10n/app_localizations.dart';
 import 'package:yet_another_luci_app/design/luci_design_system.dart';
 import 'package:yet_another_luci_app/main.dart';
 import 'package:yet_another_luci_app/widgets/luci_toast.dart';
+import 'package:yet_another_luci_app/widgets/luci_refresh_components.dart';
 import 'package:yet_another_luci_app/utils/os_platform_integration.dart';
 import '../models/parental_profile.dart';
 import '../controllers/parental_controls_controller.dart';
@@ -352,8 +353,7 @@ class _ParentalControlsScreenState extends ConsumerState<ParentalControlsScreen>
               color: Colors.blue,
               message:
                   l10n?.parentalNoFileExecDesc ??
-                  'File execution unavailable. Time schedules require '
-                      'the file.exec ubus method (available when luci-mod-rpc is installed).',
+                  'File execution unavailable. Time schedules require rpcd file.exec permissions (/bin/sh ACL).',
             ),
           if (isReviewerMode)
             _CapabilityBanner(
@@ -368,13 +368,11 @@ class _ParentalControlsScreenState extends ConsumerState<ParentalControlsScreen>
           Expanded(
             child: _isLoading
                 ? const Center(child: CircularProgressIndicator())
-                : RefreshIndicator(
+                : LuciPullToRefresh(
                     onRefresh: _refreshProfiles,
                     child: profiles.isEmpty
-                        ? SingleChildScrollView(
-                            physics: const AlwaysScrollableScrollPhysics(),
-                            child: SizedBox(
-                              height: 400,
+                        ? LuciScrollableFill(
+                            child: Center(
                               child: _EmptyState(onAdd: _openAddProfile),
                             ),
                           )

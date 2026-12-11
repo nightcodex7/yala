@@ -3,10 +3,32 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:yet_another_luci_app/services/api_service.dart';
 import 'package:yet_another_luci_app/utils/http_client_manager.dart';
 import 'package:yet_another_luci_app/utils/sha256.dart';
+
+class _FakeX509Certificate extends Fake implements X509Certificate {
+  _FakeX509Certificate(this._der);
+  final Uint8List _der;
+
+  @override
+  Uint8List get der => _der;
+
+  @override
+  String get subject => 'CN=router.example.com';
+
+  @override
+  String get issuer => 'CN=router.example.com';
+
+  @override
+  DateTime get startValidity => DateTime(2025, 1, 1);
+
+  @override
+  DateTime get endValidity => DateTime(2030, 1, 1);
+}
 
 void main() {
   group('Security & Correctness Hardening Regression Suite', () {
@@ -284,6 +306,175 @@ void main() {
         expect(api.execSucceeded({'rc': 0}), isTrue);
         expect(api.execSucceeded({'rc': 1}), isFalse);
       });
+    });
+
+    group('5. HttpClientManager Init, Persisted Eviction, & ULA/CGNAT', () {
+      final manager = HttpClientManager();
+
+      tearDown(() async {
+        await manager.resetForTesting(clearStorageHooks: true);
+      });
+
+      test(
+        'isLocalOrPrivateHost recognizes 100.64.0.0/10 CGNAT, random IPv6 ULA, IPv4-mapped IPv6, and .home.arpa',
+        () {
+          // Tailscale / CGNAT RFC 6598 (100.64.0.0/10)
+          expect(HttpClientManager.isLocalOrPrivateHost('100.64.0.1'), isTrue);
+          expect(
+            HttpClientManager.isLocalOrPrivateHost('100.100.100.100'),
+            isTrue,
+          );
+          expect(
+            HttpClientManager.isLocalOrPrivateHost('100.127.255.254'),
+            isTrue,
+          );
+          expect(
+            HttpClientManager.isLocalOrPrivateHost('100.63.255.255'),
+            isFalse,
+          );
+          expect(
+            HttpClientManager.isLocalOrPrivateHost('100.128.0.1'),
+            isFalse,
+          );
+
+          // RFC 4193 random IPv6 ULA (fc00::/7)
+          expect(HttpClientManager.isLocalOrPrivateHost('fc00::1'), isTrue);
+          expect(
+            HttpClientManager.isLocalOrPrivateHost('[fd8c:a1b2:c3d4::1]'),
+            isTrue,
+          );
+          expect(
+            HttpClientManager.isLocalOrPrivateHost('fe80::1%wlan0'),
+            isTrue,
+          );
+          expect(
+            HttpClientManager.isLocalOrPrivateHost('::ffff:192.168.1.1'),
+            isTrue,
+          );
+          expect(
+            HttpClientManager.isLocalOrPrivateHost('::ffff:8.8.8.8'),
+            isFalse,
+          );
+
+          // Local mDNS / RFC 8375 domains
+          expect(
+            HttpClientManager.isLocalOrPrivateHost('openwrt.home.arpa'),
+            isTrue,
+          );
+          expect(
+            HttpClientManager.isLocalOrPrivateHost('router.internal'),
+            isTrue,
+          );
+          expect(
+            HttpClientManager.isLocalOrPrivateHost('router.example.com'),
+            isFalse,
+          );
+        },
+      );
+
+      test(
+        'ensureInitialized loads persisted fingerprints before TLS evaluation and persists mismatch eviction',
+        () async {
+          final originalCert = _FakeX509Certificate(
+            Uint8List.fromList([1, 2, 3, 4]),
+          );
+          final rotatedCert = _FakeX509Certificate(
+            Uint8List.fromList([5, 6, 7, 8]),
+          );
+          final originalFp = Sha256.hex(originalCert.der);
+
+          String? storedJson = jsonEncode({
+            'router.example.com:8443': originalFp,
+          });
+          var writeCount = 0;
+
+          await manager.resetForTesting(clearStorageHooks: true);
+          manager.secureReadOverrideForTesting = () async => storedJson;
+          manager.secureWriteOverrideForTesting = (val) async {
+            writeCount++;
+            storedJson = val;
+          };
+
+          await manager.ensureInitialized();
+
+          // Stored cert for public host is immediately accepted after init
+          expect(
+            manager.evaluateCertificate(
+              targetHost: 'router.example.com:8443',
+              cert: originalCert,
+              certHost: 'router.example.com',
+              port: 8443,
+            ),
+            isTrue,
+          );
+
+          // Mismatched cert is rejected, marked pending, evicted in memory AND persisted
+          expect(
+            manager.evaluateCertificate(
+              targetHost: 'router.example.com:8443',
+              cert: rotatedCert,
+              certHost: 'router.example.com',
+              port: 8443,
+            ),
+            isFalse,
+          );
+          expect(
+            manager.hasPendingUntrustedCertificate('router.example.com:8443'),
+            isTrue,
+          );
+          expect(
+            manager.acceptedCertFingerprintsForTesting.containsKey(
+              'router.example.com:8443',
+            ),
+            isFalse,
+          );
+
+          // Wait for queued unawaited persistence write to flush
+          await Future<void>.delayed(Duration.zero);
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+          expect(writeCount, greaterThanOrEqualTo(1));
+          expect(
+            jsonDecode(storedJson!) as Map,
+            isNot(contains('router.example.com:8443')),
+          );
+
+          // Simulate app restart reloading from persisted storage: stale fingerprint stays gone
+          await manager.resetForTesting(reloadFromStorage: true);
+          expect(
+            manager.evaluateCertificate(
+              targetHost: 'router.example.com:8443',
+              cert: originalCert,
+              certHost: 'router.example.com',
+              port: 8443,
+            ),
+            isFalse,
+          );
+        },
+      );
+
+      test(
+        'clearCertificatesForHost normalizes IPv6 hosts without evicting similar prefixes',
+        () async {
+          await manager.resetForTesting(clearStorageHooks: true);
+          manager.secureReadOverrideForTesting = () async => jsonEncode({
+            '[fd8c::1]:443': 'fp1',
+            '[fd8c::10]:443': 'fp10',
+            '[fd8c::1:100]:443': 'fp100',
+          });
+          manager.secureWriteOverrideForTesting = (_) async {};
+          await manager.ensureInitialized();
+
+          await manager.clearCertificatesForHost('[fd8c::1]');
+          expect(
+            manager.acceptedCertFingerprintsForTesting.keys,
+            isNot(contains('[fd8c::1]:443')),
+          );
+          expect(
+            manager.acceptedCertFingerprintsForTesting.keys,
+            containsAll(['[fd8c::10]:443', '[fd8c::1:100]:443']),
+          );
+        },
+      );
     });
   });
 }

@@ -82,7 +82,6 @@ void main() {
                         subtitle: 'Test Subtitle',
                         type: LuciToastType.info,
                         duration: const Duration(seconds: 2),
-                        useNativeOs: false,
                       );
                     },
                     child: const Text('Show Toast'),
@@ -117,11 +116,7 @@ void main() {
                 builder: (context) {
                   return ElevatedButton(
                     onPressed: () {
-                      LuciToastManager.show(
-                        context,
-                        title: 'Top Toast',
-                        useNativeOs: false,
-                      );
+                      LuciToastManager.show(context, title: 'Top Toast');
                     },
                     child: const Text('Show Toast'),
                   );
@@ -158,7 +153,6 @@ void main() {
                       context,
                       title: 'Dismissible Toast',
                       duration: const Duration(seconds: 10),
-                      useNativeOs: false,
                     );
                   },
                   child: const Text('Show Toast'),
@@ -198,7 +192,6 @@ void main() {
                       context,
                       title: 'Swipeable Toast',
                       duration: const Duration(seconds: 10),
-                      useNativeOs: false,
                     );
                   },
                   child: const Text('Show Toast'),
@@ -236,7 +229,6 @@ void main() {
                         'Import Error',
                         subtitle:
                             'FileSystemException: Cannot open file #0 /path/to.dart:42',
-                        useNativeOs: false,
                       );
                     },
                     child: const Text('Show Error Toast'),
@@ -260,6 +252,122 @@ void main() {
         );
         // Ensures network error string was NOT shown for file error
         expect(find.textContaining('network connection'), findsNothing);
+      },
+    );
+  });
+
+  group('LuciToast Safe Unmounted & Keyed Resolution Tests', () {
+    tearDown(() {
+      LuciToastManager.dismissAll();
+    });
+
+    testWidgets(
+      'dismissAllLoading + safeShowSuccess(null) cleans up loading toast when caller unmounts without navigatorKey',
+      (WidgetTester tester) async {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Builder(
+                builder: (context) => ElevatedButton(
+                  onPressed: () {
+                    LuciToastManager.safeShowLoading(
+                      context,
+                      'Applying changes...',
+                      actionKey: 'unmount_no_nav',
+                      timeout: const Duration(seconds: 120),
+                    );
+                  },
+                  child: const Text('Start Action'),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('Start Action'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(find.text('Applying changes...'), findsOneWidget);
+
+        // Replace tree so the captured caller context is unmounted and no navigatorKey matches.
+        await tester.pumpWidget(const MaterialApp(home: Scaffold()));
+        await tester.pump();
+
+        LuciToastManager.dismissAllLoading();
+        LuciToastManager.safeShowSuccess(
+          null,
+          'Changes applied',
+          actionKey: 'unmount_no_nav',
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+
+        expect(find.text('Applying changes...'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'safeShowSuccess(null) resolves active loading toast on root navigatorKey after pushed screen pops',
+      (WidgetTester tester) async {
+        final navKey = LuciToastManager.navigatorKey;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            navigatorKey: navKey,
+            home: Scaffold(
+              body: Builder(
+                builder: (homeContext) => ElevatedButton(
+                  onPressed: () {
+                    Navigator.of(homeContext).push(
+                      MaterialPageRoute<void>(
+                        builder: (childCtx) => Scaffold(
+                          body: ElevatedButton(
+                            onPressed: () {
+                              LuciToastManager.safeShowLoading(
+                                childCtx,
+                                'Installing package...',
+                                actionKey: 'pkg_pop',
+                                timeout: const Duration(seconds: 120),
+                              );
+                            },
+                            child: const Text('Trigger Install'),
+                          ),
+                        ),
+                      ),
+                    );
+                  },
+                  child: const Text('Open Child'),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('Open Child'));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('Trigger Install'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(find.text('Installing package...'), findsOneWidget);
+
+        // User navigates back before install finishes.
+        navKey.currentState!.pop();
+        await tester.pumpAndSettle();
+
+        LuciToastManager.safeShowSuccess(
+          null,
+          'Package installed',
+          actionKey: 'pkg_pop',
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 150));
+
+        expect(find.text('Installing package...'), findsNothing);
+        expect(find.text('Package installed'), findsOneWidget);
+
+        // Drain 3-second auto-dismiss timer cleanly.
+        await tester.pump(const Duration(seconds: 4));
       },
     );
   });

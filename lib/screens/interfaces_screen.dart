@@ -17,6 +17,7 @@ import 'package:yet_another_luci_app/design/luci_design_system.dart';
 import 'package:yet_another_luci_app/widgets/luci_loading_states.dart';
 import 'package:yet_another_luci_app/widgets/luci_refresh_components.dart';
 import 'package:yet_another_luci_app/widgets/luci_toast.dart';
+import 'package:yet_another_luci_app/widgets/logout_dialog_helper.dart';
 import 'package:yet_another_luci_app/state/app_state.dart';
 import 'package:yet_another_luci_app/l10n/app_localizations.dart';
 
@@ -986,7 +987,10 @@ class _InterfacesScreenState extends ConsumerState<InterfacesScreen> {
 
     final l10n = AppLocalizations.of(context);
     final scaffold = Scaffold(
-      appBar: LuciAppBar(title: l10n?.navInterfaces ?? 'Interfaces'),
+      appBar: LuciAppBar(
+        title: l10n?.navInterfaces ?? 'Interfaces',
+        actions: [LogoutDialogHelper.buildAppBarAction(context, appState)],
+      ),
       bottomNavigationBar: hasStagedChanges
           ? _buildUnsavedChangesBottomBar(context)
           : null,
@@ -999,38 +1003,54 @@ class _InterfacesScreenState extends ConsumerState<InterfacesScreen> {
               onRefresh: () => appState.fetchDashboardData(),
               child: Builder(
                 builder: (context) {
-                  final watchedAppState = ref.watch(appStateProvider);
-                  final isLoading = watchedAppState.isDashboardLoading;
-                  final dashboardError = watchedAppState.dashboardError;
-                  final dashboardData = watchedAppState.dashboardData;
+                  final isLoading = ref.watch(
+                    appStateProvider.select((s) => s.isDashboardLoading),
+                  );
+                  final dashboardError = ref.watch(
+                    appStateProvider.select((s) => s.dashboardError),
+                  );
+                  final dashboardData = ref.watch(
+                    appStateProvider.select((s) => s.dashboardData),
+                  );
+                  ref.watch(
+                    appStateProvider.select((s) => s.selectedRouter?.id),
+                  );
+                  ref.watch(appStateProvider.select((s) => s.capabilities));
+                  ref.watch(
+                    appStateProvider.select((s) => s.reviewerModeEnabled),
+                  );
 
                   if (isLoading && dashboardData == null) {
                     return _buildSkeletonInterfaces(context, appState);
                   }
 
                   if (dashboardError != null && dashboardData == null) {
-                    return LuciErrorDisplay(
-                      title:
-                          l10n?.interfacesFailedToLoad ??
-                          'Failed to Load Interfaces',
-                      message:
-                          l10n?.interfacesFailedToLoadMessage ??
-                          'Could not connect to the router. Please check your network connection and router settings.',
-                      actionLabel: l10n?.actionRetry ?? 'Retry',
-                      onAction: () => appState.fetchDashboardData(),
-                      icon: Icons.wifi_off_rounded,
+                    return LuciScrollableFill(
+                      child: LuciErrorDisplay(
+                        title:
+                            l10n?.interfacesFailedToLoad ??
+                            'Failed to Load Interfaces',
+                        message:
+                            l10n?.interfacesFailedToLoadMessage ??
+                            'Could not connect to the router. Please check your network connection and router settings.',
+                        actionLabel: l10n?.actionRetry ?? 'Retry',
+                        onAction: () => appState.fetchDashboardData(),
+                        icon: Icons.wifi_off_rounded,
+                      ),
                     );
                   }
 
                   if (dashboardData == null) {
-                    return LuciEmptyState(
-                      title: l10n?.interfacesNoData ?? 'No Interface Data',
-                      message:
-                          l10n?.interfacesNoDataMessage ??
-                          'Unable to fetch interface information. Pull down to refresh or tap the button below.',
-                      icon: Icons.device_hub_outlined,
-                      actionLabel: l10n?.interfacesFetchData ?? 'Fetch Data',
-                      onAction: () => appState.fetchDashboardData(),
+                    return LuciScrollableFill(
+                      child: LuciEmptyState(
+                        title: l10n?.interfacesNoData ?? 'No Interface Data',
+                        message:
+                            l10n?.interfacesNoDataMessage ??
+                            'Unable to fetch interface information. Pull down to refresh or tap the button below.',
+                        icon: Icons.device_hub_outlined,
+                        actionLabel: l10n?.interfacesFetchData ?? 'Fetch Data',
+                        onAction: () => appState.fetchDashboardData(),
+                      ),
                     );
                   }
 
@@ -2616,29 +2636,35 @@ class _UnifiedNetworkCardState extends State<UnifiedNetworkCard>
                                         vertical: 1.5,
                                       ),
                                       decoration: BoxDecoration(
-                                        color: Colors.red.withValues(
-                                          alpha: 0.15,
+                                        color: LuciStatusColors.errorBg(
+                                          context,
                                         ),
                                         borderRadius: BorderRadius.circular(4),
                                         border: Border.all(
-                                          color: Colors.red.shade400,
+                                          color: LuciStatusColors.errorBorder(
+                                            context,
+                                          ),
                                           width: 0.8,
                                         ),
                                       ),
                                       child: Row(
                                         mainAxisSize: MainAxisSize.min,
                                         children: [
-                                          const Icon(
+                                          Icon(
                                             Icons.lock,
                                             size: 9,
-                                            color: Colors.red,
+                                            color: LuciStatusColors.errorText(
+                                              context,
+                                            ),
                                           ),
                                           const SizedBox(width: 2),
                                           Text(
                                             l10n?.chipActiveAccess ??
                                                 'ACTIVE ACCESS',
-                                            style: const TextStyle(
-                                              color: Colors.red,
+                                            style: TextStyle(
+                                              color: LuciStatusColors.errorText(
+                                                context,
+                                              ),
                                               fontWeight: FontWeight.bold,
                                               fontSize: 10,
                                             ),
@@ -2658,11 +2684,12 @@ class _UnifiedNetworkCardState extends State<UnifiedNetworkCard>
                                         vertical: 1.5,
                                       ),
                                       decoration: BoxDecoration(
-                                        color: Colors.indigo.shade800
-                                            .withValues(alpha: 0.2),
+                                        color: LuciStatusColors.infoBg(context),
                                         borderRadius: BorderRadius.circular(4),
                                         border: Border.all(
-                                          color: Colors.indigo.shade400,
+                                          color: LuciStatusColors.infoBorder(
+                                            context,
+                                          ),
                                           width: 0.8,
                                         ),
                                       ),
@@ -2672,14 +2699,18 @@ class _UnifiedNetworkCardState extends State<UnifiedNetworkCard>
                                           Icon(
                                             Icons.public,
                                             size: 9,
-                                            color: Colors.indigo.shade300,
+                                            color: LuciStatusColors.infoText(
+                                              context,
+                                            ),
                                           ),
                                           const SizedBox(width: 2),
                                           Text(
                                             l10n?.chipWanGateway ??
                                                 'WAN / GATEWAY',
                                             style: TextStyle(
-                                              color: Colors.indigo.shade200,
+                                              color: LuciStatusColors.infoText(
+                                                context,
+                                              ),
                                               fontWeight: FontWeight.bold,
                                               fontSize: 10,
                                             ),
@@ -2695,12 +2726,14 @@ class _UnifiedNetworkCardState extends State<UnifiedNetworkCard>
                                       vertical: 1.5,
                                     ),
                                     decoration: BoxDecoration(
-                                      color: Colors.amber.withValues(
-                                        alpha: 0.2,
+                                      color: LuciStatusColors.warningBg(
+                                        context,
                                       ),
                                       borderRadius: BorderRadius.circular(4),
                                       border: Border.all(
-                                        color: Colors.amber.shade700,
+                                        color: LuciStatusColors.warningBorder(
+                                          context,
+                                        ),
                                         width: 0.8,
                                       ),
                                     ),
@@ -2709,7 +2742,9 @@ class _UnifiedNetworkCardState extends State<UnifiedNetworkCard>
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: TextStyle(
-                                        color: Colors.amber.shade900,
+                                        color: LuciStatusColors.warningText(
+                                          context,
+                                        ),
                                         fontWeight: FontWeight.bold,
                                         fontSize: 10,
                                       ),

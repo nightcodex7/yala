@@ -2,20 +2,30 @@
 // Copyright (C) 2025-2026 cogwheel0
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:yet_another_luci_app/main.dart';
 import 'package:yet_another_luci_app/models/router.dart' as model;
+import 'package:yet_another_luci_app/services/interfaces/api_service_interface.dart';
+import 'package:yet_another_luci_app/services/local_network_permission_service.dart';
 import 'package:yet_another_luci_app/services/router_service.dart';
+import 'package:yet_another_luci_app/state/controllers/session_controller.dart';
 import 'package:yet_another_luci_app/widgets/luci_app_bar.dart';
+import 'package:yet_another_luci_app/widgets/luci_refresh_components.dart';
 import 'package:yet_another_luci_app/widgets/luci_toast.dart';
+import 'package:yet_another_luci_app/widgets/router_address_field.dart';
 import 'package:yet_another_luci_app/widgets/router_discovery_sheet.dart';
+import 'package:yet_another_luci_app/widgets/uhttpd_ubus_setup_dialog.dart';
+import 'package:yet_another_luci_app/utils/router_address_formatter.dart';
 import 'package:yet_another_luci_app/utils/url_parser.dart';
 import 'package:yet_another_luci_app/utils/os_platform_integration.dart';
 import 'package:yet_another_luci_app/utils/logger.dart';
 import 'package:yet_another_luci_app/screens/main_screen.dart';
 import 'package:yet_another_luci_app/state/app_state.dart';
 import 'package:yet_another_luci_app/l10n/app_localizations.dart';
+import 'package:yet_another_luci_app/services/interfaces/biometric_auth_service_interface.dart';
+import 'package:yet_another_luci_app/widgets/biometric_gate_helper.dart';
 
 class ManageRoutersScreen extends ConsumerStatefulWidget {
   final bool isFromLogin;
@@ -35,287 +45,18 @@ class _ManageRoutersScreenState extends ConsumerState<ManageRoutersScreen> {
     model.Router router,
   ) async {
     final appState = ref.read(appStateProvider);
-    final l10n = AppLocalizations.of(context);
-    final nameController = TextEditingController(text: router.name ?? '');
-    final ipController = TextEditingController(
-      text: router.useHttps && !router.ipAddress.startsWith('https://')
-          ? 'https://${router.ipAddress}'
-          : router.ipAddress,
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (ctx) =>
+          _EditRouterProfileDialog(router: router, appState: appState),
     );
-    final userController = TextEditingController(text: router.username);
-    final passController = TextEditingController(text: router.password);
-    final formKey = GlobalKey<FormState>();
-    bool obscureText = true;
-    bool isSaving = false;
-    String? errorMessage;
 
-    try {
-      final saved = await showDialog<bool>(
-        context: context,
-        builder: (ctx) {
-          return StatefulBuilder(
-            builder: (ctx, setDialogState) {
-              return AlertDialog(
-                actionsOverflowButtonSpacing: 8,
-                actionsOverflowDirection: VerticalDirection.down,
-                title: Text(
-                  l10n?.renameRouterDialogTitle ?? 'Edit Router Profile',
-                ),
-                content: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 400),
-                  child: AutofillGroup(
-                    child: Form(
-                      key: formKey,
-                      child: SingleChildScrollView(
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              'Update locally saved credentials and settings for this profile.',
-                              style: Theme.of(ctx).textTheme.bodySmall
-                                  ?.copyWith(
-                                    color: Theme.of(
-                                      ctx,
-                                    ).colorScheme.onSurfaceVariant,
-                                  ),
-                            ),
-                            const SizedBox(height: 16),
-                            TextFormField(
-                              controller: nameController,
-                              decoration: InputDecoration(
-                                labelText:
-                                    l10n?.manageRouterProfileName ??
-                                    'Profile Name (Optional)',
-                                border: const OutlineInputBorder(),
-                                prefixIcon: const Icon(
-                                  Icons.label_outline_rounded,
-                                ),
-                                helperText:
-                                    l10n?.manageRouterProfileNameHint ??
-                                    'e.g. Home Lab, Living Room, Travel Router',
-                                suffixIcon: (nameController.text.isNotEmpty)
-                                    ? IconButton(
-                                        icon: const Icon(Icons.clear, size: 18),
-                                        onPressed: () {
-                                          setDialogState(() {
-                                            nameController.clear();
-                                          });
-                                        },
-                                        tooltip:
-                                            l10n?.manageRouterClearName ??
-                                            'Clear Name',
-                                      )
-                                    : null,
-                              ),
-                              textCapitalization: TextCapitalization.words,
-                            ),
-                            const SizedBox(height: 16),
-                            TextFormField(
-                              controller: ipController,
-                              decoration: InputDecoration(
-                                labelText:
-                                    l10n?.routerAddressLabel ??
-                                    'Router Address',
-                                border: const OutlineInputBorder(),
-                                prefixIcon: const Icon(Icons.router_outlined),
-                                helperText:
-                                    'e.g. 192.168.1.1, router.local:8080, https://192.168.1.1',
-                              ),
-                              validator: (value) {
-                                if (value == null || value.trim().isEmpty) {
-                                  return 'Please enter the router address';
-                                }
-                                final parsed = UrlParser.parse(value.trim());
-                                if (!parsed.isValid) {
-                                  return parsed.error ??
-                                      'Invalid address format';
-                                }
-                                return null;
-                              },
-                              autofillHints: const [AutofillHints.url],
-                            ),
-                            const SizedBox(height: 16),
-                            TextFormField(
-                              controller: userController,
-                              decoration: InputDecoration(
-                                labelText: l10n?.usernameLabel ?? 'Username',
-                                border: const OutlineInputBorder(),
-                                prefixIcon: const Icon(Icons.person_outline),
-                                helperText: 'Default is usually root',
-                              ),
-                              validator: (v) => v == null || v.trim().isEmpty
-                                  ? 'Required'
-                                  : null,
-                              autofillHints: const [AutofillHints.username],
-                            ),
-                            const SizedBox(height: 16),
-                            TextFormField(
-                              controller: passController,
-                              decoration: InputDecoration(
-                                labelText: l10n?.passwordLabel ?? 'Password',
-                                border: const OutlineInputBorder(),
-                                prefixIcon: const Icon(Icons.lock_outline),
-                                helperText: 'Your router password',
-                                suffixIcon: IconButton(
-                                  icon: Icon(
-                                    obscureText
-                                        ? Icons.visibility_outlined
-                                        : Icons.visibility_off_outlined,
-                                  ),
-                                  onPressed: () => setDialogState(
-                                    () => obscureText = !obscureText,
-                                  ),
-                                  tooltip: obscureText
-                                      ? 'Hide password'
-                                      : 'Show password',
-                                ),
-                              ),
-                              obscureText: obscureText,
-                              autofillHints: const [AutofillHints.password],
-                            ),
-                            if (errorMessage != null) ...[
-                              const SizedBox(height: 16),
-                              Container(
-                                padding: const EdgeInsets.all(10),
-                                decoration: BoxDecoration(
-                                  color: Theme.of(ctx)
-                                      .colorScheme
-                                      .errorContainer
-                                      .withValues(alpha: 1),
-                                  borderRadius: BorderRadius.circular(8),
-                                ),
-                                child: Row(
-                                  children: [
-                                    Icon(
-                                      Icons.error_outline,
-                                      color: Theme.of(
-                                        ctx,
-                                      ).colorScheme.onErrorContainer,
-                                    ),
-                                    const SizedBox(width: 12),
-                                    Expanded(
-                                      child: Text(
-                                        errorMessage!,
-                                        style: Theme.of(ctx)
-                                            .textTheme
-                                            .bodyMedium
-                                            ?.copyWith(
-                                              color: Theme.of(
-                                                ctx,
-                                              ).colorScheme.onErrorContainer,
-                                            ),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ],
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-                actions: [
-                  TextButton(
-                    onPressed: isSaving
-                        ? null
-                        : () => Navigator.pop(ctx, false),
-                    child: Text(l10n?.actionCancel ?? 'Cancel'),
-                  ),
-                  FilledButton(
-                    onPressed: isSaving
-                        ? null
-                        : () async {
-                            if (!formKey.currentState!.validate()) return;
-                            final input = ipController.text.trim();
-                            final user = userController.text.trim();
-                            final pass = passController.text;
-
-                            final parsedUrl = UrlParser.parse(input);
-                            if (!parsedUrl.isValid) {
-                              setDialogState(() {
-                                errorMessage =
-                                    parsedUrl.error ?? 'Invalid address format';
-                              });
-                              return;
-                            }
-
-                            final hostWithPort = parsedUrl.hostWithPort;
-                            final useHttps = parsedUrl.useHttps;
-                            final newId = RouterService.generateId(
-                              hostWithPort,
-                              user,
-                              useHttps,
-                            );
-
-                            // Collision check: if changing to another existing profile
-                            if (newId != router.id &&
-                                appState.routers.any((r) => r.id == newId)) {
-                              setDialogState(() {
-                                errorMessage =
-                                    'A profile with this address and username already exists.';
-                              });
-                              return;
-                            }
-
-                            setDialogState(() {
-                              isSaving = true;
-                              errorMessage = null;
-                            });
-
-                            try {
-                              final customName =
-                                  nameController.text.trim().isEmpty
-                                  ? null
-                                  : nameController.text.trim();
-
-                              final updatedRouter = router.copyWith(
-                                id: newId,
-                                ipAddress: hostWithPort,
-                                username: user,
-                                password: pass,
-                                useHttps: useHttps,
-                                name: customName,
-                                clearName: customName == null,
-                              );
-
-                              await appState.updateRouter(
-                                updatedRouter,
-                                oldId: router.id,
-                              );
-                              if (ctx.mounted) {
-                                Navigator.pop(ctx, true);
-                              }
-                            } catch (e) {
-                              setDialogState(() {
-                                errorMessage = 'Failed to save changes: $e';
-                                isSaving = false;
-                              });
-                            }
-                          },
-                    child: Text(l10n?.actionSave ?? 'Save'),
-                  ),
-                ],
-              );
-            },
-          );
-        },
+    if (saved == true && context.mounted) {
+      final updL10n = AppLocalizations.of(context);
+      context.showToastSuccess(
+        updL10n?.manageRouterProfileUpdated ?? 'Profile Updated',
+        subtitle: 'Locally saved profile credentials updated.',
       );
-
-      if (saved == true && context.mounted) {
-        final updL10n = AppLocalizations.of(context);
-        context.showToastSuccess(
-          updL10n?.manageRouterProfileUpdated ?? 'Profile Updated',
-          subtitle: 'Locally saved profile credentials updated.',
-        );
-      }
-    } finally {
-      nameController.dispose();
-      ipController.dispose();
-      userController.dispose();
-      passController.dispose();
     }
   }
 
@@ -330,6 +71,24 @@ class _ManageRoutersScreenState extends ConsumerState<ManageRoutersScreen> {
         l10n?.manageRouterNoProfiles ?? 'No router profiles to export.',
       );
       return;
+    }
+
+    if (!appState.isBiometricPreferencesHydrated) {
+      try {
+        await appState.initializationFuture;
+      } catch (_) {}
+      if (!context.mounted) return;
+    }
+
+    if (appState.biometricPreferences.requireForRouterPasswords) {
+      final gate = await BiometricGateHelper.verify(
+        context,
+        appState: appState,
+        localizedReason:
+            l10n?.biometricPromptReasonExportProfiles ??
+            'Authenticate to export router profiles and passwords',
+      );
+      if (!context.mounted || !gate.isVerified) return;
     }
 
     try {
@@ -465,340 +224,30 @@ class _ManageRoutersScreenState extends ConsumerState<ManageRoutersScreen> {
     String? initialAddress,
     String? initialName,
   }) async {
-    final l10n = AppLocalizations.of(context);
-    final nameController = TextEditingController(text: initialName ?? '');
-    final ipController = TextEditingController(text: initialAddress ?? '');
-    final userController = TextEditingController(text: 'root');
-    final passController = TextEditingController();
-    final formKey = GlobalKey<FormState>();
-    bool obscureText = true;
-    bool isConnecting = false;
-    String? errorMessage;
-    try {
-      await showDialog<Map<String, dynamic>>(
-        context: context,
-        builder: (context) {
-          return StatefulBuilder(
-            builder: (context, setState) {
-              return AlertDialog(
-                insetPadding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 60,
-                ),
-                content: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 400),
-                  child: AutofillGroup(
-                    child: Form(
-                      key: formKey,
-                      child: SingleChildScrollView(
-                        child: Padding(
-                          padding: const EdgeInsets.only(top: 32),
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              TextFormField(
-                                controller: nameController,
-                                decoration: const InputDecoration(
-                                  labelText: 'Profile Name (Optional)',
-                                  border: OutlineInputBorder(),
-                                  prefixIcon: Icon(Icons.label_outline_rounded),
-                                  helperText:
-                                      'e.g. Home Lab, Living Room, Travel Router',
-                                ),
-                              ),
-                              const SizedBox(height: 16),
-                              TextFormField(
-                                controller: ipController,
-                                decoration: InputDecoration(
-                                  labelText:
-                                      l10n?.routerAddressLabel ??
-                                      'Router Address',
-                                  border: const OutlineInputBorder(),
-                                  prefixIcon: const Icon(Icons.router_outlined),
-                                  helperText:
-                                      'e.g. 192.168.1.1, router.local:8080, https://192.168.1.1',
-                                ),
-                                validator: (value) {
-                                  if (value == null || value.isEmpty) {
-                                    return 'Please enter the router address';
-                                  }
-                                  final parsed = UrlParser.parse(value);
-                                  if (!parsed.isValid) {
-                                    return parsed.error ??
-                                        'Invalid address format';
-                                  }
-                                  return null;
-                                },
-                                autofillHints: const [AutofillHints.url],
-                              ),
-                              const SizedBox(height: 20),
-                              TextFormField(
-                                controller: userController,
-                                decoration: InputDecoration(
-                                  labelText: l10n?.usernameLabel ?? 'Username',
-                                  border: const OutlineInputBorder(),
-                                  prefixIcon: const Icon(Icons.person_outline),
-                                  helperText: 'Default is usually root',
-                                ),
-                                validator: (v) =>
-                                    v == null || v.isEmpty ? 'Required' : null,
-                                autofillHints: const [AutofillHints.username],
-                              ),
-                              const SizedBox(height: 20),
-                              TextFormField(
-                                controller: passController,
-                                decoration: InputDecoration(
-                                  labelText: l10n?.passwordLabel ?? 'Password',
-                                  border: const OutlineInputBorder(),
-                                  prefixIcon: const Icon(Icons.lock_outline),
-                                  helperText: 'Your router password',
-                                  suffixIcon: IconButton(
-                                    icon: Icon(
-                                      obscureText
-                                          ? Icons.visibility_outlined
-                                          : Icons.visibility_off_outlined,
-                                    ),
-                                    onPressed: () => setState(
-                                      () => obscureText = !obscureText,
-                                    ),
-                                    tooltip: obscureText
-                                        ? 'Hide password'
-                                        : 'Show password',
-                                  ),
-                                ),
-                                obscureText: obscureText,
-                                autofillHints: const [AutofillHints.password],
-                              ),
-                              if (errorMessage != null) ...[
-                                const SizedBox(height: 16),
-                                Container(
-                                  padding: const EdgeInsets.all(10),
-                                  decoration: BoxDecoration(
-                                    color: Theme.of(context)
-                                        .colorScheme
-                                        .errorContainer
-                                        .withValues(alpha: 1),
-                                    borderRadius: BorderRadius.circular(8),
-                                  ),
-                                  child: Row(
-                                    children: [
-                                      Icon(
-                                        Icons.error_outline,
-                                        color: Theme.of(
-                                          context,
-                                        ).colorScheme.onErrorContainer,
-                                      ),
-                                      const SizedBox(width: 12),
-                                      Expanded(
-                                        child: Text(
-                                          errorMessage!,
-                                          style: Theme.of(context)
-                                              .textTheme
-                                              .bodyMedium
-                                              ?.copyWith(
-                                                color: Theme.of(
-                                                  context,
-                                                ).colorScheme.onErrorContainer,
-                                              ),
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ],
-                              const SizedBox(height: 28),
-                              SizedBox(
-                                width: double.infinity,
-                                child: ElevatedButton(
-                                  onPressed: isConnecting
-                                      ? null
-                                      : () async {
-                                          if (formKey.currentState!
-                                              .validate()) {
-                                            final input = ipController.text
-                                                .trim();
-                                            final user = userController.text
-                                                .trim();
-                                            final pass = passController.text;
-
-                                            // Parse the input to extract host, port, and protocol
-                                            final parsedUrl = UrlParser.parse(
-                                              input,
-                                            );
-
-                                            if (!parsedUrl.isValid) {
-                                              setState(() {
-                                                errorMessage =
-                                                    parsedUrl.error ??
-                                                    'Invalid address format';
-                                              });
-                                              return;
-                                            }
-
-                                            final hostWithPort =
-                                                parsedUrl.hostWithPort;
-                                            final useHttps = parsedUrl.useHttps;
-                                            final id = RouterService.generateId(
-                                              hostWithPort,
-                                              user,
-                                              useHttps,
-                                            );
-
-                                            if (appState.routers.any(
-                                              (r) => r.id == id,
-                                            )) {
-                                              setState(() {
-                                                errorMessage =
-                                                    'Router already exists.';
-                                              });
-                                              return;
-                                            }
-
-                                            // Show connecting state
-                                            setState(() {
-                                              errorMessage = null;
-                                              isConnecting = true;
-                                            });
-
-                                            // Always fetch hostname from router after login
-                                            try {
-                                              final customName =
-                                                  nameController.text
-                                                      .trim()
-                                                      .isEmpty
-                                                  ? null
-                                                  : nameController.text.trim();
-                                              final loginSuccess =
-                                                  await appState.login(
-                                                    hostWithPort,
-                                                    user,
-                                                    pass,
-                                                    useHttps,
-                                                    fromRouter: false,
-                                                    routerName: customName,
-                                                    context: context,
-                                                  );
-                                              if (!loginSuccess) {
-                                                setState(() {
-                                                  errorMessage =
-                                                      appState.errorMessage ??
-                                                      'Failed to connect: Invalid credentials or host unreachable.';
-                                                  isConnecting = false;
-                                                });
-                                                return;
-                                              }
-                                              // Do NOT addRouter here; login already adds it if needed
-                                              if (!context.mounted) {
-                                                return;
-                                              }
-                                              Navigator.pop(context);
-                                              if (widget.isFromLogin &&
-                                                  appState.hasActiveSession &&
-                                                  context.mounted) {
-                                                Navigator.of(
-                                                  context,
-                                                ).pushAndRemoveUntil(
-                                                  MaterialPageRoute(
-                                                    builder: (context) =>
-                                                        const MainScreen(),
-                                                  ),
-                                                  (route) => false,
-                                                );
-                                              }
-                                            } catch (e) {
-                                              setState(() {
-                                                errorMessage =
-                                                    'Failed to connect: ${e.toString()}';
-                                                isConnecting = false;
-                                              });
-                                            } finally {
-                                              if (mounted) {
-                                                setState(() {
-                                                  _switchingRouterId = null;
-                                                });
-                                              }
-                                            }
-                                          }
-                                        },
-                                  style: ElevatedButton.styleFrom(
-                                    padding: const EdgeInsets.symmetric(
-                                      vertical: 18,
-                                    ),
-                                    textStyle: const TextStyle(
-                                      fontSize: 18,
-                                      fontWeight: FontWeight.bold,
-                                    ),
-                                    shape: RoundedRectangleBorder(
-                                      borderRadius: BorderRadius.circular(14),
-                                    ),
-                                    elevation: 4,
-                                    backgroundColor: Theme.of(
-                                      context,
-                                    ).colorScheme.primary,
-                                    foregroundColor: Theme.of(
-                                      context,
-                                    ).colorScheme.onPrimary,
-                                  ),
-                                  child: isConnecting
-                                      ? Row(
-                                          mainAxisAlignment:
-                                              MainAxisAlignment.center,
-                                          mainAxisSize: MainAxisSize.min,
-                                          children: [
-                                            SizedBox(
-                                              width: 22,
-                                              height: 22,
-                                              child: CircularProgressIndicator(
-                                                strokeWidth: 3,
-                                                valueColor:
-                                                    AlwaysStoppedAnimation<
-                                                      Color
-                                                    >(
-                                                      Theme.of(
-                                                        context,
-                                                      ).colorScheme.onPrimary,
-                                                    ),
-                                              ),
-                                            ),
-                                            const SizedBox(width: 12),
-                                            Text(
-                                              l10n?.manageRouterConnecting ??
-                                                  'Connecting...',
-                                            ),
-                                          ],
-                                        )
-                                      : Row(
-                                          mainAxisAlignment:
-                                              MainAxisAlignment.center,
-                                          mainAxisSize: MainAxisSize.min,
-                                          children: [
-                                            const Icon(Icons.add),
-                                            const SizedBox(width: 12),
-                                            Text(l10n?.actionAdd ?? 'Add'),
-                                          ],
-                                        ),
-                                ),
-                              ),
-                              const SizedBox(height: 8),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              );
-            },
-          );
-        },
-      );
-    } finally {
-      nameController.dispose();
-      ipController.dispose();
-      userController.dispose();
-      passController.dispose();
+    final added = await showDialog<bool>(
+      context: context,
+      builder: (dialogCtx) => _AddRouterDialog(
+        appState: appState,
+        initialAddress: initialAddress,
+        initialName: initialName,
+      ),
+    );
+    if (mounted) {
+      setState(() {
+        _switchingRouterId = null;
+      });
     }
-    if (!context.mounted) return;
+    if (added == true &&
+        widget.isFromLogin &&
+        appState.hasActiveSession &&
+        mounted) {
+      unawaited(
+        Navigator.of(this.context).pushAndRemoveUntil(
+          MaterialPageRoute(builder: (context) => const MainScreen()),
+          (route) => false,
+        ),
+      );
+    }
   }
 
   @override
@@ -880,7 +329,7 @@ class _ManageRoutersScreenState extends ConsumerState<ManageRoutersScreen> {
             ),
           const SizedBox(height: 8),
           Expanded(
-            child: RefreshIndicator(
+            child: LuciPullToRefresh(
               onRefresh: () async => appState.loadRouters(),
               child: routers.isEmpty
                   ? ListView(
@@ -1065,6 +514,67 @@ class _ManageRoutersScreenState extends ConsumerState<ManageRoutersScreen> {
                                   return;
                                 }
                                 if (!isSelected || widget.isFromLogin) {
+                                  if (!appState
+                                      .isBiometricPreferencesHydrated) {
+                                    try {
+                                      await appState.initializationFuture;
+                                    } catch (_) {}
+                                    if (!context.mounted) return;
+                                  }
+                                  final bioPrefs =
+                                      appState.biometricPreferences;
+                                  final isMock = RouterService.isMockRouter(
+                                    router,
+                                  );
+                                  final needsSwitchGate =
+                                      !isSelected &&
+                                      bioPrefs.requireForProfileSwitch &&
+                                      !isMock;
+                                  final needsLoginGate =
+                                      widget.isFromLogin &&
+                                      bioPrefs.requireForProfileLogin &&
+                                      !isMock;
+
+                                  if (needsLoginGate || needsSwitchGate) {
+                                    final tapL10n = AppLocalizations.of(
+                                      context,
+                                    );
+                                    final gate = await BiometricGateHelper.verify(
+                                      context,
+                                      appState: appState,
+                                      localizedReason:
+                                          (needsSwitchGate &&
+                                              !widget.isFromLogin)
+                                          ? (tapL10n?.biometricPromptReasonSwitch ??
+                                                'Authenticate to switch router profile')
+                                          : (tapL10n?.biometricPromptReasonLogin ??
+                                                'Authenticate to log into saved router profile'),
+                                      allowManualPasswordFallback:
+                                          widget.isFromLogin &&
+                                          !needsSwitchGate,
+                                    );
+                                    if (!context.mounted) return;
+                                    if (gate.isManualFallback &&
+                                        widget.isFromLogin) {
+                                      await appState.routerService
+                                          ?.selectRouter(router.id);
+                                      if (!context.mounted) return;
+                                      Navigator.of(context).pop();
+                                      return;
+                                    }
+                                    if (!gate.isVerified) {
+                                      return;
+                                    }
+                                    if (widget.isFromLogin) {
+                                      appState.biometricAuthService
+                                          ?.issueScopedGrant(
+                                            routerId: router.id,
+                                            operation: BiometricScopedOperation
+                                                .profileLogin,
+                                          );
+                                    }
+                                  }
+
                                   setState(() {
                                     _switchingRouterId = router.id;
                                   });
@@ -1085,14 +595,16 @@ class _ManageRoutersScreenState extends ConsumerState<ManageRoutersScreen> {
                                     if (appState.hasActiveSession) {
                                       if (!context.mounted) return;
                                       if (widget.isFromLogin) {
-                                        Navigator.of(
-                                          context,
-                                        ).pushAndRemoveUntil(
-                                          MaterialPageRoute(
-                                            builder: (context) =>
-                                                const MainScreen(),
+                                        unawaited(
+                                          Navigator.of(
+                                            context,
+                                          ).pushAndRemoveUntil(
+                                            MaterialPageRoute(
+                                              builder: (context) =>
+                                                  const MainScreen(),
+                                            ),
+                                            (route) => false,
                                           ),
-                                          (route) => false,
                                         );
                                       } else {
                                         Navigator.of(
@@ -1106,13 +618,71 @@ class _ManageRoutersScreenState extends ConsumerState<ManageRoutersScreen> {
                                             });
                                       }
                                     } else if (context.mounted) {
-                                      final err =
-                                          appState.errorMessage ??
-                                          'Failed to connect to ${router.displayName}. Please verify host reachability and credentials.';
-                                      context.showToastError(
-                                        'Connection Failed',
-                                        subtitle: err,
-                                      );
+                                      if (appState.lastAuthStatus ==
+                                          AuthStatus.missingUbusEndpoint) {
+                                        await UhttpdModUbusSetupDialog.show(
+                                          context,
+                                          appState: appState,
+                                          ipAddress: router.ipAddress,
+                                          username: router.username,
+                                          password: router.password,
+                                          useHttps:
+                                              appState
+                                                  .lastAuthResult
+                                                  ?.actualUseHttps ??
+                                              router.useHttps,
+                                          routerName: router.name,
+                                          fromRouter: true,
+                                          onConnected: () {
+                                            if (!context.mounted) return;
+                                            if (widget.isFromLogin) {
+                                              unawaited(
+                                                Navigator.of(
+                                                  context,
+                                                ).pushAndRemoveUntil(
+                                                  MaterialPageRoute(
+                                                    builder: (context) =>
+                                                        const MainScreen(),
+                                                  ),
+                                                  (route) => false,
+                                                ),
+                                              );
+                                            } else {
+                                              Navigator.of(context).popUntil(
+                                                (route) => route.isFirst,
+                                              );
+                                              WidgetsBinding.instance
+                                                  .addPostFrameCallback((_) {
+                                                    ref
+                                                        .read(appStateProvider)
+                                                        .requestTab(0);
+                                                  });
+                                            }
+                                          },
+                                        );
+                                      } else {
+                                        final toastL10n = AppLocalizations.of(
+                                          context,
+                                        );
+                                        final msg = appState.errorMessage;
+                                        final err =
+                                            (msg != null &&
+                                                msg.trim().isNotEmpty)
+                                            ? msg
+                                            : 'Failed to connect to ${router.displayName}. Please verify host reachability and credentials.';
+                                        final title =
+                                            appState.lastAuthStatus ==
+                                                AuthStatus.tlsError
+                                            ? (toastL10n?.loginTlsFailed ??
+                                                  'HTTPS TLS Failed')
+                                            : (toastL10n
+                                                      ?.loginConnectionFailed ??
+                                                  'Connection Failed');
+                                        context.showToastError(
+                                          title,
+                                          subtitle: err,
+                                        );
+                                      }
                                     }
                                   } finally {
                                     LuciToastManager.dismissAllLoading();
@@ -1444,6 +1014,863 @@ class _UnifiedRouterCard extends StatelessWidget {
                   onPressed: onDelete,
                 ),
             ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _EditRouterProfileDialog extends StatefulWidget {
+  final model.Router router;
+  final AppState appState;
+
+  const _EditRouterProfileDialog({
+    required this.router,
+    required this.appState,
+  });
+
+  @override
+  State<_EditRouterProfileDialog> createState() =>
+      _EditRouterProfileDialogState();
+}
+
+class _EditRouterProfileDialogState extends State<_EditRouterProfileDialog>
+    with WidgetsBindingObserver {
+  late final TextEditingController _nameController;
+  late final TextEditingController _ipController;
+  late final TextEditingController _userController;
+  late final TextEditingController _passController;
+  final _formKey = GlobalKey<FormState>();
+
+  bool _useHttps = false;
+  bool _isProgrammaticIpUpdate = false;
+  bool _obscureText = true;
+  bool _passwordLocked = false;
+  bool _isProgrammaticPassUpdate = false;
+  bool _isSaving = false;
+  String? _errorMessage;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    final router = widget.router;
+    final parsedInitial = RouterAddressFormatter.parseInitialAddress(
+      router.ipAddress,
+    );
+    _useHttps = parsedInitial.explicitUseHttps ?? router.useHttps;
+    _nameController = TextEditingController(text: router.name ?? '');
+    _ipController = TextEditingController(text: parsedInitial.cleanAddress);
+    _userController = TextEditingController(text: router.username);
+    _passwordLocked =
+        widget.appState.biometricPreferences.requireForRouterPasswords &&
+        router.password.isNotEmpty;
+    _passController = TextEditingController(
+      text: _passwordLocked ? '' : router.password,
+    );
+    _ipController.addListener(_onIpTextChanged);
+    _passController.addListener(_onPasswordTextChanged);
+  }
+
+  void _onIpTextChanged() {
+    if (_isProgrammaticIpUpdate || !mounted) return;
+    bool? extracted;
+    _isProgrammaticIpUpdate = true;
+    try {
+      extracted = RouterAddressField.syncControllerScheme(_ipController);
+    } finally {
+      _isProgrammaticIpUpdate = false;
+    }
+    if (extracted != null && _useHttps != extracted) {
+      setState(() {
+        _useHttps = extracted!;
+        _errorMessage = null;
+      });
+    }
+  }
+
+  void _onPasswordTextChanged() {
+    if (_isProgrammaticPassUpdate) return;
+    if (_passwordLocked && _passController.text.isNotEmpty) {
+      setState(() => _passwordLocked = false);
+    }
+  }
+
+  void _setPassProgrammatically(String value) {
+    _isProgrammaticPassUpdate = true;
+    try {
+      _passController.text = value;
+    } finally {
+      _isProgrammaticPassUpdate = false;
+    }
+  }
+
+  void _clearPassProgrammatically() {
+    _isProgrammaticPassUpdate = true;
+    try {
+      _passController.clear();
+    } finally {
+      _isProgrammaticPassUpdate = false;
+    }
+  }
+
+  void _relockPassword() {
+    if (!mounted) return;
+    if (BiometricGateHelper.isAuthenticating(widget.appState)) return;
+    if (!widget.appState.biometricPreferences.requireForRouterPasswords) return;
+    if (!_obscureText ||
+        (!_passwordLocked && _passController.text == widget.router.password)) {
+      _clearPassProgrammatically();
+      setState(() {
+        _obscureText = true;
+        _passwordLocked = widget.router.password.isNotEmpty;
+      });
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    super.didChangeAppLifecycleState(state);
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
+      _relockPassword();
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _ipController.removeListener(_onIpTextChanged);
+    _passController.removeListener(_onPasswordTextChanged);
+    _clearPassProgrammatically();
+    _obscureText = true;
+    _nameController.dispose();
+    _ipController.dispose();
+    _userController.dispose();
+    _passController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _togglePasswordVisibility() async {
+    final l10n = AppLocalizations.of(context);
+    final requiresBio =
+        widget.appState.biometricPreferences.requireForRouterPasswords;
+    final hasSavedPassword = widget.router.password.isNotEmpty;
+
+    if (_obscureText) {
+      if (requiresBio &&
+          hasSavedPassword &&
+          (_passwordLocked || _passController.text == widget.router.password)) {
+        final gate = await BiometricGateHelper.verify(
+          context,
+          appState: widget.appState,
+          localizedReason:
+              l10n?.biometricPromptReasonRouterPassword ??
+              'Authenticate to reveal saved router password',
+        );
+        if (!mounted) return;
+        if (gate.wasWiped) {
+          Navigator.pop(context, false);
+          return;
+        }
+        if (!gate.isVerified) return;
+        setState(() {
+          _passwordLocked = false;
+          _setPassProgrammatically(widget.router.password);
+          _obscureText = false;
+        });
+        return;
+      }
+      setState(() => _obscureText = false);
+    } else {
+      setState(() {
+        _obscureText = true;
+        if (requiresBio &&
+            hasSavedPassword &&
+            _passController.text == widget.router.password) {
+          _passwordLocked = true;
+          _clearPassProgrammatically();
+        }
+      });
+    }
+  }
+
+  Future<void> _save() async {
+    if (!_formKey.currentState!.validate()) return;
+    final input = _ipController.text.trim();
+    final user = _userController.text.trim();
+    final pass = (_passwordLocked && _passController.text.isEmpty)
+        ? widget.router.password
+        : _passController.text;
+
+    final endpoint = RouterAddressFormatter.resolveEndpoint(
+      input,
+      useHttps: _useHttps,
+    );
+    if (!endpoint.isValid) {
+      final l10n = AppLocalizations.of(context);
+      setState(() {
+        _errorMessage =
+            endpoint.error ??
+            (l10n?.loginInvalidAddress ?? 'Invalid address format');
+      });
+      return;
+    }
+
+    final hostWithPort = endpoint.hostWithPort;
+    final useHttps = endpoint.useHttps;
+    final newId = RouterService.generateId(hostWithPort, user, useHttps);
+
+    final duplicateExists = widget.appState.routers.any(
+      (r) =>
+          r.id != widget.router.id &&
+          !RouterService.isMockRouter(r) &&
+          r.id == newId,
+    );
+    if (duplicateExists) {
+      setState(() {
+        _errorMessage =
+            'A profile with this address and username already exists.';
+      });
+      return;
+    }
+
+    setState(() {
+      _isSaving = true;
+      _errorMessage = null;
+    });
+
+    try {
+      final customName = _nameController.text.trim().isEmpty
+          ? null
+          : _nameController.text.trim();
+
+      final updatedRouter = widget.router.copyWith(
+        id: newId,
+        ipAddress: hostWithPort,
+        username: user,
+        password: pass,
+        useHttps: useHttps,
+        name: customName,
+        clearName: customName == null,
+      );
+
+      await widget.appState.updateRouter(
+        updatedRouter,
+        oldId: widget.router.id,
+      );
+      if (mounted) {
+        Navigator.pop(context, true);
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _errorMessage = 'Failed to save changes: $e';
+          _isSaving = false;
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    return AlertDialog(
+      actionsOverflowButtonSpacing: 8,
+      actionsOverflowDirection: VerticalDirection.down,
+      title: Text(l10n?.renameRouterDialogTitle ?? 'Edit Router Profile'),
+      content: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 400),
+        child: AutofillGroup(
+          child: Form(
+            key: _formKey,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    l10n?.editRouterProfileSubtitle ??
+                        'Update locally saved credentials and settings for this profile.',
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  TextFormField(
+                    controller: _nameController,
+                    decoration: InputDecoration(
+                      labelText:
+                          l10n?.manageRouterProfileName ??
+                          'Profile Name (Optional)',
+                      border: const OutlineInputBorder(),
+                      prefixIcon: const Icon(Icons.label_outline_rounded),
+                      helperText:
+                          l10n?.manageRouterProfileNameHint ??
+                          'e.g. Home Lab, Living Room, Travel Router',
+                      suffixIcon: (_nameController.text.isNotEmpty)
+                          ? IconButton(
+                              icon: const Icon(Icons.clear, size: 18),
+                              onPressed: () {
+                                setState(() {
+                                  _nameController.clear();
+                                });
+                              },
+                              tooltip:
+                                  l10n?.manageRouterClearName ?? 'Clear Name',
+                            )
+                          : null,
+                    ),
+                    textCapitalization: TextCapitalization.words,
+                  ),
+                  const SizedBox(height: 16),
+                  RouterAddressField(
+                    fieldKey: const ValueKey('edit_router_ip_field'),
+                    toggleRowKey: const ValueKey(
+                      'edit_router_https_toggle_row',
+                    ),
+                    expandToggleKey: const ValueKey(
+                      'edit_router_https_expand_toggle',
+                    ),
+                    collapseToggleKey: const ValueKey(
+                      'edit_router_https_collapse_btn',
+                    ),
+                    toggleKey: const ValueKey('edit_router_https_toggle'),
+                    controller: _ipController,
+                    useHttps: _useHttps,
+                    enabled: !_isSaving,
+                    compact: true,
+                    borderRadius: 10,
+                    labelText: l10n?.routerAddressLabel ?? 'Router Address',
+                    helperText:
+                        l10n?.loginRouterAddressHelper ??
+                        'e.g. 192.168.1.1, router.local:8080',
+                    onHttpsChanged: (value) {
+                      setState(() {
+                        _useHttps = value;
+                        _errorMessage = null;
+                      });
+                    },
+                    validator: (value) {
+                      if (value == null || value.trim().isEmpty) {
+                        return l10n?.loginRequiredField ??
+                            'This field is required';
+                      }
+                      final parsed = UrlParser.parse(value.trim());
+                      if (!parsed.isValid) {
+                        return parsed.error ??
+                            (l10n?.loginInvalidAddress ??
+                                'Invalid address format');
+                      }
+                      return null;
+                    },
+                  ),
+                  const SizedBox(height: 12),
+                  TextFormField(
+                    controller: _userController,
+                    decoration: InputDecoration(
+                      labelText: l10n?.usernameLabel ?? 'Username',
+                      border: const OutlineInputBorder(),
+                      prefixIcon: const Icon(Icons.person_outline),
+                      helperText:
+                          l10n?.loginUsernameHelper ??
+                          'Default is usually root',
+                    ),
+                    validator: (v) => v == null || v.trim().isEmpty
+                        ? (l10n?.loginRequiredField ?? 'This field is required')
+                        : null,
+                    autofillHints: const [AutofillHints.username],
+                  ),
+                  const SizedBox(height: 12),
+                  TextFormField(
+                    key: const ValueKey('edit_router_pass_field'),
+                    controller: _passController,
+                    decoration: InputDecoration(
+                      labelText: l10n?.passwordLabel ?? 'Password',
+                      border: const OutlineInputBorder(),
+                      prefixIcon: const Icon(Icons.lock_outline),
+                      floatingLabelBehavior: _passwordLocked
+                          ? FloatingLabelBehavior.always
+                          : null,
+                      hintText: _passwordLocked ? '**************' : null,
+                      helperText: _passwordLocked
+                          ? (l10n?.biometricLoginLockedHelper ??
+                                'Saved profile password is locked behind biometrics')
+                          : (l10n?.loginPasswordHelper ??
+                                'Your router password'),
+                      helperMaxLines: 2,
+                      suffixIcon: IconButton(
+                        key: const ValueKey('edit_router_pass_visibility_btn'),
+                        icon: Icon(
+                          _obscureText
+                              ? Icons.visibility_off_outlined
+                              : Icons.visibility_outlined,
+                        ),
+                        onPressed: _togglePasswordVisibility,
+                        tooltip: _obscureText
+                            ? (l10n?.loginShowPassword ?? 'Show password')
+                            : (l10n?.loginHidePassword ?? 'Hide password'),
+                      ),
+                    ),
+                    obscureText: _obscureText,
+                    autofillHints: _passwordLocked
+                        ? null
+                        : const [AutofillHints.password],
+                  ),
+                  if (_errorMessage != null) ...[
+                    const SizedBox(height: 16),
+                    Container(
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: Theme.of(
+                          context,
+                        ).colorScheme.errorContainer.withValues(alpha: 1),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            Icons.error_outline,
+                            color: Theme.of(
+                              context,
+                            ).colorScheme.onErrorContainer,
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Text(
+                              _errorMessage!,
+                              style: Theme.of(context).textTheme.bodyMedium
+                                  ?.copyWith(
+                                    color: Theme.of(
+                                      context,
+                                    ).colorScheme.onErrorContainer,
+                                  ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _isSaving ? null : () => Navigator.pop(context, false),
+          child: Text(l10n?.actionCancel ?? 'Cancel'),
+        ),
+        FilledButton(
+          onPressed: _isSaving ? null : _save,
+          child: Text(l10n?.actionSave ?? 'Save'),
+        ),
+      ],
+    );
+  }
+}
+
+class _AddRouterDialog extends StatefulWidget {
+  final AppState appState;
+  final String? initialAddress;
+  final String? initialName;
+
+  const _AddRouterDialog({
+    required this.appState,
+    this.initialAddress,
+    this.initialName,
+  });
+
+  @override
+  State<_AddRouterDialog> createState() => _AddRouterDialogState();
+}
+
+class _AddRouterDialogState extends State<_AddRouterDialog> {
+  final _formKey = GlobalKey<FormState>();
+  late final TextEditingController _nameController;
+  late final TextEditingController _ipController;
+  late final TextEditingController _userController;
+  late final TextEditingController _passController;
+  late bool _useHttps;
+  bool _isProgrammaticIpUpdate = false;
+  bool _obscureText = true;
+  bool _isConnecting = false;
+  String? _errorMessage;
+
+  @override
+  void initState() {
+    super.initState();
+    final initialParsed = RouterAddressFormatter.parseInitialAddress(
+      widget.initialAddress ?? '',
+    );
+    _nameController = TextEditingController(text: widget.initialName ?? '');
+    _ipController = TextEditingController(text: initialParsed.cleanAddress);
+    _userController = TextEditingController(text: 'root');
+    _passController = TextEditingController();
+    _useHttps = initialParsed.explicitUseHttps ?? false;
+    _ipController.addListener(_onIpChanged);
+  }
+
+  void _onIpChanged() {
+    if (_isProgrammaticIpUpdate || !mounted) return;
+    bool? extracted;
+    _isProgrammaticIpUpdate = true;
+    try {
+      extracted = RouterAddressField.syncControllerScheme(_ipController);
+    } finally {
+      _isProgrammaticIpUpdate = false;
+    }
+    if (extracted != null && _useHttps != extracted && mounted) {
+      setState(() {
+        _useHttps = extracted!;
+        _errorMessage = null;
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _ipController.removeListener(_onIpChanged);
+    _nameController.dispose();
+    _ipController.dispose();
+    _userController.dispose();
+    _passController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (!_formKey.currentState!.validate()) return;
+    final input = _ipController.text.trim();
+    final user = _userController.text.trim();
+    final pass = _passController.text;
+
+    // Resolve host, port, and explicit HTTPS toggle state
+    final endpoint = RouterAddressFormatter.resolveEndpoint(
+      input,
+      useHttps: _useHttps,
+    );
+
+    if (!endpoint.isValid) {
+      final l10n = AppLocalizations.of(context);
+      setState(() {
+        _errorMessage =
+            endpoint.error ??
+            (l10n?.loginInvalidAddress ?? 'Invalid address format');
+      });
+      return;
+    }
+
+    final hostWithPort = endpoint.hostWithPort;
+    final effectiveUseHttps = endpoint.useHttps;
+    final id = RouterService.generateId(hostWithPort, user, effectiveUseHttps);
+
+    if (widget.appState.routers.any(
+      (r) => !RouterService.isMockRouter(r) && r.id == id,
+    )) {
+      setState(() {
+        _errorMessage = 'Router already exists.';
+      });
+      return;
+    }
+
+    // Route-aware pre-mutation foreground LAN gate before touching router profiles or logging in
+    final access =
+        await LocalNetworkPermissionService.ensureForegroundAccessForTarget(
+          host: endpoint.host,
+          context: context,
+          allowPrompt: true,
+        );
+    if (!mounted) return;
+    if (!access.isAllowed) {
+      final l10n = AppLocalizations.of(context);
+      setState(() {
+        _errorMessage = SessionController.resolvePermissionBlockedMessage(
+          l10n: l10n,
+          outcome: access.permissionOutcome,
+        );
+        _isConnecting = false;
+      });
+      return;
+    }
+
+    // Show connecting state
+    setState(() {
+      _errorMessage = null;
+      _isConnecting = true;
+    });
+
+    // Always fetch hostname from router after login
+    try {
+      final customName = _nameController.text.trim().isEmpty
+          ? null
+          : _nameController.text.trim();
+      final loginSuccess = await widget.appState.login(
+        hostWithPort,
+        user,
+        pass,
+        effectiveUseHttps,
+        fromRouter: false,
+        routerName: customName,
+        createNewProfile: true,
+        context: context,
+      );
+      if (!mounted) return;
+
+      if (!loginSuccess) {
+        if (widget.appState.lastAuthStatus == AuthStatus.missingUbusEndpoint) {
+          setState(() {
+            _errorMessage = widget.appState.errorMessage;
+            _isConnecting = false;
+          });
+          final installed = await UhttpdModUbusSetupDialog.show(
+            context,
+            appState: widget.appState,
+            ipAddress: hostWithPort,
+            username: user,
+            password: pass,
+            useHttps:
+                widget.appState.lastAuthResult?.actualUseHttps ??
+                effectiveUseHttps,
+            routerName: customName,
+          );
+          if (installed == true && mounted) {
+            Navigator.pop(context, true);
+          }
+          return;
+        }
+        setState(() {
+          final msg = widget.appState.errorMessage;
+          _errorMessage = (msg != null && msg.trim().isNotEmpty)
+              ? msg
+              : 'Failed to connect: Invalid credentials or host unreachable.';
+          _isConnecting = false;
+        });
+        return;
+      }
+
+      // Do NOT addRouter here; login already adds it if needed
+      Navigator.pop(context, true);
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _errorMessage =
+              'Failed to connect: ${AuthDiagnosticsSanitizer.redactSensitiveText(e.toString())}';
+          _isConnecting = false;
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context);
+    return AlertDialog(
+      insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 60),
+      content: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 400),
+        child: AutofillGroup(
+          child: Form(
+            key: _formKey,
+            child: SingleChildScrollView(
+              child: Padding(
+                padding: const EdgeInsets.only(top: 32),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    TextFormField(
+                      controller: _nameController,
+                      decoration: InputDecoration(
+                        labelText:
+                            l10n?.manageRouterProfileName ??
+                            'Profile Name (Optional)',
+                        border: const OutlineInputBorder(),
+                        prefixIcon: const Icon(Icons.label_outline_rounded),
+                        helperText:
+                            l10n?.manageRouterProfileNameHint ??
+                            'e.g. Home Lab, Living Room, Travel Router',
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                    RouterAddressField(
+                      fieldKey: const ValueKey('add_router_ip_field'),
+                      toggleRowKey: const ValueKey(
+                        'add_router_https_toggle_row',
+                      ),
+                      expandToggleKey: const ValueKey(
+                        'add_router_https_expand_toggle',
+                      ),
+                      collapseToggleKey: const ValueKey(
+                        'add_router_https_collapse_btn',
+                      ),
+                      toggleKey: const ValueKey('add_router_https_toggle'),
+                      controller: _ipController,
+                      useHttps: _useHttps,
+                      enabled: !_isConnecting,
+                      compact: true,
+                      borderRadius: 10,
+                      labelText: l10n?.routerAddressLabel ?? 'Router Address',
+                      helperText:
+                          l10n?.loginRouterAddressHelper ??
+                          'e.g. 192.168.1.1, router.local:8080',
+                      onHttpsChanged: (value) {
+                        setState(() {
+                          _useHttps = value;
+                          _errorMessage = null;
+                        });
+                      },
+                      validator: (value) {
+                        if (value == null || value.isEmpty) {
+                          return l10n?.loginRequiredField ??
+                              'This field is required';
+                        }
+                        final parsed = UrlParser.parse(value);
+                        if (!parsed.isValid) {
+                          return parsed.error ??
+                              (l10n?.loginInvalidAddress ??
+                                  'Invalid address format');
+                        }
+                        return null;
+                      },
+                    ),
+                    const SizedBox(height: 20),
+                    TextFormField(
+                      controller: _userController,
+                      decoration: InputDecoration(
+                        labelText: l10n?.usernameLabel ?? 'Username',
+                        border: const OutlineInputBorder(),
+                        prefixIcon: const Icon(Icons.person_outline),
+                        helperText:
+                            l10n?.loginUsernameHelper ??
+                            'Default is usually root',
+                      ),
+                      validator: (v) => v == null || v.isEmpty
+                          ? (l10n?.loginRequiredField ??
+                                'This field is required')
+                          : null,
+                      autofillHints: const [AutofillHints.username],
+                    ),
+                    const SizedBox(height: 20),
+                    TextFormField(
+                      controller: _passController,
+                      decoration: InputDecoration(
+                        labelText: l10n?.passwordLabel ?? 'Password',
+                        border: const OutlineInputBorder(),
+                        prefixIcon: const Icon(Icons.lock_outline),
+                        helperText:
+                            l10n?.loginPasswordHelper ?? 'Your router password',
+                        suffixIcon: IconButton(
+                          icon: Icon(
+                            _obscureText
+                                ? Icons.visibility_off_outlined
+                                : Icons.visibility_outlined,
+                          ),
+                          onPressed: () =>
+                              setState(() => _obscureText = !_obscureText),
+                          tooltip: _obscureText
+                              ? (l10n?.loginShowPassword ?? 'Show password')
+                              : (l10n?.loginHidePassword ?? 'Hide password'),
+                        ),
+                      ),
+                      obscureText: _obscureText,
+                      autofillHints: const [AutofillHints.password],
+                    ),
+                    if (_errorMessage != null) ...[
+                      const SizedBox(height: 16),
+                      Container(
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(
+                          color: Theme.of(
+                            context,
+                          ).colorScheme.errorContainer.withValues(alpha: 1),
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.error_outline,
+                              color: Theme.of(
+                                context,
+                              ).colorScheme.onErrorContainer,
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Text(
+                                _errorMessage!,
+                                style: Theme.of(context).textTheme.bodyMedium
+                                    ?.copyWith(
+                                      color: Theme.of(
+                                        context,
+                                      ).colorScheme.onErrorContainer,
+                                    ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                    const SizedBox(height: 28),
+                    SizedBox(
+                      width: double.infinity,
+                      child: ElevatedButton(
+                        onPressed: _isConnecting ? null : _submit,
+                        style: ElevatedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(vertical: 18),
+                          textStyle: const TextStyle(
+                            fontSize: 18,
+                            fontWeight: FontWeight.bold,
+                          ),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(14),
+                          ),
+                          elevation: 4,
+                          backgroundColor: Theme.of(
+                            context,
+                          ).colorScheme.primary,
+                          foregroundColor: Theme.of(
+                            context,
+                          ).colorScheme.onPrimary,
+                        ),
+                        child: _isConnecting
+                            ? Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  SizedBox(
+                                    width: 22,
+                                    height: 22,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 3,
+                                      valueColor: AlwaysStoppedAnimation<Color>(
+                                        Theme.of(context).colorScheme.onPrimary,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 12),
+                                  Text(
+                                    l10n?.manageRouterConnecting ??
+                                        'Connecting...',
+                                  ),
+                                ],
+                              )
+                            : Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  const Icon(Icons.add),
+                                  const SizedBox(width: 12),
+                                  Text(l10n?.actionAdd ?? 'Add'),
+                                ],
+                              ),
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                  ],
+                ),
+              ),
+            ),
           ),
         ),
       ),

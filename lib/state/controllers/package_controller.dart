@@ -9,6 +9,7 @@ import 'package:flutter/foundation.dart';
 import 'package:yet_another_luci_app/models/router_capabilities.dart';
 import 'package:yet_another_luci_app/models/rpc_result.dart';
 import 'package:yet_another_luci_app/modules/package_manager/models/package_info.dart';
+import 'package:yet_another_luci_app/services/api_service.dart';
 import 'package:yet_another_luci_app/services/interfaces/api_service_interface.dart';
 import 'package:yet_another_luci_app/services/interfaces/auth_service_interface.dart';
 import 'package:yet_another_luci_app/services/router_service.dart';
@@ -43,13 +44,15 @@ class PackageController {
     required bool Function() reviewerModeRef,
     required Future<void> Function() refreshDashboard,
     required Future<void> Function() redetectCapabilities,
+    VoidCallback? clearOptionalUciCache,
   }) : _apiServiceRef = apiServiceRef,
        _authServiceRef = authServiceRef,
        _routerServiceRef = routerServiceRef,
        _capabilitiesRef = capabilitiesRef,
        _reviewerModeRef = reviewerModeRef,
        _refreshDashboard = refreshDashboard,
-       _redetectCapabilities = redetectCapabilities;
+       _redetectCapabilities = redetectCapabilities,
+       _clearOptionalUciCache = clearOptionalUciCache;
 
   // Accessor closures — avoid holding stale references after router switch
   final IApiService? Function() _apiServiceRef;
@@ -59,6 +62,7 @@ class PackageController {
   final bool Function() _reviewerModeRef;
   final Future<void> Function() _refreshDashboard;
   final Future<void> Function() _redetectCapabilities;
+  final VoidCallback? _clearOptionalUciCache;
 
   // ── Convenience accessors ──────────────────────────────────────
 
@@ -197,6 +201,7 @@ class PackageController {
     final sysauth = _sysauth!;
     final useHttps = _useHttps;
     var engine = _engine;
+    bool sawPermissionDenied = false;
 
     // 1. Primary: LuCI streaming cgi-exec for /usr/libexec/package-manager-call list-installed
     // This bypasses the 256KB rpcd buffer limit (RPC_FILE_MAX_SIZE) that causes file.exec to fail
@@ -254,6 +259,9 @@ class PackageController {
         },
       );
 
+      if (helperRpc is List && helperRpc.isNotEmpty && helperRpc[0] == 6) {
+        sawPermissionDenied = true;
+      }
       if (helperRpc is List && helperRpc.length > 1 && helperRpc[0] == 0) {
         final data = helperRpc[1];
         if (data is Map && data['stdout'] != null) {
@@ -300,6 +308,9 @@ class PackageController {
         params: {'command': cmd, 'params': listArgs},
       );
 
+      if (rawRpc is List && rawRpc.isNotEmpty && rawRpc[0] == 6) {
+        sawPermissionDenied = true;
+      }
       if (rawRpc is List && rawRpc.length > 1 && rawRpc[0] == 0) {
         final data = rawRpc[1];
         if (data is Map && data['stdout'] != null) {
@@ -356,6 +367,9 @@ class PackageController {
         params: {'path': path},
       );
 
+      if (readRpc is List && readRpc.isNotEmpty && readRpc[0] == 6) {
+        sawPermissionDenied = true;
+      }
       if (readRpc is List && readRpc.length > 1 && readRpc[0] == 0) {
         final data = readRpc[1];
         if (data is Map && data['data'] != null) {
@@ -371,7 +385,11 @@ class PackageController {
       }
     } catch (_) {}
 
-    return RpcResult.failed('Could not read installed packages from router.');
+    return sawPermissionDenied
+        ? RpcResult.permissionDenied(
+            'Permission denied (ubus code 6) reading installed packages.',
+          )
+        : RpcResult.failed('Could not read installed packages from router.');
   }
 
   /// Backward-compatible method returning raw data payload
@@ -743,72 +761,157 @@ class PackageController {
         combinedLower.contains('no space left on device');
   }
 
+  static ({Map<String, dynamic> json, String preamble})?
+  _extractHelperJsonPayload(String trimmed) {
+    if (trimmed.isEmpty) return null;
+
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        final decoded = jsonDecode(trimmed);
+        if (decoded is Map) {
+          return (json: Map<String, dynamic>.from(decoded), preamble: '');
+        }
+      } catch (_) {}
+    }
+
+    // With stderr=1, package managers or shell wrappers may emit warning lines
+    // before dumping the trailing JSON status object.
+    final lastOpenBrace = trimmed.lastIndexOf('{');
+    if (lastOpenBrace != -1 && trimmed.endsWith('}')) {
+      final candidate = trimmed.substring(lastOpenBrace).trim();
+      try {
+        final decoded = jsonDecode(candidate);
+        if (decoded is Map &&
+            (decoded.containsKey('code') || decoded.containsKey('pkmcmd'))) {
+          final preamble = trimmed.substring(0, lastOpenBrace).trim();
+          return (json: Map<String, dynamic>.from(decoded), preamble: preamble);
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
   static PackageUpgradeExecutionResult _parseDetailedHelperOutputString({
     required String raw,
     required String packageName,
     required String fallbackCommandLine,
   }) {
     final trimmed = raw.trim();
-    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
-      try {
-        final decoded = jsonDecode(trimmed);
-        if (decoded is Map) {
-          final json = Map<String, dynamic>.from(decoded);
-          final innerCode = json['code'] is num
-              ? (json['code'] as num).toInt()
-              : (int.tryParse('${json['code']}') ?? 0);
-          final pkmcmd = json['pkmcmd']?.toString().trim();
-          final innerStderr = json['stderr']?.toString().trim() ?? '';
-          final innerStdout = json['stdout']?.toString().trim() ?? '';
-          final cmdLine = (pkmcmd != null && pkmcmd.isNotEmpty)
-              ? pkmcmd
-              : fallbackCommandLine;
+    final extracted = _extractHelperJsonPayload(trimmed);
+    if (extracted != null) {
+      final json = extracted.json;
+      final preamble = extracted.preamble;
+      final innerCode = json['code'] is num
+          ? (json['code'] as num).toInt()
+          : (int.tryParse('${json['code']}') ?? 0);
+      final pkmcmd = json['pkmcmd']?.toString().trim();
+      final rawStderr = json['stderr']?.toString().trim() ?? '';
+      final innerStderr =
+          (preamble.isNotEmpty &&
+              innerCode != 0 &&
+              !rawStderr.contains(preamble))
+          ? (rawStderr.isEmpty ? preamble : '$preamble\n$rawStderr')
+          : rawStderr;
+      final innerStdout = json['stdout']?.toString().trim() ?? '';
+      final cmdLine = (pkmcmd != null && pkmcmd.isNotEmpty)
+          ? pkmcmd
+          : fallbackCommandLine;
 
-          if (innerCode != 0) {
-            final err = innerStderr.isNotEmpty
-                ? innerStderr
-                : (innerStdout.isNotEmpty
-                      ? innerStdout
-                      : 'Package manager command failed (exit code $innerCode)');
-            final RpcResult<String> rpc;
-            if (innerCode == 127) {
-              rpc = RpcResult.methodNotFound(err);
-            } else if (innerCode == 126 ||
-                err.toLowerCase().contains('permission denied')) {
-              rpc = RpcResult.permissionDenied(err);
-            } else {
-              rpc = RpcResult.failed(err, code: innerCode);
-            }
-            return PackageUpgradeExecutionResult(
-              packageName: packageName,
-              rpcResult: rpc,
-              commandLine: cmdLine,
-              stdout: innerStdout,
-              stderr: innerStderr,
-              exitCode: innerCode,
-              isFatalSystemError: _isFatalSystemFailure(
-                rpc,
-                innerStdout,
-                innerStderr,
-              ),
-            );
-          }
-
-          return PackageUpgradeExecutionResult(
-            packageName: packageName,
-            rpcResult: RpcResult.success(
-              innerStdout.isNotEmpty
+      if (innerCode != 0) {
+        final err = innerStderr.isNotEmpty
+            ? innerStderr
+            : (innerStdout.isNotEmpty
                   ? innerStdout
-                  : 'Action completed successfully',
-            ),
-            commandLine: cmdLine,
-            stdout: innerStdout,
-            stderr: innerStderr,
-            exitCode: 0,
-            alreadyUpToDate: _isAlreadyUpToDateOutput(innerStdout, innerStderr),
-          );
+                  : 'Package manager command failed (exit code $innerCode)');
+        final RpcResult<String> rpc;
+        if (innerCode == 127) {
+          rpc = RpcResult.methodNotFound(err);
+        } else if (innerCode == 126 ||
+            err.toLowerCase().contains('permission denied')) {
+          rpc = RpcResult.permissionDenied(err);
+        } else {
+          rpc = RpcResult.failed(err, code: innerCode);
         }
-      } catch (_) {}
+        return PackageUpgradeExecutionResult(
+          packageName: packageName,
+          rpcResult: rpc,
+          commandLine: cmdLine,
+          stdout: innerStdout,
+          stderr: innerStderr,
+          exitCode: innerCode,
+          isFatalSystemError: _isFatalSystemFailure(
+            rpc,
+            innerStdout,
+            innerStderr,
+          ),
+        );
+      }
+
+      return PackageUpgradeExecutionResult(
+        packageName: packageName,
+        rpcResult: RpcResult.success(
+          innerStdout.isNotEmpty
+              ? innerStdout
+              : 'Action completed successfully',
+        ),
+        commandLine: cmdLine,
+        stdout: innerStdout,
+        stderr: innerStderr,
+        exitCode: 0,
+        alreadyUpToDate: _isAlreadyUpToDateOutput(innerStdout, innerStderr),
+      );
+    }
+
+    final lower = trimmed.toLowerCase();
+    if (lower.contains('not found') ||
+        lower.contains('no such file') ||
+        lower.contains('command not found') ||
+        lower.contains("can't open")) {
+      final rpc = RpcResult<String>.methodNotFound(trimmed);
+      return PackageUpgradeExecutionResult(
+        packageName: packageName,
+        rpcResult: rpc,
+        commandLine: fallbackCommandLine,
+        stderr: trimmed,
+        exitCode: 127,
+        isFatalSystemError: _isFatalSystemFailure(rpc, '', trimmed),
+      );
+    }
+
+    if (lower.contains('permission denied') ||
+        lower.contains('access denied') ||
+        lower.contains('unauthorized') ||
+        lower.contains('not authorized') ||
+        lower.contains('session expired')) {
+      final rpc = RpcResult<String>.permissionDenied(trimmed);
+      return PackageUpgradeExecutionResult(
+        packageName: packageName,
+        rpcResult: rpc,
+        commandLine: fallbackCommandLine,
+        stderr: trimmed,
+        exitCode: 126,
+        isFatalSystemError: _isFatalSystemFailure(rpc, '', trimmed),
+      );
+    }
+
+    if (lower.contains('usage:') ||
+        lower.contains('error:') ||
+        lower.contains('collected errors') ||
+        lower.contains('opkg_install_cmd') ||
+        lower.contains('unable to select') ||
+        lower.contains('unknown package') ||
+        lower.contains('failed to acquire lock') ||
+        lower.contains('no space left') ||
+        lower.contains('read-only file system')) {
+      final rpc = RpcResult<String>.failed(trimmed, code: 1);
+      return PackageUpgradeExecutionResult(
+        packageName: packageName,
+        rpcResult: rpc,
+        commandLine: fallbackCommandLine,
+        stderr: trimmed,
+        exitCode: 1,
+        isFatalSystemError: _isFatalSystemFailure(rpc, '', trimmed),
+      );
     }
 
     final rpc = RpcResult.success(
@@ -1241,6 +1344,37 @@ class PackageController {
       helperArgs = [action];
     }
 
+    Future<void> onActionSucceeded() async {
+      if (action == 'install' || action == 'remove') {
+        _clearOptionalUciCache?.call();
+      }
+      if (refreshDashboardOnSuccess) {
+        await _refreshDashboard();
+      }
+    }
+
+    Future<dynamic> callExecWithLongTimeout(Map<String, dynamic> params) {
+      if (api is RealApiService) {
+        return api.callWithTimeout(
+          ip,
+          sysauth,
+          useHttps,
+          object: 'file',
+          method: 'exec',
+          params: params,
+          receiveTimeout: const Duration(seconds: 90),
+        );
+      }
+      return api.call(
+        ip,
+        sysauth,
+        useHttps,
+        object: 'file',
+        method: 'exec',
+        params: params,
+      );
+    }
+
     // 1. LuCI universal backend via streaming cgi-exec:
     try {
       final cgiRes = await api.execDirectCgi(
@@ -1261,27 +1395,23 @@ class PackageController {
             packageName: cleanPkg,
             fallbackCommandLine: fallbackCmdLine,
           );
-          if (parsed.isSuccess && refreshDashboardOnSuccess) {
-            await _refreshDashboard();
+          if (!parsed.rpcResult.isMethodNotFound &&
+              !parsed.rpcResult.isPermissionDenied) {
+            if (parsed.isSuccess) {
+              await onActionSucceeded();
+            }
+            return parsed;
           }
-          return parsed;
         }
       }
     } catch (_) {}
 
     // 2. Secondary fallback: file.exec /usr/libexec/package-manager-call
     try {
-      final helperRpc = await api.call(
-        ip,
-        sysauth,
-        useHttps,
-        object: 'file',
-        method: 'exec',
-        params: {
-          'command': '/usr/libexec/package-manager-call',
-          'params': helperArgs,
-        },
-      );
+      final helperRpc = await callExecWithLongTimeout({
+        'command': '/usr/libexec/package-manager-call',
+        'params': helperArgs,
+      });
 
       final parsedHelper = _parseDetailedHelperRpc(
         rpcResponse: helperRpc,
@@ -1289,8 +1419,8 @@ class PackageController {
         fallbackCommandLine: fallbackCmdLine,
       );
       if (!parsedHelper.rpcResult.isMethodNotFound) {
-        if (parsedHelper.isSuccess && refreshDashboardOnSuccess) {
-          await _refreshDashboard();
+        if (parsedHelper.isSuccess) {
+          await onActionSucceeded();
         }
         return parsedHelper;
       }
@@ -1313,14 +1443,10 @@ class PackageController {
       }
 
       final directCmdLine = '$cmd ${rawArgs.join(' ')}';
-      final rawRpc = await api.call(
-        ip,
-        sysauth,
-        useHttps,
-        object: 'file',
-        method: 'exec',
-        params: {'command': cmd, 'params': rawArgs},
-      );
+      final rawRpc = await callExecWithLongTimeout({
+        'command': cmd,
+        'params': rawArgs,
+      });
 
       String rawStdout = '';
       String rawStderr = '';
@@ -1346,8 +1472,8 @@ class PackageController {
         unawaited(_redetectCapabilities());
       }
 
-      if (result.isSuccess && refreshDashboardOnSuccess) {
-        await _refreshDashboard();
+      if (result.isSuccess) {
+        await onActionSucceeded();
       }
 
       return PackageUpgradeExecutionResult(

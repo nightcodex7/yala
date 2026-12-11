@@ -563,5 +563,88 @@ void main() {
 
       expect(tapCount, equals(1));
     });
+
+    testWidgets(
+      '13. Collapses cleanly to SizedBox.shrink for 0/0 unconfigured inactive state',
+      (tester) async {
+        const zeroQueue = SqmQueue(
+          name: 'sqm1',
+          enabled: true,
+          interface: 'wan',
+          download: 0,
+          upload: 0,
+          qdisc: 'cake',
+        );
+        final mockController = _TestSqmController(
+          'test-router',
+          initialState: const SqmState(
+            isInstalled: true,
+            isServiceRunning: false,
+            operatingState: SqmOperatingState.inactive,
+            queues: [zeroQueue],
+          ),
+        );
+
+        await tester.pumpWidget(
+          _wrapWidget(
+            overrides: [
+              sqmControllerProvider(
+                'test-router',
+              ).overrideWith((ref) => mockController),
+            ],
+            child: const SqmDashboardCard(routerId: 'test-router'),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(const Key('sqm_dashboard_card')), findsNothing);
+      },
+    );
+
+    testWidgets(
+      '14. primaryQueue prefers enabled configured WAN queue over unconfigured template',
+      (tester) async {
+        const unconfiguredTemplate = SqmQueue(
+          name: 'eth0',
+          enabled: false,
+          interface: 'eth0',
+          download: 0,
+          upload: 0,
+        );
+        const activeWan = SqmQueue(
+          name: 'sqm1',
+          enabled: true,
+          interface: 'wan',
+          download: 80000,
+          upload: 15000,
+          qdisc: 'cake',
+        );
+        final mockController = _TestSqmController(
+          'test-router',
+          initialState: const SqmState(
+            isInstalled: true,
+            isServiceRunning: true,
+            operatingState: SqmOperatingState.active,
+            primaryWanInterface: 'wan',
+            queues: [unconfiguredTemplate, activeWan],
+          ),
+        );
+
+        await tester.pumpWidget(
+          _wrapWidget(
+            overrides: [
+              sqmControllerProvider(
+                'test-router',
+              ).overrideWith((ref) => mockController),
+            ],
+            child: const SqmDashboardCard(routerId: 'test-router'),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('wan • CAKE'), findsOneWidget);
+        expect(find.text('↓80 / ↑15 M'), findsOneWidget);
+      },
+    );
   });
 }

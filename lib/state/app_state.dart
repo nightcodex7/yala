@@ -27,10 +27,15 @@ import 'package:yet_another_luci_app/models/client_speed_limit.dart';
 import 'package:yet_another_luci_app/modules/parental_controls/models/parental_profile.dart';
 import 'package:yet_another_luci_app/modules/parental_controls/models/parental_controls_store.dart';
 import 'package:yet_another_luci_app/modules/parental_controls/controllers/parental_controls_controller.dart';
+import 'package:yet_another_luci_app/modules/adguard_home/controllers/adguard_controller.dart';
+import 'package:yet_another_luci_app/modules/diagnostics/controllers/speed_test_controller.dart';
+import 'package:yet_another_luci_app/modules/sqm/controllers/sqm_controller.dart';
 import 'package:yet_another_luci_app/models/router.dart' as model;
+import 'package:yet_another_luci_app/models/biometric_preferences.dart';
 import 'package:yet_another_luci_app/models/dashboard_preferences.dart';
 import 'package:yet_another_luci_app/services/interfaces/auth_service_interface.dart';
 import 'package:yet_another_luci_app/services/interfaces/api_service_interface.dart';
+import 'package:yet_another_luci_app/services/interfaces/biometric_auth_service_interface.dart';
 import 'package:yet_another_luci_app/services/interfaces/ssh_service_interface.dart';
 import 'package:yet_another_luci_app/services/api_service.dart';
 import 'package:yet_another_luci_app/services/operation_queue.dart';
@@ -43,18 +48,87 @@ import 'package:yet_another_luci_app/models/router_capabilities.dart';
 import 'package:yet_another_luci_app/models/network_topology.dart';
 import 'package:yet_another_luci_app/models/network_access_policy.dart';
 import 'package:yet_another_luci_app/modules/firewall_security/models/firewall_info.dart';
+import 'package:yet_another_luci_app/modules/firewall_security/utils/firewall_validator.dart';
 import 'package:yet_another_luci_app/modules/services_system/models/ddns_info.dart';
 import 'package:yet_another_luci_app/modules/sqm/models/sqm_queue.dart';
 import 'package:yet_another_luci_app/modules/wireless_management/models/wireless_info.dart';
 import 'package:yet_another_luci_app/modules/dhcp_dns/models/dhcp_dns_info.dart';
 import 'package:yet_another_luci_app/modules/diagnostics/models/flush_dns_result.dart';
+import 'package:yet_another_luci_app/modules/ssh_console/models/ssh_profile_config.dart';
 import 'package:yet_another_luci_app/utils/self_device_guard.dart';
+import 'package:yet_another_luci_app/utils/ssh_connection_resolver.dart';
 import 'package:yet_another_luci_app/modules/firewall_security/services/firewall_policy_translator.dart';
 import 'package:yet_another_luci_app/services/client_policy_schedule_service.dart';
 import 'package:yet_another_luci_app/services/mock_api_service.dart';
+import 'package:yet_another_luci_app/services/local_network_permission_service.dart';
 import 'package:yet_another_luci_app/utils/client_naming_helper.dart';
+import 'package:yet_another_luci_app/utils/ssh_foreground_diagnostics.dart';
+import 'package:yet_another_luci_app/utils/ssh_target_helper.dart';
 
 enum RouterConnectionStatus { connected, reconnecting, disconnected }
+
+enum RpcRepairMethod { verifiedAlready, httpRpc, sshFallback, mock, none }
+
+enum RpcRepairFailureReason {
+  noRouter,
+  missingPassword,
+  sshDisabled,
+  sshPasswordAuthDisabled,
+  sshAuthFailed,
+  sshConnectionRefused,
+  sshTimedOut,
+  localNetworkPermissionBlocked,
+  sshUnreachable,
+  aclWriteFailed,
+  notRoot,
+  notUhttpdServer,
+  noPackageManager,
+  readOnlyFilesystem,
+  insufficientSpace,
+  packageFeedUnreachable,
+  packageNotFound,
+  packageManagerLocked,
+  packageInstallFailed,
+  uhttpdConfigFailed,
+  serviceRestartFailed,
+  postRepairVerificationFailed,
+  sshUncertainOutcome,
+  unknown,
+}
+
+class RpcRepairResult {
+  final bool success;
+  final RpcRepairMethod method;
+  final RpcRepairFailureReason? failureReason;
+  final int? sshPort;
+  final String? diagnosticMessage;
+  final String? warningMessage;
+
+  const RpcRepairResult({
+    required this.success,
+    required this.method,
+    this.failureReason,
+    this.sshPort,
+    this.diagnosticMessage,
+    this.warningMessage,
+  });
+
+  const RpcRepairResult.success(
+    this.method, {
+    this.sshPort,
+    this.warningMessage,
+  }) : success = true,
+       failureReason = null,
+       diagnosticMessage = null;
+
+  const RpcRepairResult.failure(
+    RpcRepairFailureReason this.failureReason,
+    String this.diagnosticMessage, {
+    this.method = RpcRepairMethod.none,
+    this.sshPort,
+  }) : success = false,
+       warningMessage = null;
+}
 
 class _RouterCommand {
   final String command;
@@ -63,25 +137,84 @@ class _RouterCommand {
   const _RouterCommand(this.command, this.args);
 }
 
+class _RepairExecutionScope {
+  final model.Router? router;
+  final IApiService? apiService;
+  final IAuthService? authService;
+  final int sessionEpoch;
+  final int sshGeneration;
+  final bool wasReviewerMode;
+
+  const _RepairExecutionScope({
+    required this.router,
+    required this.apiService,
+    required this.authService,
+    required this.sessionEpoch,
+    required this.sshGeneration,
+    required this.wasReviewerMode,
+  });
+
+  String get routerId => router?.id ?? '_no_router_';
+  String get dedupKey => '$routerId|$sessionEpoch|$sshGeneration';
+}
+
 class AppState extends ChangeNotifier {
   static AppState? _instance;
 
   late final SecureStorageService _secureStorageService;
   IApiService? _apiService;
   IAuthService? _authService;
+  IBiometricAuthService? _biometricAuthService;
   ISshService? _sshService;
   RouterService? _routerService;
+  int _lifecycleBackgroundEpoch = 0;
 
   ISshService? get sshService => _sshService;
+  IBiometricAuthService? get biometricAuthService => _biometricAuthService;
+  int get lifecycleBackgroundEpoch => _lifecycleBackgroundEpoch;
 
   @visibleForTesting
-  void setSshServiceForTesting(ISshService service) => _sshService = service;
+  void setSshServiceForTesting(ISshService service) {
+    _sshService = service;
+    _sshResolver.invalidateAll();
+  }
 
   @visibleForTesting
-  void setApiServiceForTesting(IApiService service) => _apiService = service;
+  void setApiServiceForTesting(IApiService service) {
+    _apiService = service;
+    _sshResolver.invalidateAll();
+  }
 
   @visibleForTesting
-  void setAuthServiceForTesting(IAuthService service) => _authService = service;
+  void setAuthServiceForTesting(IAuthService service) {
+    _authService = service;
+    _sshResolver.invalidateAll();
+  }
+
+  @visibleForTesting
+  void resetSshCachesForTesting() {
+    _sshResolver.invalidateAll();
+    _dashboardController?.clearSshFallbackCache();
+  }
+
+  @visibleForTesting
+  void setBiometricAuthServiceForTesting(IBiometricAuthService service) =>
+      _biometricAuthService = service;
+
+  @visibleForTesting
+  void setBiometricPreferencesForTesting(BiometricPreferences prefs) {
+    _sessionController?.setBiometricPreferencesForTesting(prefs);
+  }
+
+  @visibleForTesting
+  void setBiometricPreferencesHydratedForTesting(bool hydrated) {
+    _sessionController?.setBiometricPreferencesHydratedForTesting(hydrated);
+  }
+
+  @visibleForTesting
+  void resetBiometricLoginAttemptsForTesting() {
+    _sessionController?.resetBiometricLoginAttemptsForTesting();
+  }
 
   @visibleForTesting
   void setDashboardDataForTesting(Map<String, dynamic>? data) {
@@ -94,6 +227,10 @@ class AppState extends ChangeNotifier {
     _dashboardController?.setIsDashboardLoadingForTesting(loading);
     notifyListeners();
   }
+
+  @visibleForTesting
+  DashboardController get dashboardControllerForTesting =>
+      _dashboardController!;
 
   @visibleForTesting
   void setCapabilitiesForTesting(RouterCapabilities? capabilities) {
@@ -150,7 +287,18 @@ class AppState extends ChangeNotifier {
     return caps != null &&
         !caps.probeFailed &&
         caps.ubusObjects.isNotEmpty &&
-        (!caps.isRpcComplete) &&
+        (!caps.isRpcVerified) &&
+        !reviewerModeEnabled;
+  }
+
+  /// Whether package-manager operations lack both stock `luci-app-package-manager`
+  /// permissions and general `/bin/sh` execution permissions.
+  bool get isMissingPackageManagerPermissions {
+    final caps = capabilities;
+    return caps != null &&
+        !caps.probeFailed &&
+        caps.ubusObjects.isNotEmpty &&
+        (!caps.hasPackageManagerAccess) &&
         !reviewerModeEnabled;
   }
 
@@ -184,17 +332,39 @@ class AppState extends ChangeNotifier {
   int get accessControlCountdownSeconds =>
       _networkActionsController?.accessControlCountdownSeconds ?? 25;
 
-  // Theme mode state
+  // Appearance state
+  AppAppearanceSettings get appearance =>
+      _sessionController?.appearance ?? const AppAppearanceSettings();
   ThemeMode get themeMode => _sessionController?.themeMode ?? ThemeMode.system;
   AppThemePalette get themePalette =>
       _sessionController?.themePalette ?? AppThemePalette.amber;
   bool get useDynamicTheme => _sessionController?.useDynamicTheme ?? false;
+  String? get customAccentHex => _sessionController?.customAccentHex;
+  Color? get customAccentColor => _sessionController?.customAccentColor;
+  bool get amoledPitchBlack => _sessionController?.amoledPitchBlack ?? false;
 
-  // Pre-hydrated Monet dynamic colors (Android 12+)
+  bool get customAccentSaveInProgress =>
+      _sessionController?.customAccentSaveInProgress ?? false;
+  bool get lastCustomAccentSaveFailed =>
+      _sessionController?.lastCustomAccentSaveFailed ?? false;
+  String? get failedCustomAccentHex =>
+      _sessionController?.failedCustomAccentHex;
+  void clearCustomAccentSaveError() =>
+      _sessionController?.clearCustomAccentSaveError();
+
+  // Pre-hydrated Monet dynamic colors & availability
+  DynamicColorPair get dynamicColorPair =>
+      _sessionController?.dynamicColorPair ?? const DynamicColorPair();
+  DynamicColorAvailability get dynamicColorAvailability =>
+      _sessionController?.dynamicColorAvailability ??
+      DynamicColorAvailability.unknown;
   ColorScheme? get preloadedLightDynamic =>
       _sessionController?.preloadedLightDynamic;
   ColorScheme? get preloadedDarkDynamic =>
       _sessionController?.preloadedDarkDynamic;
+
+  @visibleForTesting
+  SessionController? get sessionControllerForTesting => _sessionController;
 
   // Selected locale (null = System default)
   Locale? get locale => _sessionController?.locale;
@@ -207,11 +377,58 @@ class AppState extends ChangeNotifier {
   DashboardPreferences get dashboardPreferences =>
       _sessionController?.dashboardPreferences ?? DashboardPreferences();
 
+  // Biometric security preferences state
+  static const int maxBiometricLoginAttempts =
+      SessionController.maxBiometricLoginAttempts;
+  BiometricPreferences get biometricPreferences =>
+      _sessionController?.biometricPreferences ?? const BiometricPreferences();
+  bool get isBiometricPreferencesHydrated =>
+      _sessionController?.isBiometricPreferencesHydrated ?? false;
+  int get biometricLoginFailureCount =>
+      _sessionController?.biometricLoginFailureCount ?? 0;
+  int get remainingBiometricLoginAttempts =>
+      _sessionController?.remainingBiometricLoginAttempts ??
+      maxBiometricLoginAttempts;
+  bool get isBiometricLoginLockedForSession =>
+      _sessionController?.isBiometricLoginLockedForSession ?? false;
+  bool get osSecurityUnavailableForSession =>
+      _sessionController?.osSecurityUnavailableForSession ?? false;
+  bool get isBiometricOrDeviceLockBlockedForSession =>
+      _sessionController?.isBiometricOrDeviceLockBlockedForSession ?? false;
+  bool get pendingBiometricResetPopup =>
+      _sessionController?.pendingBiometricResetPopup ?? false;
+  bool consumePendingBiometricResetPopup() =>
+      _sessionController?.consumePendingBiometricResetPopup() ?? false;
+  void setOsSecurityUnavailableForSession(
+    bool unavailable, {
+    bool notify = true,
+  }) => _sessionController?.setOsSecurityUnavailableForSession(
+    unavailable,
+    notify: notify,
+  );
+  Future<bool> resetBiometricProtectionsDueToMissingOsSecurity() =>
+      _sessionController?.resetBiometricProtectionsDueToMissingOsSecurity() ??
+      Future<bool>.value(false);
+  bool recordBiometricLoginFailure() =>
+      _sessionController?.recordBiometricLoginFailure() ?? false;
+  void lockBiometricLoginForSession() =>
+      _sessionController?.lockBiometricLoginForSession();
+  void resetBiometricLoginFailureCount() =>
+      _sessionController?.resetBiometricLoginFailureCount();
+
   model.Router? _selectedRouterForTesting;
 
   @visibleForTesting
   void setSelectedRouterForTesting(model.Router? router) {
+    final prev = selectedRouter;
     _selectedRouterForTesting = router;
+    if (prev?.id != router?.id ||
+        prev?.ipAddress != router?.ipAddress ||
+        prev?.username != router?.username ||
+        prev?.useHttps != router?.useHttps) {
+      _sessionEpoch++;
+      _sshResolver.invalidateAll();
+    }
     notifyListeners();
   }
 
@@ -300,7 +517,113 @@ class AppState extends ChangeNotifier {
       _initCompleter.isCompleted ? Future<void>.value() : _initCompleter.future;
 
   AppState._() {
+    _sshResolver = SshConnectionResolver(
+      storageRef: () => _secureStorageService,
+      activeRouterRef: () => selectedRouter,
+      sysauthRef: () => sysauth,
+      apiServiceRef: () => _apiService,
+      reviewerModeRef: () => reviewerModeEnabled,
+    );
+    SecureStorageService.registerSshRevocationListener(
+      _handleSshNamespaceRevoked,
+    );
     _initialize();
+  }
+
+  late final SshConnectionResolver _sshResolver;
+
+  void _handleSshNamespaceRevoked() {
+    _sshResolver.invalidateAll();
+    _dashboardController?.clearSshFallbackCache();
+    _sshConfigRevision++;
+  }
+
+  int _sshConfigRevision = 0;
+
+  /// Monotonically incremented whenever SSH profile configs or session scopes change.
+  int get sshConfigRevision => _sshConfigRevision;
+
+  SshProfileMetadata? getSshMetadata(String routerId) =>
+      _sshResolver.getCachedMetadata(routerId);
+
+  SshPortResolution? getLastSshPortResolution(String routerId) =>
+      _sshResolver.getLastPortResolution(routerId);
+
+  SshPortResolution? getLastAutoSshPortResolution(String routerId) =>
+      _sshResolver.getLastAutoPortResolution(routerId);
+
+  SshConnectionScope? captureSshScope({String? expectedRouterId}) =>
+      _sshResolver.captureScope(expectedRouterId: expectedRouterId);
+
+  bool isSshScopeCurrent(SshConnectionScope scope) =>
+      _sshResolver.isScopeCurrent(scope);
+
+  bool isSshResolutionCurrent(String routerId, int generation) =>
+      _sshResolver.currentGeneration == generation &&
+      selectedRouter?.id == routerId;
+
+  Future<SshResolvedConnection> resolveSshConnection({
+    String? expectedRouterId,
+    SshConnectionScope? explicitScope,
+    bool forceRefreshDiscovery = false,
+    bool forceAutoDraftProbe = false,
+    bool includeCredentials = true,
+  }) {
+    return _sshResolver.resolveConnection(
+      expectedRouterId: expectedRouterId,
+      explicitScope: explicitScope,
+      forceRefreshDiscovery: forceRefreshDiscovery,
+      forceAutoDraftProbe: forceAutoDraftProbe,
+      includeCredentials: includeCredentials,
+    );
+  }
+
+  Future<SshProfileStorageReadResult> readSshProfileConfig(String routerId) {
+    return _secureStorageService.readSshProfileConfig(routerId);
+  }
+
+  Future<SshStorageWriteResult> saveSshProfileConfig(
+    SshProfileConfig config, {
+    int? expectedRevision,
+    int? expectedStorageEpoch,
+    bool allowOverwriteCorrupt = false,
+  }) async {
+    final res = await _secureStorageService.saveSshProfileConfig(
+      config,
+      expectedRevision: expectedRevision,
+      expectedStorageEpoch: expectedStorageEpoch,
+      allowOverwriteCorrupt: allowOverwriteCorrupt,
+    );
+    if (res.isOk) {
+      _sshResolver.invalidateRouter(config.routerId);
+      _dashboardController?.clearSshFallbackCache();
+      _sshConfigRevision++;
+      notifyListeners();
+    }
+    return res;
+  }
+
+  Future<void> resetSshProfileConfig(String routerId) async {
+    await _secureStorageService.deleteSshProfileConfig(routerId);
+    _sshResolver.invalidateRouter(routerId);
+    _dashboardController?.clearSshFallbackCache();
+    _sshConfigRevision++;
+    notifyListeners();
+  }
+
+  void invalidateSshDiscovery({String? routerId}) {
+    if (routerId != null && routerId.isNotEmpty) {
+      _sshResolver.invalidateDiscoveryForRouter(routerId);
+    } else {
+      _sshResolver.invalidateAll();
+    }
+  }
+
+  void seedSshDropbearFromDiagnostic(
+    SshConnectionScope scope,
+    DropbearSshConfig cfg,
+  ) {
+    _sshResolver.seedDropbearFromDiagnostic(scope, cfg);
   }
 
   static AppState get instance {
@@ -331,11 +654,13 @@ class AppState extends ChangeNotifier {
 
       // Concurrently hydrate independent startup state without firing fragmented notifications
       await Future.wait([
-        _sessionController?.loadThemeMode(notify: false) ?? Future.value(),
-        _sessionController?.loadDynamicTheme(notify: false) ?? Future.value(),
+        _sessionController?.ensureStartupPreferencesHydrated(notify: false) ??
+            Future.value(),
         _sessionController?.loadLocale(notify: false) ?? Future.value(),
         loadRouters(notify: false),
         _sessionController?.loadClientsViewMode() ?? Future.value(),
+        _sessionController?.loadBiometricPreferences(notify: false) ??
+            Future.value(),
       ]);
 
       await _sessionController
@@ -355,6 +680,7 @@ class AppState extends ChangeNotifier {
   }
 
   void _initializeServices() {
+    _sshResolver.invalidateAll();
     final reviewerMode = _sessionController?.reviewerModeEnabled ?? false;
     // Configure the service container based on reviewer mode
     ServiceContainer.configure(reviewerMode: reviewerMode);
@@ -363,6 +689,7 @@ class AppState extends ChangeNotifier {
     final factory = ServiceContainer.instance.factory;
     _authService = factory.createAuthService();
     _apiService = factory.createApiService();
+    _biometricAuthService = factory.createBiometricAuthService();
     _sshService = factory.createSshService();
     _routerService = factory.createRouterService();
     _throughputService = factory.createThroughputService();
@@ -413,11 +740,33 @@ class AppState extends ChangeNotifier {
       startThroughputTimer: _startThroughputTimer,
       processDhcpLeases: _processDhcpLeases,
       notifyListeners: notifyListeners,
+      resolveSshConnection: ({String? routerId, bool forceRefresh = false}) =>
+          resolveSshConnection(
+            expectedRouterId: routerId,
+            forceRefreshDiscovery: forceRefresh,
+          ),
+      isSshResolutionCurrent: (routerId, generation) =>
+          _sshResolver.currentGeneration == generation &&
+          selectedRouter?.id == routerId,
+      sshFallbackScopeRef: () {
+        final router = selectedRouter;
+        if (router == null) return null;
+        return DashboardSshFallbackScope(
+          routerId: router.id,
+          targetIp: router.ipAddress.trim(),
+          sessionEpoch: _sessionEpoch,
+          sshGeneration: _sshResolver.currentGeneration,
+          sshConfigRevision: _sshConfigRevision,
+          discoveryRevision: _sshResolver.discoveryRevisionFor(router.id),
+          storageEpoch: SecureStorageService.currentSshStorageEpoch,
+        );
+      },
     );
     _sessionController ??= SessionController(
       initialReviewerMode: reviewerMode,
       apiServiceRef: () => _apiService,
       authServiceRef: () => _authService,
+      biometricAuthServiceRef: () => _biometricAuthService,
       routerServiceRef: () => _routerService,
       secureStorageServiceRef: () => _secureStorageService,
       httpClientManagerRef: () => _httpClientManager,
@@ -440,6 +789,17 @@ class AppState extends ChangeNotifier {
         _networkActionsController?.resetState();
         _throughputController?.cancelAndClear();
         invalidateStaticLeasesCache();
+        _sshResolver.invalidateAll();
+      },
+      onInvalidateSshAll: () {
+        _sshResolver.invalidateAll();
+        _dashboardController?.clearSshFallbackCache();
+        _sshConfigRevision++;
+      },
+      onInvalidateSshRouter: (routerId) {
+        _sshResolver.invalidateRouter(routerId);
+        _dashboardController?.clearSshFallbackCache();
+        _sshConfigRevision++;
       },
     );
     _packageController = PackageController(
@@ -450,6 +810,8 @@ class AppState extends ChangeNotifier {
       reviewerModeRef: () => reviewerModeEnabled,
       refreshDashboard: fetchDashboardData,
       redetectCapabilities: redetectCapabilities,
+      clearOptionalUciCache: () =>
+          _dashboardController?.clearOptionalUciCacheForActiveRouter(),
     );
     _networkActionsController = NetworkActionsController(
       apiServiceRef: () => _apiService,
@@ -498,6 +860,7 @@ class AppState extends ChangeNotifier {
     _networkActionsController?.resetState();
     _throughputController?.cancelAndClear();
     invalidateStaticLeasesCache();
+    _sshResolver.invalidateAll();
     await _sessionController?.setReviewerMode(enabled, context: context);
     if (enabled) {
       _markSessionDataReady();
@@ -516,14 +879,23 @@ class AppState extends ChangeNotifier {
     await _secureStorageService.writeValue(key, value);
   }
 
-  Future<void> setThemeMode(ThemeMode mode) =>
+  Future<bool> setThemeMode(ThemeMode mode) =>
       _sessionController!.setThemeMode(mode);
 
-  Future<void> setThemePalette(AppThemePalette palette) =>
+  Future<bool> setThemePalette(AppThemePalette palette) =>
       _sessionController!.setThemePalette(palette);
 
-  Future<void> setDynamicTheme(bool enable) =>
+  Future<bool> setDynamicTheme(bool enable) =>
       _sessionController!.setDynamicTheme(enable);
+
+  Future<bool> setCustomAccentHex(String? hex) =>
+      _sessionController!.setCustomAccentHex(hex);
+
+  Future<bool> setCustomAccentColor(Color? color) =>
+      _sessionController!.setCustomAccentColor(color);
+
+  Future<bool> setAmoledPitchBlack(bool enabled) =>
+      _sessionController!.setAmoledPitchBlack(enabled);
 
   Future<void> setLocale(Locale? locale) =>
       _sessionController!.setLocale(locale);
@@ -536,6 +908,18 @@ class AppState extends ChangeNotifier {
 
   Future<void> saveDashboardPreferences(DashboardPreferences prefs) =>
       _sessionController!.saveDashboardPreferences(prefs);
+
+  Future<void> loadBiometricPreferences({bool notify = true}) =>
+      _sessionController!.loadBiometricPreferences(notify: notify);
+
+  Future<void> setBiometricPreferences(BiometricPreferences prefs) =>
+      _sessionController!.setBiometricPreferences(prefs);
+
+  Future<void> resetBiometricLockAndCredentials() async {
+    _clearSessionCaches();
+    await _sessionController!.resetBiometricLockAndCredentials();
+    _markSessionDataReady();
+  }
 
   String? get sysauth => _sessionController?.sysauth;
   bool get isAuthenticated => sysauth != null && sysauth!.isNotEmpty;
@@ -639,6 +1023,13 @@ class AppState extends ChangeNotifier {
 
   bool get isLoading => _isLoading;
   String? get errorMessage => _errorMessage;
+  AuthResult? get lastAuthResult => _sessionController?.lastAuthResult;
+  AuthStatus? get lastAuthStatus => _sessionController?.lastAuthStatus;
+
+  @visibleForTesting
+  void setLastAuthResultForTesting(AuthResult? result) {
+    _sessionController?.debugSetLastAuthResult(result);
+  }
 
   void setError(String? error) {
     if (error == null || error.trim().isEmpty) {
@@ -646,6 +1037,15 @@ class AppState extends ChangeNotifier {
     } else {
       _errorMessage = error;
     }
+    notifyListeners();
+  }
+
+  void clearLoginError() {
+    if (_errorMessage == null && lastAuthResult == null) {
+      return;
+    }
+    _errorMessage = null;
+    _sessionController?.clearLastAuthResult();
     notifyListeners();
   }
 
@@ -708,17 +1108,38 @@ class AppState extends ChangeNotifier {
 
   Future<void> removeRouter(String id) => _sessionController!.removeRouter(id);
 
+  int _sessionEpoch = 0;
+
+  /// Monotonically increments whenever the active router profile switches or
+  /// session caches are reset (logout / biometric wipe).
+  int get sessionEpoch => _sessionEpoch;
+
+  /// Scope key identifying the active router session for session-scoped Riverpod providers.
+  String get activeRouterSessionScope {
+    final target = reviewerModeEnabled
+        ? 'reviewer-mock-router'
+        : (_routerService?.selectedRouter?.id.isNotEmpty == true
+              ? _routerService!.selectedRouter!.id
+              : (_routerService?.selectedRouter?.ipAddress ?? 'none'));
+    return '$_sessionEpoch:$target';
+  }
+
   Future<void> selectRouter(String id, {BuildContext? context}) async {
+    final previousId = _sessionController?.selectedRouter?.id;
     _customGuestSections.clear();
     _excludedGuestSections.clear();
     _throttlingPrereqsByRouter.clear();
     _flowOffloadingProbeByRouter.clear();
     lastSpeedLimitError = null;
+    _lastRepairResult = null;
     ParentalControlsController.instance.reset();
     _clientController?.resetState();
     _networkActionsController?.resetState();
     _throughputController?.cancelAndClear();
     invalidateStaticLeasesCache();
+    if (previousId != id) {
+      _sessionEpoch++;
+    }
     await _sessionController!.selectRouter(id, context: context);
     await loadSpeedLimitsForRouter(id);
   }
@@ -745,6 +1166,8 @@ class AppState extends ChangeNotifier {
     bool useHttps, {
     bool fromRouter = false,
     String? routerName,
+    String? existingRouterId,
+    bool createNewProfile = false,
     BuildContext? context,
   }) => _sessionController!.login(
     ip,
@@ -753,10 +1176,13 @@ class AppState extends ChangeNotifier {
     useHttps,
     fromRouter: fromRouter,
     routerName: routerName,
+    existingRouterId: existingRouterId,
+    createNewProfile: createNewProfile,
     context: context,
   );
 
-  Future<void> logout() async {
+  void _clearSessionCaches() {
+    _sessionEpoch++;
     _activeCombinedFetchFuture = null;
     _activeCombinedFetchRouterId = null;
     _customGuestSections.clear();
@@ -764,11 +1190,20 @@ class AppState extends ChangeNotifier {
     _throttlingPrereqsByRouter.clear();
     _flowOffloadingProbeByRouter.clear();
     lastSpeedLimitError = null;
+    _lastRepairResult = null;
     ParentalControlsController.instance.reset();
+    SpeedTestController.clearCache();
+    SqmController.clearSessionCache();
+    AdGuardController.invalidateSessionCache();
     _clientController?.resetState();
     _networkActionsController?.resetState();
     _throughputController?.cancelAndClear();
     invalidateStaticLeasesCache();
+    _sshResolver.invalidateAll();
+  }
+
+  Future<void> logout() async {
+    _clearSessionCaches();
     await _sessionController!.logout();
     _markSessionDataReady();
   }
@@ -778,6 +1213,13 @@ class AppState extends ChangeNotifier {
     _throttlingPrereqsByRouter.clear();
     _flowOffloadingProbeByRouter.clear();
     await _dashboardController?.redetectCapabilities();
+  }
+
+  /// Clears in-memory and persistent 24h capability caches for [routerId] (or active router).
+  Future<void> invalidateCapabilitiesCache({String? routerId}) async {
+    _throttlingPrereqsByRouter.clear();
+    _flowOffloadingProbeByRouter.clear();
+    await _dashboardController?.invalidateCapabilitiesCache(routerId: routerId);
   }
 
   /// Update package engine dynamically if detected during package operations
@@ -852,6 +1294,10 @@ class AppState extends ChangeNotifier {
       _activeSessionDataCompleter = completer;
       try {
         await _dashboardController?.fetchDashboardData(force: force);
+        final selected = _routerService?.selectedRouter;
+        if (selected != null) {
+          await _syncSelfDeviceGuardContext(router: selected);
+        }
         await fetchClientsForSelectedRouter();
       } finally {
         if (identical(_activeCombinedFetchFuture, runFuture)) {
@@ -997,6 +1443,16 @@ class AppState extends ChangeNotifier {
           'Invalid firewall config payload format',
         );
       });
+
+      final selected = _routerService?.selectedRouter;
+      if (rpcRes.isSuccess && rpcRes.data != null && selected != null) {
+        unawaited(
+          _syncSelfDeviceGuardContext(
+            router: selected,
+            firewallOverview: rpcRes.data,
+          ),
+        );
+      }
 
       if (rpcRes.status == RpcCallStatus.methodNotFound) {
         Logger.warning(
@@ -1262,29 +1718,52 @@ class AppState extends ChangeNotifier {
 
     if (_sshService != null &&
         (execCommand == '/sbin/firstboot' || execCommand == '/sbin/reboot')) {
-      final ip = selectedRouter?.ipAddress;
-      final username = selectedRouter?.username ?? 'root';
-      String? password = selectedRouter?.password;
-      if (password == null || password.isEmpty) {
-        try {
-          final creds = await _secureStorageService.getCredentials();
-          password = creds['password'];
-        } catch (_) {}
+      final scope = _sshResolver.captureScope(expectedRouterId: router?.id);
+      if (scope == null) return false;
+
+      final resolved = await _sshResolver.resolveConnection(
+        expectedRouterId: router?.id,
+        explicitScope: scope,
+      );
+      if (resolved.isCancelled ||
+          !resolved.hasValidSettings ||
+          !_sshResolver.isScopeCurrent(scope)) {
+        return false;
       }
-      if (ip != null && password != null && password.isNotEmpty) {
-        try {
-          final sshCmd = '$execCommand ${execArgs.join(' ')}'.trim();
-          final sshRes = await _sshService!.executeCommand(
-            host: ip,
-            username: username,
-            password: password,
-            command: sshCmd,
-          );
-          if (sshRes.success) return true;
-        } catch (_) {
-          return true;
-        }
+
+      final cfg = resolved.takeCredentialsSnapshot();
+      if (cfg == null ||
+          !cfg.canAttemptConnection(router, isForegroundInteractive: false)) {
+        return false;
       }
+
+      final cleanHost = resolved.normalizedHost;
+      if (cleanHost.isEmpty) return false;
+      final effectiveUser = cfg.effectiveUsername(router);
+      final effectivePass = cfg.effectivePassword(router);
+      final sshCmd = '$execCommand ${execArgs.join(' ')}'.trim();
+
+      final sshRes = await executeSshCommandWithAuthFallback(
+        _sshService!,
+        host: cleanHost,
+        username: effectiveUser,
+        password: effectivePass,
+        port: resolved.port,
+        command: sshCmd,
+        authOptions: SshAuthOptions(
+          authMethod: cfg.authMethod,
+          privateKeyPem: cfg.privateKeyPem,
+          keyPassphrase: cfg.keyPassphrase,
+          isForegroundInteractive: false,
+        ),
+      );
+
+      if (sshRes.success) return true;
+      if (sshRes.executionOutcome ==
+          SshExecutionOutcome.disconnectedUncertain) {
+        return true;
+      }
+      return false;
     }
 
     return false;
@@ -1689,11 +2168,18 @@ class AppState extends ChangeNotifier {
         return;
       }
 
+      final routerId = _routerService!.selectedRouter!.id;
       final ip = _routerService!.selectedRouter!.ipAddress;
       final useHttps = _routerService!.selectedRouter!.useHttps;
+      final bool pollProcStat =
+          _dashboardController?.shouldPollProcStat(
+            routerId: routerId,
+            forRealtimeCharting: _realtimeTelemetryConsumers > 0,
+          ) ??
+          false;
 
       try {
-        // Fetch network devices and system info in parallel for real-time charts
+        // Fetch network devices, system info, and optional /proc/stat in parallel
         final results = await Future.wait([
           _apiService!.call(
             ip,
@@ -1711,10 +2197,24 @@ class AppState extends ChangeNotifier {
             method: 'info',
             params: {},
           ),
+          if (pollProcStat)
+            _apiService!
+                .call(
+                  ip,
+                  _authService!.sysauth!,
+                  useHttps,
+                  object: 'file',
+                  method: 'read',
+                  params: {'path': '/proc/stat'},
+                )
+                .then<dynamic>((v) => v, onError: (_) => null)
+          else
+            Future<dynamic>.value(null),
         ]);
 
         final netResult = results[0];
         final sysResult = results[1];
+        final procStatResult = results[2];
 
         if (sysResult is List && sysResult.length > 1 && sysResult[0] == 0) {
           final rawSys = sysResult[1];
@@ -1722,6 +2222,13 @@ class AppState extends ChangeNotifier {
               ? Map<String, dynamic>.from(rawSys)
               : null;
           if (sysInfoData != null) {
+            if (pollProcStat) {
+              _dashboardController?.recordProcStatResult(
+                routerId,
+                procStatResult,
+                sysInfoData,
+              );
+            }
             _dashboardController?.updateSysInfo(sysInfoData);
           }
         }
@@ -1844,7 +2351,6 @@ class AppState extends ChangeNotifier {
         _authService!.ipAddress!,
         _authService!.sysauth!,
         _authService!.useHttps,
-        context: context,
       );
       // Wait 30 seconds before starting to poll for router availability
       // Some routers take longer to reboot
@@ -1938,72 +2444,74 @@ class AppState extends ChangeNotifier {
       );
     }
 
-    // Try multiple endpoints in order
-    final scheme = _authService!.useHttps ? 'https' : 'http';
+    final routerIp = _authService!.ipAddress!;
+    final useHttps = _authService!.useHttps;
+    final scheme = useHttps ? 'https' : 'http';
     final endpoints = [
       '/', // Root
       '/cgi-bin/luci/', // LuCI login page
       '/cgi-bin/luci/admin', // Admin page
     ];
 
-    for (final endpoint in endpoints) {
-      try {
-        final url = '$scheme://${_authService!.ipAddress}$endpoint';
+    await _httpClientManager.ensureInitialized();
 
-        // Create a fresh Dio client for pinging to avoid certificate/connection issues
-        final dio = Dio(
-          BaseOptions(
-            connectTimeout: const Duration(seconds: 15),
-            receiveTimeout: const Duration(seconds: 30),
-            sendTimeout: const Duration(seconds: 30),
-            followRedirects: false,
-            validateStatus: (code) => code != null && code >= 200 && code < 500,
-          ),
-        );
+    // Create a single short-lived Dio probe per _pingRouter pass and close it deterministically
+    final dio = Dio(
+      BaseOptions(
+        connectTimeout: const Duration(seconds: 15),
+        receiveTimeout: const Duration(seconds: 30),
+        sendTimeout: const Duration(seconds: 30),
+        followRedirects: false,
+        validateStatus: (code) => code != null && code >= 200 && code < 500,
+      ),
+    );
 
-        if (_authService!.useHttps) {
-          final adapter = IOHttpClientAdapter();
-          adapter.createHttpClient = () {
-            final httpClient = HttpClient();
-            httpClient.connectionTimeout = const Duration(seconds: 15);
-            // Accept any cert for ping only
-            httpClient.badCertificateCallback = (cert, host, port) => true;
-            return httpClient;
-          };
-          dio.httpClientAdapter = adapter;
-        }
+    if (useHttps) {
+      final targetHost = HttpClientManager.normalizeHost(
+        routerIp.split('/').first,
+      );
+      final adapter = IOHttpClientAdapter();
+      adapter.createHttpClient = () {
+        final httpClient = HttpClient();
+        httpClient.connectionTimeout = const Duration(seconds: 15);
+        httpClient.badCertificateCallback = (cert, certHost, port) =>
+            _httpClientManager.evaluateCertificate(
+              targetHost: targetHost,
+              cert: cert,
+              certHost: certHost,
+              port: port,
+            );
+        return httpClient;
+      };
+      dio.httpClientAdapter = adapter;
+    }
 
-        // print('[Ping] Attempt $_pollAttempts: Checking $url');
-        final response = await dio.get(url);
-        // print('[Ping] Response from $endpoint: ${response.statusCode}');
+    try {
+      for (final endpoint in endpoints) {
+        try {
+          final url = '$scheme://$routerIp$endpoint';
+          final response = await dio.get(url);
 
-        // Accept various status codes as "alive"
-        final isAlive =
-            response.statusCode != null &&
-            response.statusCode! >= 200 &&
-            response.statusCode! < 500;
+          // Accept various status codes as "alive"
+          final isAlive =
+              response.statusCode != null &&
+              response.statusCode! >= 200 &&
+              response.statusCode! < 500;
 
-        if (isAlive) {
-          if (_pollAttempts > 5) {
-            // If we've been polling for a while and get a response,
-            // wait a bit more to ensure services are fully started
-            await Future.delayed(const Duration(seconds: 10));
+          if (isAlive) {
+            if (_pollAttempts > 5) {
+              // If we've been polling for a while and get a response,
+              // wait a bit more to ensure services are fully started
+              await Future.delayed(const Duration(seconds: 10));
+            }
+            return true;
           }
-          return true;
-        }
-      } catch (e) {
-        // Try next endpoint
-        if (endpoint == endpoints.last) {
-          // print('[Ping] All endpoints failed on attempt $_pollAttempts');
-          // print('[Ping] Last error: ${e.toString()}');
-
-          if (e is SocketException) {
-            // print('[Ping] Socket error: ${e.message}, OS Error: ${e.osError}');
-          } else if (e is HandshakeException) {
-            // print('[Ping] SSL handshake error - router may still be starting');
-          }
+        } catch (_) {
+          // Try next endpoint
         }
       }
+    } finally {
+      dio.close(force: true);
     }
 
     return false;
@@ -2283,7 +2791,6 @@ class AppState extends ChangeNotifier {
       _authService!.ipAddress!,
       _authService!.sysauth!,
       _authService!.useHttps,
-      context: context,
     );
 
     data['restricted'] ??= [];
@@ -2462,7 +2969,6 @@ class AppState extends ChangeNotifier {
       _authService!.useHttps,
       ifaceSection: ifaceSection,
       enabled: enabled,
-      context: context,
     );
     if (res) {
       _mutateSsidInMemory(ifaceSection, enabled);
@@ -2494,7 +3000,6 @@ class AppState extends ChangeNotifier {
       _authService!.useHttps,
       radioName: radioName,
       enabled: enable,
-      context: context,
     );
     if (res) {
       _mutateWirelessRadioInMemory(radioName, enable);
@@ -2587,62 +3092,1186 @@ class AppState extends ChangeNotifier {
     );
   }
 
-  Future<bool> autoFixPermissions({BuildContext? context}) async {
-    // Verify if permissions and packages are already verified and complete before modifying the router
+  RpcRepairResult? _lastRepairResult;
+  RpcRepairResult? get lastRepairResult => _lastRepairResult;
+
+  final Map<String, Future<RpcRepairResult>> _activeRepairFutures = {};
+
+  _RepairExecutionScope _captureRepairScope() {
+    final router = selectedRouter;
+    return _RepairExecutionScope(
+      router: router,
+      apiService: _apiService,
+      authService: _authService,
+      sessionEpoch: _sessionEpoch,
+      sshGeneration: _sshResolver.currentGeneration,
+      wasReviewerMode: reviewerModeEnabled,
+    );
+  }
+
+  bool _isRepairScopeCurrent(_RepairExecutionScope scope) {
+    if (reviewerModeEnabled != scope.wasReviewerMode) {
+      return false;
+    }
+    if (!identical(_apiService, scope.apiService) ||
+        !identical(_authService, scope.authService) ||
+        _sessionEpoch != scope.sessionEpoch ||
+        _sshResolver.currentGeneration != scope.sshGeneration) {
+      return false;
+    }
+    final capturedRouter = scope.router;
+    final currentRouter = selectedRouter;
+    if (capturedRouter == null) {
+      return currentRouter == null;
+    }
+    if (currentRouter == null ||
+        currentRouter.id != capturedRouter.id ||
+        currentRouter.ipAddress != capturedRouter.ipAddress ||
+        currentRouter.username != capturedRouter.username ||
+        currentRouter.useHttps != capturedRouter.useHttps) {
+      return false;
+    }
+    return true;
+  }
+
+  Future<bool> autoFixPermissions({
+    BuildContext? context,
+    bool forceRepair = false,
+  }) async {
+    final result = await autoFixPermissionsDetailed(
+      context: context,
+      forceRepair: forceRepair,
+    );
+    return result.success;
+  }
+
+  Future<RpcRepairResult> autoFixPermissionsDetailed({
+    BuildContext? context,
+    bool forceRepair = false,
+  }) {
+    final scope = _captureRepairScope();
+    final repairKey = scope.dedupKey;
+    final inFlight = _activeRepairFutures[repairKey];
+    if (inFlight != null) {
+      return inFlight;
+    }
+
+    late final Future<RpcRepairResult> future;
+    future =
+        _autoFixPermissionsInternal(
+          scope: scope,
+          context: context,
+          forceRepair: forceRepair,
+        ).whenComplete(() {
+          if (identical(_activeRepairFutures[repairKey], future)) {
+            _activeRepairFutures.remove(repairKey);
+          }
+        });
+    _activeRepairFutures[repairKey] = future;
+    return future;
+  }
+
+  Future<bool> _waitAndReauthenticateAfterRpcdRestart(
+    _RepairExecutionScope scope, {
+    String? luciUsername,
+    String? passwordOverride,
+    Duration initialWait = const Duration(milliseconds: 350),
+  }) async {
+    final router = scope.router;
+    final api = scope.apiService;
+    if (router == null || api == null || !_isRepairScopeCurrent(scope)) {
+      return false;
+    }
+    final effectiveUser =
+        (luciUsername != null && luciUsername.trim().isNotEmpty)
+        ? luciUsername.trim()
+        : (router.username.trim().isNotEmpty ? router.username.trim() : 'root');
+    final effectivePass =
+        (passwordOverride != null && passwordOverride.isNotEmpty)
+        ? passwordOverride
+        : router.password;
+
+    if (initialWait > Duration.zero) {
+      await Future<void>.delayed(initialWait);
+    }
+    if (!_isRepairScopeCurrent(scope)) {
+      return false;
+    }
+
+    const delays = [
+      Duration.zero,
+      Duration(milliseconds: 450),
+      Duration(milliseconds: 800),
+      Duration(milliseconds: 1200),
+      Duration(milliseconds: 1600),
+    ];
+
+    for (final delay in delays) {
+      if (delay > Duration.zero) {
+        await Future<void>.delayed(delay);
+      }
+      if (!_isRepairScopeCurrent(scope)) {
+        return false;
+      }
+      try {
+        final authRes = await api.authenticate(
+          router.ipAddress,
+          effectiveUser,
+          effectivePass,
+          router.useHttps,
+        );
+        if (!_isRepairScopeCurrent(scope)) {
+          return false;
+        }
+        if (authRes.isSuccess &&
+            authRes.token != null &&
+            authRes.token!.isNotEmpty) {
+          final candidateToken = authRes.token!;
+          try {
+            final acc = await api.call(
+              router.ipAddress,
+              candidateToken,
+              authRes.actualUseHttps,
+              object: 'session',
+              method: 'access',
+            );
+            if (!_isRepairScopeCurrent(scope)) {
+              return false;
+            }
+            if (acc is List && acc.isNotEmpty && acc[0] == 0) {
+              scope.authService?.updateSessionToken(candidateToken);
+              return true;
+            }
+          } catch (_) {
+            // rpcd / ubusd still registering objects — continue retry
+          }
+        }
+      } catch (e) {
+        if (e is UnimplementedError || e is NoSuchMethodError) {
+          return false;
+        }
+        // rpcd restarting — continue retry
+      }
+    }
+    return false;
+  }
+
+  Future<RpcRepairResult?> _finalizeVerifiedRepair(
+    _RepairExecutionScope scope, {
+    required RpcRepairMethod method,
+    required Duration initialWait,
+    String? luciUsername,
+    String? passwordOverride,
+    int? sshPort,
+  }) async {
+    final router = scope.router;
+    if (router == null || !_isRepairScopeCurrent(scope)) {
+      return null;
+    }
+    await _waitAndReauthenticateAfterRpcdRestart(
+      scope,
+      luciUsername: luciUsername,
+      passwordOverride: passwordOverride,
+      initialWait: initialWait,
+    );
+    if (!_isRepairScopeCurrent(scope)) {
+      return null;
+    }
+    await invalidateCapabilitiesCache(routerId: router.id);
+    if (!_isRepairScopeCurrent(scope)) {
+      return null;
+    }
     final freshCaps = await probeRouterCapabilities(forceRefresh: true);
-    if (freshCaps.isRpcComplete) {
-      Logger.info(
-        'autoFixPermissions: Router permissions and RPC packages are already verified and complete. Skipping redundant fix script.',
+    if (!_isRepairScopeCurrent(scope)) {
+      return null;
+    }
+    try {
+      await fetchDashboardData(force: true);
+    } catch (e) {
+      Logger.warning('Post-repair fetchDashboardData failed: $e');
+    }
+    if (!_isRepairScopeCurrent(scope)) {
+      return null;
+    }
+
+    if (freshCaps.isRpcVerified) {
+      return RpcRepairResult.success(method, sshPort: sshPort);
+    }
+    return RpcRepairResult.failure(
+      RpcRepairFailureReason.postRepairVerificationFailed,
+      'Repair ran via ${method.name}, but live router verification (/bin/sh execution or RPC modules) still failed.',
+      sshPort: sshPort,
+    );
+  }
+
+  String? _extractMarkerDetail(String text, String marker) {
+    for (final rawLine in text.split('\n')) {
+      final idx = rawLine.indexOf(marker);
+      if (idx == -1) continue;
+      var detail = rawLine.substring(idx + marker.length).trim();
+      if (detail.startsWith(':')) {
+        detail = detail.substring(1).trim();
+      }
+      if (detail.isNotEmpty) {
+        return detail;
+      }
+    }
+    return null;
+  }
+
+  RpcRepairResult? _classifyRouterSetupMarkerFailure(
+    String outputCombined,
+    String cleanHost,
+    int port,
+  ) {
+    if (outputCombined.contains('YALA_ACL_WRITE_FAILED')) {
+      return RpcRepairResult.failure(
+        RpcRepairFailureReason.aclWriteFailed,
+        'Could not write /usr/share/rpcd/acl.d/yet-another-luci-app.json on $cleanHost (check flash space, read-only overlay, or root privileges).',
+        sshPort: port,
       );
+    }
+    if (outputCombined.contains('YALA_NOT_ROOT')) {
+      return RpcRepairResult.failure(
+        RpcRepairFailureReason.notRoot,
+        'SSH connected as a non-root user on $cleanHost:$port. Connect with root (UID 0) or run the manual SSH command as root.',
+        sshPort: port,
+      );
+    }
+    if (outputCombined.contains('YALA_WEB_SERVER_NOT_UHTTPD')) {
+      return RpcRepairResult.failure(
+        RpcRepairFailureReason.notUhttpdServer,
+        'Router $cleanHost does not appear to use uhttpd (possibly nginx / custom web server). uhttpd-mod-ubus only applies to uhttpd.',
+        sshPort: port,
+      );
+    }
+    if (outputCombined.contains('YALA_NO_PKG_MANAGER')) {
+      return RpcRepairResult.failure(
+        RpcRepairFailureReason.noPackageManager,
+        'Neither apk nor opkg package manager was found on $cleanHost. Firmware may be image-only without package management.',
+        sshPort: port,
+      );
+    }
+    if (outputCombined.contains('YALA_PKG_LOCKED')) {
+      final detail = _extractMarkerDetail(outputCombined, 'YALA_PKG_LOCKED');
+      return RpcRepairResult.failure(
+        RpcRepairFailureReason.packageManagerLocked,
+        'Router package manager on $cleanHost is currently locked by another process. Wait a few seconds and retry.${detail != null ? ' ($detail)' : ''}',
+        sshPort: port,
+      );
+    }
+    if (outputCombined.contains('YALA_READONLY_FS')) {
+      final detail = _extractMarkerDetail(outputCombined, 'YALA_READONLY_FS');
+      return RpcRepairResult.failure(
+        RpcRepairFailureReason.readOnlyFilesystem,
+        'Router filesystem on $cleanHost is mounted read-only (failsafe or exhausted overlay).${detail != null ? ' ($detail)' : ''}',
+        sshPort: port,
+      );
+    }
+    if (outputCombined.contains('YALA_NO_FREE_SPACE')) {
+      final detail = _extractMarkerDetail(outputCombined, 'YALA_NO_FREE_SPACE');
+      return RpcRepairResult.failure(
+        RpcRepairFailureReason.insufficientSpace,
+        'Insufficient free flash space on $cleanHost to install packages.${detail != null ? ' ($detail)' : ''}',
+        sshPort: port,
+      );
+    }
+    if (outputCombined.contains('YALA_PKG_FEED_UNREACHABLE')) {
+      final detail = _extractMarkerDetail(
+        outputCombined,
+        'YALA_PKG_FEED_UNREACHABLE',
+      );
+      return RpcRepairResult.failure(
+        RpcRepairFailureReason.packageFeedUnreachable,
+        'Package feed update or download failed on $cleanHost (router offline, DNS failure, TLS/CA mismatch, or archived/404 release feed).${detail != null ? ' Details: $detail' : ''}',
+        sshPort: port,
+      );
+    }
+    if (outputCombined.contains('YALA_PKG_NOT_FOUND')) {
+      final detail = _extractMarkerDetail(outputCombined, 'YALA_PKG_NOT_FOUND');
+      return RpcRepairResult.failure(
+        RpcRepairFailureReason.packageNotFound,
+        'Package "uhttpd-mod-ubus" was not found in configured router feeds on $cleanHost (check /etc/opkg/distfeeds.conf or archive.openwrt.org).${detail != null ? ' Details: $detail' : ''}',
+        sshPort: port,
+      );
+    }
+    if (outputCombined.contains('YALA_PKG_INSTALL_FAILED')) {
+      final detail = _extractMarkerDetail(
+        outputCombined,
+        'YALA_PKG_INSTALL_FAILED',
+      );
+      return RpcRepairResult.failure(
+        RpcRepairFailureReason.packageInstallFailed,
+        'Failed to install "uhttpd-mod-ubus" on $cleanHost.${detail != null ? ' Details: $detail' : ''}',
+        sshPort: port,
+      );
+    }
+    if (outputCombined.contains('YALA_UHTTPD_UBUS_SO_MISSING')) {
+      return RpcRepairResult.failure(
+        RpcRepairFailureReason.packageInstallFailed,
+        'Package install returned success, but /usr/lib/uhttpd_ubus.so is still missing on $cleanHost.',
+        sshPort: port,
+      );
+    }
+    if (outputCombined.contains('YALA_UHTTPD_CONFIG_FAILED')) {
+      return RpcRepairResult.failure(
+        RpcRepairFailureReason.uhttpdConfigFailed,
+        'Installed uhttpd-mod-ubus on $cleanHost, but failed to update/commit /etc/config/uhttpd ubus_prefix=/ubus.',
+        sshPort: port,
+      );
+    }
+    if (outputCombined.contains('YALA_RPCD_MISSING')) {
+      return RpcRepairResult.failure(
+        RpcRepairFailureReason.serviceRestartFailed,
+        'uhttpd-mod-ubus was installed, but /etc/init.d/rpcd is missing on $cleanHost (rpcd service is required for LuCI ubus calls).',
+        sshPort: port,
+      );
+    }
+    if (outputCombined.contains('YALA_RPCD_RESTART_FAILED')) {
+      final detail = _extractMarkerDetail(
+        outputCombined,
+        'YALA_RPCD_RESTART_FAILED',
+      );
+      return RpcRepairResult.failure(
+        RpcRepairFailureReason.serviceRestartFailed,
+        'Failed to restart rpcd on $cleanHost.${detail != null ? ' ($detail)' : ''}',
+        sshPort: port,
+      );
+    }
+    if (outputCombined.contains('YALA_UHTTPD_RESTART_FAILED')) {
+      final detail = _extractMarkerDetail(
+        outputCombined,
+        'YALA_UHTTPD_RESTART_FAILED',
+      );
+      return RpcRepairResult.failure(
+        RpcRepairFailureReason.serviceRestartFailed,
+        'Failed to restart uhttpd on $cleanHost.${detail != null ? ' ($detail)' : ''}',
+        sshPort: port,
+      );
+    }
+    return null;
+  }
+
+  RpcRepairResult _classifySshFailure(
+    SshCommandResult res,
+    String cleanHost,
+    String username,
+    int port,
+  ) {
+    final errCombined =
+        '${res.stderr}\n${res.stdout}\n${res.errorMessage ?? ''}'.trim();
+    final markerFailure = _classifyRouterSetupMarkerFailure(
+      errCombined,
+      cleanHost,
+      port,
+    );
+    if (markerFailure != null) {
+      return markerFailure;
+    }
+
+    if (res.isUncertainExecution && !res.exitStatusConfirmed) {
+      return RpcRepairResult.failure(
+        RpcRepairFailureReason.sshUncertainOutcome,
+        'SSH command on $cleanHost:$port may have started before the connection dropped or timed out. Verify router status or re-check permissions before retrying.',
+        sshPort: port,
+      );
+    }
+
+    switch (res.errorType) {
+      case SshTransportErrorType.authenticationFailed:
+      case SshTransportErrorType.authenticationAborted:
+        return RpcRepairResult.failure(
+          RpcRepairFailureReason.sshAuthFailed,
+          'SSH authentication failed for $username@$cleanHost:$port. Verify your router password${username != 'root' ? ' or try root SSH access' : ' or Dropbear root login settings'}.',
+          sshPort: port,
+        );
+      case SshTransportErrorType.handshakeFailed:
+        return RpcRepairResult.failure(
+          RpcRepairFailureReason.sshUnreachable,
+          'SSH handshake or algorithm negotiation failed on $cleanHost:$port${errCombined.isNotEmpty ? ': $errCombined' : '.'}',
+          sshPort: port,
+        );
+      case SshTransportErrorType.permissionDenied:
+      case SshTransportErrorType.localNetworkDenied:
+        return RpcRepairResult.failure(
+          RpcRepairFailureReason.localNetworkPermissionBlocked,
+          res.errorMessage?.isNotEmpty == true
+              ? res.errorMessage!
+              : 'Local network permission is required to connect to SSH on $cleanHost:$port.',
+          sshPort: port,
+        );
+      case SshTransportErrorType.connectionRefused:
+        return RpcRepairResult.failure(
+          RpcRepairFailureReason.sshConnectionRefused,
+          'SSH connection refused on $cleanHost:$port. Ensure Dropbear SSH is enabled on LAN and verify the SSH port.',
+          sshPort: port,
+        );
+      case SshTransportErrorType.connectionTimeout:
+      case SshTransportErrorType.commandTimeout:
+        return RpcRepairResult.failure(
+          RpcRepairFailureReason.sshTimedOut,
+          'SSH command timed out on $cleanHost:$port. Check router internet access or run the manual command in SSH.',
+          sshPort: port,
+        );
+      case SshTransportErrorType.vpnRoutingFailure:
+        return RpcRepairResult.failure(
+          RpcRepairFailureReason.sshUnreachable,
+          res.errorMessage?.isNotEmpty == true
+              ? res.errorMessage!
+              : 'Active VPN routing prevented reaching SSH on $cleanHost:$port.',
+          sshPort: port,
+        );
+      case SshTransportErrorType.hostUnreachable:
+        return RpcRepairResult.failure(
+          RpcRepairFailureReason.sshUnreachable,
+          'Router SSH port $port on $cleanHost is unreachable. Check Wi-Fi/Ethernet link and router IP.',
+          sshPort: port,
+        );
+      case SshTransportErrorType.unsupportedAuthMethod:
+        return RpcRepairResult.failure(
+          RpcRepairFailureReason.sshAuthFailed,
+          'Configured SSH authentication method is unsupported for automated repair on $cleanHost:$port.',
+          sshPort: port,
+        );
+      case SshTransportErrorType.interactiveInputRequired:
+        return RpcRepairResult.failure(
+          RpcRepairFailureReason.sshAuthFailed,
+          'Configured SSH credentials require interactive passphrase or challenge entry. Open SSH Console or Configure to unlock or update credentials.',
+          sshPort: port,
+        );
+      case SshTransportErrorType.unknown:
+      case null:
+        final detail = errCombined.isNotEmpty
+            ? errCombined
+            : 'exit code ${res.exitCode}';
+        return RpcRepairResult.failure(
+          RpcRepairFailureReason.unknown,
+          'SSH setup failed ($detail). Please run the manual SSH script.',
+          sshPort: port,
+        );
+    }
+  }
+
+  Future<RpcRepairResult> _autoFixPermissionsInternal({
+    required _RepairExecutionScope scope,
+    BuildContext? context,
+    required bool forceRepair,
+  }) async {
+    RpcRepairResult recordIfCurrent(RpcRepairResult result) {
+      if (!_isRepairScopeCurrent(scope)) {
+        return const RpcRepairResult.failure(
+          RpcRepairFailureReason.unknown,
+          'Router session changed while repairing permissions.',
+        );
+      }
+      _lastRepairResult = result;
       notifyListeners();
-      return true;
+      return result;
     }
 
-    if (context != null && context.mounted) {
-      final rpcSuccess = await _networkActionsController!.autoFixPermissions(
-        context: context,
-      );
-      if (rpcSuccess) return true;
-    } else {
-      final rpcSuccess = await _networkActionsController!.autoFixPermissions();
-      if (rpcSuccess) return true;
-    }
+    RpcRepairResult discardStale() => const RpcRepairResult.failure(
+      RpcRepairFailureReason.unknown,
+      'Router session changed while repairing permissions.',
+    );
 
-    final ip = selectedRouter?.ipAddress;
-    final username = selectedRouter?.username ?? 'root';
-    String? password = selectedRouter?.password;
-    if (password == null || password.isEmpty) {
-      final creds = await _secureStorageService.getCredentials();
-      password = creds['password'];
-    }
-
-    if (ip != null &&
-        password != null &&
-        password.isNotEmpty &&
-        _sshService != null) {
-      Logger.info(
-        'HTTP RPC autoFixPermissions restricted. Falling back to SSH for $username@$ip...',
-      );
-      final fixScript = ApiService.getPermissionsFixScript();
-
-      final res = await _sshService!.executeCommand(
-        host: ip,
-        username: username,
-        password: password,
-        command: fixScript,
-        timeout: const Duration(seconds: 60),
-      );
-
-      if (res.success) {
-        Logger.info('Automated SSH autoFixPermissions succeeded on $ip');
+    if (scope.wasReviewerMode || scope.apiService is MockApiService) {
+      if (scope.wasReviewerMode ||
+          (scope.router != null && scope.authService?.sysauth != null)) {
         await redetectCapabilities();
-        await fetchDashboardData();
-        notifyListeners();
-        return true;
+      }
+      if (!_isRepairScopeCurrent(scope)) {
+        return discardStale();
+      }
+      return recordIfCurrent(
+        const RpcRepairResult.success(RpcRepairMethod.mock),
+      );
+    }
+
+    final startLifecycleEpoch = _lifecycleBackgroundEpoch;
+    final router = scope.router;
+    if (router == null || router.ipAddress.trim().isEmpty) {
+      return recordIfCurrent(
+        const RpcRepairResult.failure(
+          RpcRepairFailureReason.noRouter,
+          'No active router selected.',
+        ),
+      );
+    }
+
+    if (!forceRepair) {
+      await invalidateCapabilitiesCache(routerId: router.id);
+      if (!_isRepairScopeCurrent(scope)) {
+        return discardStale();
+      }
+      final currentSysauth = scope.authService?.sysauth;
+      if (currentSysauth != null && currentSysauth.isNotEmpty) {
+        final freshCaps = await probeRouterCapabilities(forceRefresh: true);
+        if (!_isRepairScopeCurrent(scope)) {
+          return discardStale();
+        }
+        if (freshCaps.isRpcVerified && freshCaps.hasYalaAclGroup) {
+          Logger.info(
+            'autoFixPermissions: Router permissions, YALA ACLs, and RPC packages are already verified. Skipping redundant fix script.',
+          );
+          return recordIfCurrent(
+            const RpcRepairResult.success(RpcRepairMethod.verifiedAlready),
+          );
+        }
       }
     }
 
-    return false;
+    final rawIp = router.ipAddress;
+    final cleanHost = SshTargetHelper.extractHost(rawIp);
+    final luciUsername = router.username.trim().isNotEmpty
+        ? router.username.trim()
+        : 'root';
+    String? luciPassword = router.password;
+    if (luciPassword.isEmpty) {
+      final creds = await _secureStorageService.getCredentialsForHost(
+        rawIp,
+        router.useHttps,
+      );
+      if (!_isRepairScopeCurrent(scope)) {
+        return discardStale();
+      }
+      if (creds['password'] != null && creds['password']!.isNotEmpty) {
+        luciPassword = creds['password'];
+      }
+    }
+
+    // If HTTP session is missing but router credentials exist, refresh HTTP token first.
+    final preRepairSysauth = scope.authService?.sysauth;
+    if ((preRepairSysauth == null || preRepairSysauth.isEmpty) &&
+        luciPassword != null &&
+        luciPassword.isNotEmpty &&
+        scope.authService != null) {
+      try {
+        await scope.authService!.login(
+          rawIp,
+          luciUsername,
+          luciPassword,
+          router.useHttps,
+          context: (context != null && context.mounted) ? context : null,
+        );
+      } catch (_) {}
+      if (!_isRepairScopeCurrent(scope)) {
+        return discardStale();
+      }
+    }
+
+    // Attempt 1: Native HTTP RPC `file.exec` repair
+    final activeSysauth = scope.authService?.sysauth;
+    if (activeSysauth != null &&
+        activeSysauth.isNotEmpty &&
+        _networkActionsController != null) {
+      final rpcSuccess = await _networkActionsController!.autoFixPermissions(
+        context: (context != null && context.mounted) ? context : null,
+        redetectOnSuccess: false,
+      );
+      if (!_isRepairScopeCurrent(scope)) {
+        return discardStale();
+      }
+      if (rpcSuccess) {
+        _sshResolver.invalidateDiscoveryForRouter(router.id);
+        final finalized = await _finalizeVerifiedRepair(
+          scope,
+          method: RpcRepairMethod.httpRpc,
+          luciUsername: luciUsername,
+          passwordOverride: luciPassword,
+          initialWait: const Duration(milliseconds: 1400),
+        );
+        if (finalized == null || !_isRepairScopeCurrent(scope)) {
+          return discardStale();
+        }
+        if (finalized.success) {
+          return recordIfCurrent(finalized);
+        }
+        Logger.warning(
+          'HTTP RPC repair did not verify cleanly; falling back to SSH if available.',
+        );
+      }
+    }
+
+    // Attempt 2: Automated SSH fallback
+    final ssh = _sshService;
+    if (ssh == null || cleanHost.isEmpty) {
+      return recordIfCurrent(
+        const RpcRepairResult.failure(
+          RpcRepairFailureReason.unknown,
+          'HTTP RPC is restricted and SSH fallback is unavailable for this target.',
+        ),
+      );
+    }
+
+    if (!_isRepairScopeCurrent(scope)) {
+      return discardStale();
+    }
+
+    final repairScope = _sshResolver.captureScope(expectedRouterId: router.id);
+    if (repairScope == null || !_isRepairScopeCurrent(scope)) {
+      return discardStale();
+    }
+
+    final resolved = await _sshResolver.resolveConnection(
+      expectedRouterId: router.id,
+      explicitScope: repairScope,
+      forceRefreshDiscovery: forceRepair,
+    );
+    if (!_isRepairScopeCurrent(scope) || resolved.isCancelled) {
+      return discardStale();
+    }
+
+    if (!resolved.hasValidSettings) {
+      return recordIfCurrent(
+        RpcRepairResult.failure(
+          RpcRepairFailureReason.unknown,
+          resolved.errorMessage ??
+              'Stored SSH configuration for this router is invalid.',
+          sshPort: resolved.port,
+        ),
+      );
+    }
+
+    final cfg =
+        resolved.takeCredentialsSnapshot() ??
+        SshProfileConfig.defaults(router.id);
+    final sshUsername = cfg.effectiveUsername(router);
+    var sshPassword = cfg.effectivePassword(router);
+    if (!cfg.hasPasswordOverride &&
+        sshPassword.isEmpty &&
+        luciPassword != null &&
+        luciPassword.isNotEmpty) {
+      sshPassword = luciPassword;
+    }
+
+    final dropbearCfg = resolved.portResolution.dropbearConfig;
+    final matchesDiscoveredListener =
+        resolved.portResolution.source != SshPortResolutionSource.custom &&
+        dropbearCfg != null &&
+        dropbearCfg.configFound;
+
+    if (matchesDiscoveredListener) {
+      if (dropbearCfg.isExplicitlyDisabled) {
+        return recordIfCurrent(
+          RpcRepairResult.failure(
+            RpcRepairFailureReason.sshDisabled,
+            'Dropbear SSH is disabled on this router. Enable SSH or run the manual script.',
+            sshPort: resolved.port,
+          ),
+        );
+      }
+
+      if (cfg.authMethod == SshAuthMethod.password &&
+          !dropbearCfg.allowsPasswordLoginFor(sshUsername)) {
+        return recordIfCurrent(
+          RpcRepairResult.failure(
+            RpcRepairFailureReason.sshPasswordAuthDisabled,
+            'SSH password authentication for $sshUsername is disabled in router Dropbear settings.',
+            sshPort: resolved.port,
+          ),
+        );
+      }
+    }
+
+    if (cfg.authMethod == SshAuthMethod.keyboardInteractive ||
+        resolved.metadata.requiresKeyPassphrasePrompt) {
+      return recordIfCurrent(
+        RpcRepairResult.failure(
+          RpcRepairFailureReason.sshAuthFailed,
+          'Configured SSH authentication requires interactive input. Open SSH Console or Configure to authenticate.',
+          sshPort: resolved.port,
+        ),
+      );
+    }
+
+    final hasKey =
+        (cfg.authMethod == SshAuthMethod.publicKey ||
+            cfg.authMethod == SshAuthMethod.publicKeyWithPasswordFallback) &&
+        cfg.hasPrivateKey;
+    if (!hasKey && sshPassword.isEmpty) {
+      return recordIfCurrent(
+        RpcRepairResult.failure(
+          RpcRepairFailureReason.missingPassword,
+          'Router password is required for automated SSH fallback.',
+          sshPort: resolved.port,
+        ),
+      );
+    }
+
+    final access =
+        await LocalNetworkPermissionService.ensureForegroundAccessForTarget(
+          host: cleanHost,
+          context: (context != null && context.mounted) ? context : null,
+          allowPrompt: context != null && context.mounted,
+        );
+    if (!_isRepairScopeCurrent(scope)) {
+      return discardStale();
+    }
+    if (!access.isAllowed) {
+      return recordIfCurrent(
+        RpcRepairResult.failure(
+          RpcRepairFailureReason.localNetworkPermissionBlocked,
+          access.permissionOutcome.isBridgeError
+              ? 'Could not verify Android Local Network permission state for SSH fallback.'
+              : 'Local Network permission is required on Android for SSH fallback.',
+          sshPort: resolved.port,
+        ),
+      );
+    }
+
+    if (!_isRepairScopeCurrent(scope) ||
+        startLifecycleEpoch != _lifecycleBackgroundEpoch) {
+      return discardStale();
+    }
+
+    Logger.info(
+      'HTTP RPC autoFixPermissions restricted. Falling back to SSH for $sshUsername@$cleanHost:${resolved.port}...',
+    );
+    final fixScript = ApiService.getPermissionsFixScript();
+    const totalTimeout = Duration(seconds: 90);
+    final sw = Stopwatch()..start();
+    var activePort = resolved.port;
+    final authOptions = SshAuthOptions(
+      authMethod: cfg.authMethod,
+      privateKeyPem: cfg.privateKeyPem,
+      keyPassphrase: cfg.keyPassphrase,
+      isForegroundInteractive: false,
+    );
+
+    if (startLifecycleEpoch != _lifecycleBackgroundEpoch) {
+      return discardStale();
+    }
+
+    Future<SshCommandResult> runRepairSshAttempt(int port, Duration budget) {
+      Future<SshCommandResult> invoke(Duration attemptBudget) =>
+          executeSshCommandWithAuthFallback(
+            ssh,
+            host: cleanHost,
+            username: sshUsername,
+            password: sshPassword,
+            port: port,
+            command: fixScript,
+            timeout: attemptBudget,
+            authOptions: authOptions,
+          );
+      if (context == null) {
+        return invoke(budget);
+      }
+      return SshForegroundDiagnostics.executeCommandWithRecovery(
+        host: cleanHost,
+        port: port,
+        timeout: budget,
+        minRetryBudget: const Duration(seconds: 2),
+        isScopeValid: () =>
+            _isRepairScopeCurrent(scope) &&
+            startLifecycleEpoch == _lifecycleBackgroundEpoch,
+        allowRecoveryRetry: true,
+        runAttemptWithBudget: invoke,
+      );
+    }
+
+    var res = await runRepairSshAttempt(activePort, totalTimeout);
+
+    if (!_isRepairScopeCurrent(scope)) {
+      return discardStale();
+    }
+
+    final remaining = totalTimeout - sw.elapsed;
+    final canRetryPort22 =
+        SshForegroundDiagnostics.canRetryCommandFailure(
+          res,
+          isScopeValid:
+              _isRepairScopeCurrent(scope) &&
+              startLifecycleEpoch == _lifecycleBackgroundEpoch,
+          remainingBudget: remaining,
+          minRemainingBudget: const Duration(seconds: 2),
+        ) &&
+        resolved.portResolution.source == SshPortResolutionSource.detected &&
+        activePort != 22 &&
+        res.errorType == SshTransportErrorType.connectionRefused;
+
+    if (canRetryPort22) {
+      Logger.info(
+        'SSH refused on Auto-detected port $activePort; retrying fallback port 22...',
+      );
+      activePort = 22;
+      res = await runRepairSshAttempt(22, remaining);
+      if (!_isRepairScopeCurrent(scope)) {
+        return discardStale();
+      }
+    }
+
+    if (res.success) {
+      if (startLifecycleEpoch != _lifecycleBackgroundEpoch) {
+        return const RpcRepairResult.failure(
+          RpcRepairFailureReason.unknown,
+          'App moved to background while SSH repair completed; skipping automatic re-verification.',
+        );
+      }
+      Logger.info(
+        'Automated SSH autoFixPermissions script succeeded on $cleanHost:$activePort',
+      );
+      _sshResolver.invalidateDiscoveryForRouter(router.id);
+      final finalized = await _finalizeVerifiedRepair(
+        scope,
+        method: RpcRepairMethod.sshFallback,
+        luciUsername: luciUsername,
+        passwordOverride: luciPassword,
+        sshPort: activePort,
+        initialWait: const Duration(milliseconds: 350),
+      );
+      if (finalized == null || !_isRepairScopeCurrent(scope)) {
+        return discardStale();
+      }
+      return recordIfCurrent(finalized);
+    }
+
+    if (startLifecycleEpoch != _lifecycleBackgroundEpoch) {
+      return _classifySshFailure(res, cleanHost, sshUsername, activePort);
+    }
+
+    return recordIfCurrent(
+      _classifySshFailure(res, cleanHost, sshUsername, activePort),
+    );
+  }
+
+  /// Installs `uhttpd-mod-ubus` (and optionally full YALA ACL + recommended packages)
+  /// over SSH when LuCI login succeeds but `/ubus` endpoints return 404/405, then
+  /// re-verifies HTTP/HTTPS authentication after `uhttpd` restarts.
+  Future<RpcRepairResult> installUhttpdModUbusViaSsh({
+    required String ipAddress,
+    required String username,
+    required String password,
+    required bool useHttps,
+    required bool includeFullPermissionsAndPackages,
+    int sshPort = 22,
+    String? luciUsername,
+    BuildContext? context,
+  }) async {
+    final startRouterId = _routerService?.selectedRouter?.id;
+    final startApiService = _apiService;
+    final startAuthService = _authService;
+    final startSshService = _sshService;
+    final startSessionEpoch = _sessionEpoch;
+    final startLifecycleEpoch = _lifecycleBackgroundEpoch;
+
+    bool isSetupScopeCurrent() =>
+        _routerService?.selectedRouter?.id == startRouterId &&
+        identical(_apiService, startApiService) &&
+        identical(_authService, startAuthService) &&
+        identical(_sshService, startSshService) &&
+        _sessionEpoch == startSessionEpoch &&
+        _lifecycleBackgroundEpoch == startLifecycleEpoch;
+
+    RpcRepairResult record(RpcRepairResult result) {
+      if (!isSetupScopeCurrent()) {
+        return const RpcRepairResult.failure(
+          RpcRepairFailureReason.unknown,
+          'Router session or app state changed during setup.',
+        );
+      }
+      _lastRepairResult = result;
+      notifyListeners();
+      return result;
+    }
+
+    RpcRepairResult discardStaleSetup() => const RpcRepairResult.failure(
+      RpcRepairFailureReason.unknown,
+      'Router session or app state changed during setup.',
+    );
+
+    if (reviewerModeEnabled || _apiService is MockApiService) {
+      return record(
+        RpcRepairResult.success(RpcRepairMethod.mock, sshPort: sshPort),
+      );
+    }
+
+    final cleanHost = SshTargetHelper.extractHost(ipAddress);
+    final effectiveUser = username.trim().isEmpty ? 'root' : username.trim();
+
+    if (cleanHost.isEmpty) {
+      return record(
+        RpcRepairResult.failure(
+          RpcRepairFailureReason.sshUnreachable,
+          'Router host/IP address is empty or invalid.',
+          sshPort: sshPort,
+        ),
+      );
+    }
+
+    if (sshPort < 1 || sshPort > 65535) {
+      return record(
+        RpcRepairResult.failure(
+          RpcRepairFailureReason.unknown,
+          'Invalid SSH port ($sshPort). Enter a port between 1 and 65535.',
+          sshPort: sshPort,
+        ),
+      );
+    }
+
+    if (password.isEmpty) {
+      return record(
+        RpcRepairResult.failure(
+          RpcRepairFailureReason.missingPassword,
+          'Router password is required to install uhttpd-mod-ubus via SSH.',
+          sshPort: sshPort,
+        ),
+      );
+    }
+
+    if (_sshService == null) {
+      return record(
+        RpcRepairResult.failure(
+          RpcRepairFailureReason.unknown,
+          'SSH client service is unavailable on this device.',
+          sshPort: sshPort,
+        ),
+      );
+    }
+
+    final access =
+        await LocalNetworkPermissionService.ensureForegroundAccessForTarget(
+          host: cleanHost,
+          context: (context != null && context.mounted) ? context : null,
+          allowPrompt: context != null && context.mounted,
+        );
+    if (!isSetupScopeCurrent()) {
+      return discardStaleSetup();
+    }
+    if (!access.isAllowed) {
+      return record(
+        RpcRepairResult.failure(
+          RpcRepairFailureReason.localNetworkPermissionBlocked,
+          access.permissionOutcome.isBridgeError
+              ? 'Could not verify Android Local Network permission state for SSH setup.'
+              : 'Local Network permission is required on Android to connect via SSH.',
+          sshPort: sshPort,
+        ),
+      );
+    }
+
+    if (!isSetupScopeCurrent()) {
+      return discardStaleSetup();
+    }
+
+    Logger.info(
+      'Installing uhttpd-mod-ubus (full=$includeFullPermissionsAndPackages) via SSH on $effectiveUser@$cleanHost:$sshPort...',
+    );
+    final script = ApiService.getUhttpdModUbusSetupScript(
+      includeFullPermissionsAndPackages: includeFullPermissionsAndPackages,
+    );
+    const setupTimeout = Duration(seconds: 120);
+    final SshCommandResult res;
+    if (context != null) {
+      res = await SshForegroundDiagnostics.executeCommandWithRecovery(
+        host: cleanHost,
+        port: sshPort,
+        timeout: setupTimeout,
+        minRetryBudget: const Duration(seconds: 2),
+        isScopeValid: isSetupScopeCurrent,
+        allowRecoveryRetry: true,
+        runAttemptWithBudget: (budget) => executeSshCommandWithAuthFallback(
+          _sshService!,
+          host: cleanHost,
+          username: effectiveUser,
+          password: password,
+          port: sshPort,
+          command: script,
+          timeout: budget,
+        ),
+      );
+    } else {
+      res = await executeSshCommandWithAuthFallback(
+        _sshService!,
+        host: cleanHost,
+        username: effectiveUser,
+        password: password,
+        port: sshPort,
+        command: script,
+        timeout: setupTimeout,
+      );
+    }
+
+    if (!isSetupScopeCurrent()) {
+      return discardStaleSetup();
+    }
+
+    final combinedOutput =
+        '${res.stderr}\n${res.stdout}\n${res.errorMessage ?? ''}'.trim();
+    final markerFailure = _classifyRouterSetupMarkerFailure(
+      combinedOutput,
+      cleanHost,
+      sshPort,
+    );
+    if (markerFailure != null) {
+      return record(markerFailure);
+    }
+
+    if (!res.success) {
+      return record(
+        _classifySshFailure(res, cleanHost, effectiveUser, sshPort),
+      );
+    }
+
+    String? extraPkgWarning;
+    final skippedPkgs = _extractMarkerDetail(
+      combinedOutput,
+      'YALA_WARN_EXTRA_PKGS',
+    );
+    if (skippedPkgs != null && skippedPkgs.isNotEmpty) {
+      extraPkgWarning =
+          'uhttpd-mod-ubus is installed, but optional package(s) could not be installed ($skippedPkgs). You can install them later inside YALA.';
+    }
+
+    if (_apiService != null) {
+      final verifyUser =
+          (luciUsername != null && luciUsername.trim().isNotEmpty)
+          ? luciUsername.trim()
+          : effectiveUser;
+      const retryDelays = [
+        Duration.zero,
+        Duration(milliseconds: 500),
+        Duration(milliseconds: 1000),
+      ];
+      AuthResult? lastVerifyResult;
+      Object? lastVerifyError;
+
+      for (int attempt = 0; attempt < retryDelays.length; attempt++) {
+        if (!isSetupScopeCurrent()) {
+          return discardStaleSetup();
+        }
+        if (retryDelays[attempt] > Duration.zero) {
+          await Future.delayed(retryDelays[attempt]);
+          if (!isSetupScopeCurrent()) {
+            return discardStaleSetup();
+          }
+        }
+        try {
+          final authRes = await _apiService!.authenticate(
+            ipAddress,
+            verifyUser,
+            password,
+            useHttps,
+          );
+          if (!isSetupScopeCurrent()) {
+            return discardStaleSetup();
+          }
+          lastVerifyResult = authRes;
+          lastVerifyError = null;
+          if (authRes.isSuccess) {
+            Logger.info(
+              'Verified /ubus endpoint on $cleanHost after uhttpd-mod-ubus setup (attempt ${attempt + 1})',
+            );
+            return record(
+              RpcRepairResult.success(
+                RpcRepairMethod.sshFallback,
+                sshPort: sshPort,
+                warningMessage: extraPkgWarning,
+              ),
+            );
+          }
+          if (authRes.status == AuthStatus.invalidCredentials) {
+            break;
+          }
+        } catch (e) {
+          lastVerifyError = e;
+        }
+      }
+
+      if (!isSetupScopeCurrent()) {
+        return discardStaleSetup();
+      }
+      return describePostRepairVerifyFailure(
+        lastVerifyResult: lastVerifyResult,
+        lastVerifyError: lastVerifyError,
+        ipAddress: ipAddress,
+        cleanHost: cleanHost,
+        sshPort: sshPort,
+        onRecord: record,
+      );
+    }
+
+    return record(
+      RpcRepairResult.success(
+        RpcRepairMethod.sshFallback,
+        sshPort: sshPort,
+        warningMessage: extraPkgWarning,
+      ),
+    );
+  }
+
+  /// Exhaustively maps every [AuthStatus] outcome during post-SSH `/ubus`
+  /// verification so `AuthStatus.tlsError` and other explicit statuses never
+  /// fall through to an unintended generic error.
+  @visibleForTesting
+  static RpcRepairResult describePostRepairVerifyFailure({
+    required AuthResult? lastVerifyResult,
+    required Object? lastVerifyError,
+    required String ipAddress,
+    required String cleanHost,
+    required int sshPort,
+    RpcRepairResult Function(RpcRepairResult)? onRecord,
+  }) {
+    final recordFn = onRecord ?? (RpcRepairResult r) => r;
+    final status = lastVerifyResult?.status;
+    switch (status) {
+      case AuthStatus.missingUbusEndpoint:
+        return recordFn(
+          RpcRepairResult.failure(
+            RpcRepairFailureReason.postRepairVerificationFailed,
+            'uhttpd-mod-ubus setup finished via SSH, but $cleanHost still returned HTTP 404/405 for /ubus. Check /etc/config/uhttpd (ubus_prefix \'/ubus\') and run "/etc/init.d/uhttpd restart".',
+            sshPort: sshPort,
+          ),
+        );
+      case AuthStatus.invalidCredentials:
+        return recordFn(
+          RpcRepairResult.failure(
+            RpcRepairFailureReason.postRepairVerificationFailed,
+            'uhttpd-mod-ubus setup succeeded over SSH, but LuCI rejected your username or password during re-verification.',
+            sshPort: sshPort,
+          ),
+        );
+      case AuthStatus.tlsError:
+        final detail = lastVerifyResult?.sanitizedTechnicalDetail;
+        final suffix = detail != null ? ' ($detail)' : '';
+        return recordFn(
+          RpcRepairResult.failure(
+            RpcRepairFailureReason.postRepairVerificationFailed,
+            'uhttpd-mod-ubus setup succeeded over SSH, but HTTPS TLS verification failed while re-verifying LuCI$suffix. Check router TLS certificate settings or try HTTP on your local network.',
+            sshPort: sshPort,
+          ),
+        );
+      case AuthStatus.unreachable:
+        if (lastVerifyResult?.failureCause == AuthFailureCause.httpsRequired) {
+          return recordFn(
+            RpcRepairResult.failure(
+              RpcRepairFailureReason.postRepairVerificationFailed,
+              'uhttpd-mod-ubus setup succeeded over SSH, but $cleanHost redirects HTTP requests to HTTPS. Enable HTTPS and try connecting again.',
+              sshPort: sshPort,
+            ),
+          );
+        }
+        return recordFn(
+          RpcRepairResult.failure(
+            RpcRepairFailureReason.postRepairVerificationFailed,
+            'uhttpd-mod-ubus setup succeeded over SSH, but $ipAddress was unreachable while re-verifying LuCI after restarting uhttpd. Check router HTTP/HTTPS access and try connecting.',
+            sshPort: sshPort,
+          ),
+        );
+      case AuthStatus.success:
+      case AuthStatus.unknownError:
+      case null:
+        final sanitizedErr = lastVerifyError != null
+            ? AuthDiagnosticsSanitizer.redactSensitiveText('$lastVerifyError')
+            : null;
+        return recordFn(
+          RpcRepairResult.failure(
+            RpcRepairFailureReason.postRepairVerificationFailed,
+            'uhttpd-mod-ubus setup succeeded over SSH, but HTTP /ubus verification failed${sanitizedErr != null ? ' ($sanitizedErr)' : ''}.',
+            sshPort: sshPort,
+          ),
+        );
+    }
   }
 
   Future<bool> installNativeTemperatureHandler({BuildContext? context}) async {
@@ -2658,10 +4287,9 @@ class AppState extends ChangeNotifier {
           ip,
           auth,
           useHttps,
-          context: context,
         );
         if (rpcSuccess) {
-          await fetchDashboardData();
+          await fetchDashboardData(force: true);
           return true;
         }
       } catch (e) {
@@ -2669,52 +4297,70 @@ class AppState extends ChangeNotifier {
       }
     }
 
-    // 2. Fall back to SSH installation using router credentials
+    // 2. Fall back to SSH installation using captured profile credentials
     final router = selectedRouter;
-    final username = router?.username ?? 'root';
-    String? password = router?.password;
-    if (password == null || password.isEmpty) {
-      final creds = await _secureStorageService.getCredentials();
-      password = creds['password'];
-    }
+    if (router == null || _sshService == null) return false;
+    final scope = _sshResolver.captureScope(expectedRouterId: router.id);
+    if (scope == null) return false;
 
-    if (password != null && password.isNotEmpty && _sshService != null) {
-      Logger.info(
-        'HTTP RPC installation was restricted. Falling back to SSH installation for $username@$ip...',
-      );
-      const installScript =
-          'mkdir -p /usr/libexec/rpcd /usr/share/rpcd/acl.d && '
-          'cat << \'EOF\' > /usr/libexec/rpcd/luci.temp-status\n'
-          '#!/bin/sh\n'
-          'case "\$1" in\n'
-          'list) echo \'{"getSensors":{}}\' ;;\n'
-          'call) case "\$2" in getSensors)\n'
-          'hw=""; for h in /sys/class/hwmon/hwmon*; do [ -d "\$h" ] || continue; n=\$(cat "\$h/name" 2>/dev/null || echo hwmon); s=""; for t in "\$h"/temp*_input; do [ -f "\$t" ] || continue; v=\$(cat "\$t" 2>/dev/null); [ -n "\$v" ] || continue; l=\$(cat "\${t%_input}_label" 2>/dev/null); i="\${t##*/}"; [ -n "\$s" ] && s="\$s," || true; s="\$s{\\"item\\":\\"\$i\\",\\"label\\":\\"\$l\\",\\"temp\\":\$v}"; done; [ -n "\$s" ] && { [ -n "\$hw" ] && hw="\$hw," || true; hw="\$hw{\\"title\\":\\"\$n\\",\\"item\\":\\"\${h##*/}\\",\\"sources\\":[\$s]}"; }; done\n'
-          'tz=""; for z in /sys/class/thermal/thermal_zone*; do [ -d "\$z" ] || continue; v=\$(cat "\$z/temp" 2>/dev/null); [ -n "\$v" ] || continue; y=\$(cat "\$z/type" 2>/dev/null || echo tz); [ -n "\$tz" ] && tz="\$tz," || true; tz="\$tz{\\"title\\":\\"\$y\\",\\"item\\":\\"\${z##*/}\\",\\"sources\\":[{\\"item\\":\\"temp\\",\\"label\\":\\"\$y\\",\\"temp\\":\$v}]}"; done\n'
-          'printf \'{"sensors":{"0":[%s],"1":[%s]}}\\n\' "\$hw" "\$tz" ;; esac ;; esac\n'
-          'EOF\n'
-          'chmod +x /usr/libexec/rpcd/luci.temp-status && '
-          'cat << \'EOF\' > /usr/share/rpcd/acl.d/luci-app-temp-status.json\n'
-          '{"luci-app-temp-status":{"description":"Native Temperature RPC Handler","read":{"ubus":{"luci.temp-status":["getSensors"]}}}}\n'
-          'EOF\n'
-          '(/etc/init.d/rpcd reload 2>/dev/null || /etc/init.d/rpcd restart 2>/dev/null || true)';
-
-      final res = await _sshService!.executeCommand(
-        host: ip,
-        username: username,
-        password: password,
-        command: installScript,
-      );
-
-      if (res.success) {
-        Logger.info('Automated SSH temperature installation succeeded on $ip');
-        await fetchDashboardData();
-        return true;
-      } else {
+    final resolved = await _sshResolver.resolveConnection(
+      expectedRouterId: router.id,
+      explicitScope: scope,
+    );
+    if (resolved.isCancelled ||
+        !resolved.hasValidSettings ||
+        !_sshResolver.isScopeCurrent(scope)) {
+      if (resolved.errorMessage != null) {
         Logger.warning(
-          'Automated SSH temperature installation failed: ${res.errorMessage ?? res.stderr}',
+          'Automated SSH temperature installation aborted: ${resolved.errorMessage}',
         );
       }
+      return false;
+    }
+
+    final cfg = resolved.takeCredentialsSnapshot();
+    if (cfg == null ||
+        !cfg.canAttemptConnection(router, isForegroundInteractive: false)) {
+      Logger.warning(
+        'Automated SSH temperature installation aborted: usable non-interactive SSH credentials unavailable',
+      );
+      return false;
+    }
+
+    final username = cfg.effectiveUsername(router);
+    final password = cfg.effectivePassword(router);
+
+    Logger.info(
+      'HTTP RPC installation was restricted. Falling back to SSH installation for $username@$ip:${resolved.port}...',
+    );
+    final installScript = ApiService.getNativeTemperatureHandlerScript();
+
+    final cleanHost = resolved.normalizedHost;
+    final res = await executeSshCommandWithAuthFallback(
+      _sshService!,
+      host: cleanHost.isNotEmpty ? cleanHost : ip,
+      username: username,
+      password: password,
+      port: resolved.port,
+      command: installScript,
+      authOptions: SshAuthOptions(
+        authMethod: cfg.authMethod,
+        privateKeyPem: cfg.privateKeyPem,
+        keyPassphrase: cfg.keyPassphrase,
+        isForegroundInteractive: false,
+      ),
+    );
+
+    if (res.success) {
+      Logger.info('Automated SSH temperature installation succeeded on $ip');
+      if (_sshResolver.isScopeCurrent(scope)) {
+        await fetchDashboardData(force: true);
+      }
+      return true;
+    } else {
+      Logger.warning(
+        'Automated SSH temperature installation failed: ${res.errorMessage ?? res.stderr}',
+      );
     }
 
     return false;
@@ -2751,7 +4397,6 @@ class AppState extends ChangeNotifier {
       sysauth!,
       useHttps,
       cronLines: cronLines,
-      context: context,
     );
 
     if (success) {
@@ -2800,7 +4445,6 @@ class AppState extends ChangeNotifier {
       sysauth!,
       useHttps,
       instance: instance,
-      context: context,
     );
 
     if (success) {
@@ -2836,7 +4480,6 @@ class AppState extends ChangeNotifier {
       sysauth!,
       useHttps,
       instanceName: instanceName,
-      context: context,
     );
 
     if (success) {
@@ -2860,7 +4503,6 @@ class AppState extends ChangeNotifier {
         '',
         false,
         instance: instance,
-        context: context,
       );
     }
 
@@ -2878,7 +4520,6 @@ class AppState extends ChangeNotifier {
       sysauth!,
       useHttps,
       instance: instance,
-      context: context,
     );
   }
 
@@ -2901,7 +4542,6 @@ class AppState extends ChangeNotifier {
       sysauth!,
       useHttps,
       enable: enable,
-      context: context,
     );
 
     if (success) {
@@ -2941,7 +4581,6 @@ class AppState extends ChangeNotifier {
       sysauth!,
       useHttps,
       queue: queue,
-      context: context,
     );
 
     if (success) {
@@ -2972,7 +4611,6 @@ class AppState extends ChangeNotifier {
       sysauth!,
       useHttps,
       sectionName: sectionName,
-      context: context,
     );
 
     if (success) {
@@ -3004,7 +4642,6 @@ class AppState extends ChangeNotifier {
       sysauth!,
       useHttps,
       enable: enable,
-      context: context,
     );
 
     if (success) {
@@ -3028,7 +4665,7 @@ class AppState extends ChangeNotifier {
     }
     final useHttps = selectedRouter?.useHttps ?? false;
 
-    return _apiService!.flushDns(ip, sysauth!, useHttps, context: context);
+    return _apiService!.flushDns(ip, sysauth!, useHttps);
   }
 
   Future<bool> updateFirewallCustomRuleStatus(
@@ -3110,7 +4747,6 @@ class AppState extends ChangeNotifier {
       token,
       useHttps,
       portForward: portForward,
-      context: context,
     );
     if (success) {
       await refreshFirewallState();
@@ -3131,7 +4767,6 @@ class AppState extends ChangeNotifier {
       token,
       useHttps,
       portForward: portForward,
-      context: context,
     );
     if (success) {
       await refreshFirewallState();
@@ -3152,7 +4787,6 @@ class AppState extends ChangeNotifier {
       token,
       useHttps,
       sectionKey: sectionKey,
-      context: context,
     );
     if (success) {
       await refreshFirewallState();
@@ -3173,7 +4807,6 @@ class AppState extends ChangeNotifier {
       token,
       useHttps,
       rule: rule,
-      context: context,
     );
     if (success) {
       await refreshFirewallState();
@@ -3194,7 +4827,6 @@ class AppState extends ChangeNotifier {
       token,
       useHttps,
       rule: rule,
-      context: context,
     );
     if (success) {
       await refreshFirewallState();
@@ -3215,7 +4847,6 @@ class AppState extends ChangeNotifier {
       token,
       useHttps,
       sectionKey: sectionKey,
-      context: context,
     );
     if (success) {
       await refreshFirewallState();
@@ -3240,7 +4871,6 @@ class AppState extends ChangeNotifier {
       targetSectionKey: targetSectionKey,
       siblingSectionKey: siblingSectionKey,
       expectedRuleOrder: expectedRuleOrder,
-      context: context,
     );
     if (success) {
       await refreshFirewallState();
@@ -3277,7 +4907,6 @@ class AppState extends ChangeNotifier {
       useHttps,
       policy: policy,
       capabilities: caps,
-      context: context,
     );
     if (success) {
       await refreshFirewallState();
@@ -3335,15 +4964,23 @@ class AppState extends ChangeNotifier {
     final normalizedPolicy = policy.copyWith(targetMac: normMac);
 
     if (normalizedPolicy.isEffectivelyBlocked) {
+      final matchedIp = findClientByMac(normMac)?.ipAddress;
+      final routerId = _routerService?.selectedRouter?.id;
       if (context != null && context.mounted) {
         final safe = await SelfDeviceGuard.checkSelfActionGuardrail(
           context,
           actionName: 'Block Internet Access',
           targetMac: normMac,
+          targetIp: matchedIp,
+          routerId: routerId,
         );
         if (!safe) return false;
       } else {
-        final isSelf = await SelfDeviceGuard.isSelfDevice(normMac);
+        final isSelf = await SelfDeviceGuard.isSelfDevice(
+          normMac,
+          matchedIp,
+          routerId,
+        );
         if (isSelf) {
           Logger.warning(
             'SelfDeviceGuard aborted: cannot block managing device ($normMac)',
@@ -3706,15 +5343,6 @@ class AppState extends ChangeNotifier {
       return updatePackageLists();
     }
 
-    bool isFatalError(RpcResult<String> res) {
-      return res.isInsufficientStorage ||
-          res.isMemoryExhausted ||
-          res.isPermissionDenied ||
-          (res.errorMessage ?? '').toLowerCase().contains(
-            'read-only file system',
-          );
-    }
-
     return await RouterScopedOperationQueue.instance
         .runLocked<RpcResult<String>>(
           routerId: rKey,
@@ -3744,9 +5372,7 @@ class AppState extends ChangeNotifier {
             var res = await runInstall(primaryPkg);
 
             // If stale package index, update and retry once
-            if (!res.isSuccess &&
-                !isFatalError(res) &&
-                res.isMissingPackageIndex) {
+            if (res.shouldRetryAfterFeedUpdate) {
               onUpdatingPackageLists?.call();
               final updateRes = await runUpdate();
               if (!updateRes.isSuccess) return updateRes;
@@ -3756,9 +5382,8 @@ class AppState extends ChangeNotifier {
 
             // Legacy 19.07 fallback: if 'tc-tiny' unknown, try 'tc'
             if (!res.isSuccess &&
-                !isFatalError(res) &&
                 primaryPkg == 'tc-tiny' &&
-                res.isMissingPackageIndex) {
+                res.shouldRetryAfterFeedUpdate) {
               onInstallingPackage?.call();
               res = await runInstall('tc');
             }
@@ -3839,7 +5464,6 @@ class AppState extends ChangeNotifier {
         useHttps,
         limits: allLimits,
         capabilities: caps,
-        context: context,
       );
     }
     return RpcResult.success('');
@@ -4036,7 +5660,6 @@ class AppState extends ChangeNotifier {
       final ip = _authService!.ipAddress!;
       final sysauth = _authService!.sysauth!;
       final useHttps = _authService!.useHttps;
-      final ctx = (context != null && context.mounted) ? context : null;
 
       bool success = false;
 
@@ -4052,7 +5675,6 @@ class AppState extends ChangeNotifier {
             'command': '/sbin/ifdown',
             'params': [interfaceName],
           },
-          context: (ctx != null && ctx.mounted) ? ctx : null,
         );
         await Future.delayed(const Duration(milliseconds: 400));
         final upRes = await _apiService!.call(
@@ -4065,7 +5687,6 @@ class AppState extends ChangeNotifier {
             'command': '/sbin/ifup',
             'params': [interfaceName],
           },
-          context: (ctx != null && ctx.mounted) ? ctx : null,
         );
         if (_apiService!.execSucceeded(upRes) ||
             _apiService!.execSucceeded(downRes)) {
@@ -4083,7 +5704,6 @@ class AppState extends ChangeNotifier {
             object: 'network.interface.$interfaceName',
             method: 'down',
             params: {},
-            context: (ctx != null && ctx.mounted) ? ctx : null,
           );
           await Future.delayed(const Duration(milliseconds: 400));
           final upRes = await _apiService!.call(
@@ -4093,7 +5713,6 @@ class AppState extends ChangeNotifier {
             object: 'network.interface.$interfaceName',
             method: 'up',
             params: {},
-            context: (ctx != null && ctx.mounted) ? ctx : null,
           );
           if ((downRes is List && downRes.isNotEmpty && downRes[0] == 0) ||
               (upRes is List && upRes.isNotEmpty && upRes[0] == 0)) {
@@ -4110,7 +5729,6 @@ class AppState extends ChangeNotifier {
           useHttps,
           command:
               'ifdown $interfaceName 2>/dev/null; sleep 1; ifup $interfaceName 2>/dev/null',
-          context: (ctx != null && ctx.mounted) ? ctx : null,
         );
         if (_apiService!.execSucceeded(execRes)) {
           success = true;
@@ -4145,7 +5763,6 @@ class AppState extends ChangeNotifier {
       final ip = _authService!.ipAddress!;
       final sysauth = _authService!.sysauth!;
       final useHttps = _authService!.useHttps;
-      final ctx = (context != null && context.mounted) ? context : null;
 
       bool success = false;
 
@@ -4161,7 +5778,6 @@ class AppState extends ChangeNotifier {
           object: 'file',
           method: 'exec',
           params: {'command': '/sbin/wifi', 'params': wifiReloadArgs},
-          context: ctx,
         );
         if (_apiService!.execSucceeded(reloadRes)) {
           success = true;
@@ -4193,7 +5809,6 @@ class AppState extends ChangeNotifier {
             object: 'file',
             method: 'exec',
             params: {'command': '/sbin/wifi', 'params': wifiDownArgs},
-            context: (ctx != null && ctx.mounted) ? ctx : null,
           );
           await Future.delayed(const Duration(milliseconds: 500));
           final upRes = await _apiService!.call(
@@ -4203,7 +5818,6 @@ class AppState extends ChangeNotifier {
             object: 'file',
             method: 'exec',
             params: {'command': '/sbin/wifi', 'params': wifiUpArgs},
-            context: (ctx != null && ctx.mounted) ? ctx : null,
           );
           if (_apiService!.execSucceeded(upRes)) {
             success = true;
@@ -4221,7 +5835,6 @@ class AppState extends ChangeNotifier {
             object: 'network.wireless',
             method: 'down',
             params: {'device': radioName},
-            context: (ctx != null && ctx.mounted) ? ctx : null,
           );
           await Future.delayed(const Duration(milliseconds: 400));
           final upRes = await _apiService!.call(
@@ -4231,7 +5844,6 @@ class AppState extends ChangeNotifier {
             object: 'network.wireless',
             method: 'up',
             params: {'device': radioName},
-            context: (ctx != null && ctx.mounted) ? ctx : null,
           );
           if ((downRes is List && downRes.isNotEmpty && downRes[0] == 0) ||
               (upRes is List && upRes.isNotEmpty && upRes[0] == 0)) {
@@ -4254,7 +5866,6 @@ class AppState extends ChangeNotifier {
           sysauth,
           useHttps,
           command: cmd,
-          context: (ctx != null && ctx.mounted) ? ctx : null,
         );
         if (_apiService!.execSucceeded(execRes)) {
           success = true;
@@ -4297,7 +5908,6 @@ class AppState extends ChangeNotifier {
         config: 'wireless',
         section: device,
         values: {'disabled': enabled ? '0' : '1'},
-        context: context,
       );
 
       // 2. Commit the changes
@@ -4306,7 +5916,6 @@ class AppState extends ChangeNotifier {
         _authService!.sysauth!,
         _authService!.useHttps,
         config: 'wireless',
-        context: context?.mounted == true ? context : null,
       );
 
       // 3. Reload wifi to apply changes
@@ -4315,7 +5924,6 @@ class AppState extends ChangeNotifier {
         _authService!.sysauth!,
         _authService!.useHttps,
         command: 'wifi reload',
-        context: context?.mounted == true ? context : null,
       );
 
       // Refresh dashboard data to reflect the change
@@ -4402,7 +6010,6 @@ class AppState extends ChangeNotifier {
       ipAddress: _authService!.ipAddress!,
       sysauth: _authService!.sysauth!,
       useHttps: _authService!.useHttps,
-      context: context,
     );
   }
 
@@ -4421,7 +6028,6 @@ class AppState extends ChangeNotifier {
       ipAddress: _authService!.ipAddress!,
       sysauth: _authService!.sysauth!,
       useHttps: _authService!.useHttps,
-      context: context,
     );
   }
 
@@ -4456,8 +6062,16 @@ class AppState extends ChangeNotifier {
     context: context,
   );
 
+  /// Handles true backgrounding / screen lock without clearing read-only state
+  /// while ensuring pre-suspension router change commands never replay on resume.
+  void handleAppBackground() {
+    _lifecycleBackgroundEpoch++;
+    pauseThroughputTimer();
+  }
+
   /// Handles app resumption when screen turns on or app returns from background
   Future<void> handleAppResume() async {
+    LocalNetworkPermissionService.notifyAppResumed();
     await _sessionController?.handleAppResume();
     if (!reviewerModeEnabled && selectedRouter != null) {
       unawaited(fetchPublicIps());
@@ -4465,8 +6079,8 @@ class AppState extends ChangeNotifier {
   }
 
   /// Refreshes extracted Material You dynamic color schemes from Android Monet / OS.
-  Future<void> refreshDynamicColors() async {
-    await _sessionController?.refreshDynamicColors();
+  Future<void> refreshDynamicColors({bool isStartup = false}) async {
+    await _sessionController?.refreshDynamicColors(isStartup: isStartup);
   }
 
   /// Fetch all associated wireless MAC addresses from all wireless interfaces
@@ -4549,10 +6163,16 @@ class AppState extends ChangeNotifier {
     if (!_isActiveSessionDataReady) {
       await ensureActiveSessionDataReady();
     }
-    return _clientController?.fetchAggregatedClients(
-          onIncrementalUpdate: onIncrementalUpdate,
-        ) ??
-        Future.value(<Client>[]);
+    final result =
+        await (_clientController?.fetchAggregatedClients(
+              onIncrementalUpdate: onIncrementalUpdate,
+            ) ??
+            Future.value(<Client>[]));
+    final selected = _routerService?.selectedRouter;
+    if (selected != null) {
+      _syncSelfDeviceGuardBindings(selected, result);
+    }
+    return result;
   }
 
   bool get isClientsLoading => _clientController?.isFetchingClients ?? false;
@@ -4571,8 +6191,284 @@ class AppState extends ChangeNotifier {
   int get dumbApClientsCount => dumbApClients.length;
 
   /// Returns clients for the currently selected router only
-  Future<List<Client>> fetchClientsForSelectedRouter() =>
-      _clientController!.fetchClientsForSelectedRouter();
+  Future<List<Client>> fetchClientsForSelectedRouter() async {
+    final result = await _clientController!.fetchClientsForSelectedRouter();
+    final selected = _routerService?.selectedRouter;
+    if (selected != null) {
+      _syncSelfDeviceGuardBindings(selected, result);
+    }
+    return result;
+  }
+
+  void _syncSelfDeviceGuardBindings(
+    model.Router router,
+    List<Client> clientList,
+  ) {
+    final bindings = <String, String>{};
+    void bind(String? ip, String? mac) {
+      if (ip == null || mac == null) return;
+      final cleanIp = ip.trim();
+      final cleanMac = mac.trim();
+      if (cleanIp.isEmpty ||
+          cleanIp.toUpperCase() == 'N/A' ||
+          cleanMac.isEmpty ||
+          cleanMac.toUpperCase() == 'N/A') {
+        return;
+      }
+      bindings[cleanIp] = cleanMac;
+    }
+
+    for (final c in clientList) {
+      bind(c.ipAddress, c.macAddress);
+      final v6List = c.ipv6Addresses;
+      if (v6List != null) {
+        for (final ip6 in v6List) {
+          bind(ip6, c.macAddress);
+        }
+      }
+    }
+
+    final data = dashboardData;
+    final rawLeases =
+        data?['dhcpLeases'] ?? data?['dhcp_leases'] ?? data?['leases'];
+    final leaseList = rawLeases is List
+        ? rawLeases
+        : (rawLeases is Map ? rawLeases['dhcp_leases'] as List? : null);
+    if (leaseList != null) {
+      for (final item in leaseList) {
+        if (item is Map) {
+          bind(
+            item['ipaddr']?.toString() ?? item['ip']?.toString(),
+            item['macaddr']?.toString() ?? item['mac']?.toString(),
+          );
+        }
+      }
+    }
+
+    final rawHints = data?['hostHints'];
+    if (rawHints is Map) {
+      rawHints.forEach((macKey, info) {
+        if (info is Map) {
+          final ipAddrs = info['ipaddrs'];
+          if (ipAddrs is List) {
+            for (final ip in ipAddrs) {
+              bind(ip?.toString(), macKey?.toString());
+            }
+          }
+          final ip6Addrs = info['ip6addrs'];
+          if (ip6Addrs is List) {
+            for (final ip6 in ip6Addrs) {
+              bind(ip6?.toString(), macKey?.toString());
+            }
+          }
+        }
+      });
+    }
+
+    if (bindings.isNotEmpty) {
+      final endpointKey =
+          '${router.useHttps ? "https" : "http"}://${router.ipAddress}';
+      SelfDeviceGuard.updateRouterIpMacBindings(
+        router.id,
+        bindings,
+        setAsActive: true,
+      );
+      SelfDeviceGuard.updateRouterIpMacBindings(endpointKey, bindings);
+    }
+  }
+
+  Future<void> _syncSelfDeviceGuardContext({
+    required model.Router router,
+    FirewallOverview? firewallOverview,
+    List<Client>? clientList,
+  }) async {
+    SelfDeviceGuard.setActiveRouterId(router.id);
+    if (clientList != null) {
+      _syncSelfDeviceGuardBindings(router, clientList);
+    } else if (clients.isNotEmpty) {
+      _syncSelfDeviceGuardBindings(router, clients);
+    }
+
+    final data = dashboardData;
+    final interfaceDump = data?['interfaceDump'] as Map?;
+    final rawFwConfig = data?['uciFirewallConfig'];
+    FirewallOverview? effectiveOverview = firewallOverview;
+    if (effectiveOverview == null && rawFwConfig is Map) {
+      effectiveOverview = FirewallOverview.fromUciData(
+        Map<String, dynamic>.from(rawFwConfig),
+        backend: capabilities?.firewallBackend ?? FirewallBackend.fw4,
+        isReviewerMode: reviewerModeEnabled,
+      );
+    }
+
+    final routerIps = <String>{};
+    final hostNormalized = HttpClientManager.normalizeHost(router.ipAddress);
+    if (hostNormalized.isNotEmpty) {
+      routerIps.add(hostNormalized);
+    }
+
+    final netV4Cidrs = <String, List<String>>{};
+    final netV6Cidrs = <String, List<String>>{};
+    final netIps = <String, Set<String>>{};
+
+    final ifaceList = interfaceDump?['interface'];
+    if (ifaceList is List) {
+      for (final item in ifaceList) {
+        if (item is! Map) continue;
+        final netName =
+            item['interface']?.toString().trim().toLowerCase() ?? '';
+        if (netName.isEmpty) continue;
+        final ipsForNet = netIps.putIfAbsent(netName, () => <String>{});
+
+        final v4List = item['ipv4-address'];
+        if (v4List is List) {
+          for (final addr in v4List) {
+            if (addr is Map && addr['address'] != null) {
+              final ip = addr['address'].toString().trim().toLowerCase();
+              if (ip.isNotEmpty) {
+                routerIps.add(ip);
+                ipsForNet.add(ip);
+                final mask = addr['mask'];
+                if (mask != null) {
+                  netV4Cidrs
+                      .putIfAbsent(netName, () => <String>[])
+                      .add('$ip/$mask');
+                }
+              }
+            }
+          }
+        }
+
+        final v6List = item['ipv6-address'];
+        if (v6List is List) {
+          for (final addr in v6List) {
+            if (addr is Map && addr['address'] != null) {
+              final ip6 = addr['address'].toString().trim().toLowerCase();
+              if (ip6.isNotEmpty) {
+                routerIps.add(ip6);
+                ipsForNet.add(ip6);
+                final mask = addr['mask'];
+                if (mask != null) {
+                  netV6Cidrs
+                      .putIfAbsent(netName, () => <String>[])
+                      .add('$ip6/$mask');
+                }
+              }
+            }
+          }
+        }
+
+        final pdList = item['ipv6-prefix-assignment'];
+        if (pdList is List) {
+          for (final pd in pdList) {
+            if (pd is Map && pd['local-address'] is Map) {
+              final localAddr = pd['local-address'] as Map;
+              final ip6 = localAddr['address']?.toString().trim().toLowerCase();
+              if (ip6 != null && ip6.isNotEmpty) {
+                routerIps.add(ip6);
+                ipsForNet.add(ip6);
+                final mask = localAddr['mask'];
+                if (mask != null) {
+                  netV6Cidrs
+                      .putIfAbsent(netName, () => <String>[])
+                      .add('$ip6/$mask');
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    final managementSrcZones = <String>{};
+    final managementDestZones = <String>{};
+    if (effectiveOverview != null && effectiveOverview.zones.isNotEmpty) {
+      final localIps = await SelfDeviceGuard.getLocalDeviceAddresses();
+      final srcNetworks = <String>{};
+      final destNetworks = <String>{};
+
+      netIps.forEach((netName, ips) {
+        if (hostNormalized.isNotEmpty && ips.contains(hostNormalized)) {
+          destNetworks.add(netName);
+        }
+      });
+
+      for (final localRaw in localIps) {
+        final localIp = localRaw.split('%').first.trim().toLowerCase();
+        if (localIp.isEmpty) continue;
+        netV4Cidrs.forEach((netName, cidrs) {
+          for (final cidr in cidrs) {
+            if (Ipv4CidrUtil.containsCidr(cidr, localIp)) {
+              srcNetworks.add(netName);
+            }
+          }
+        });
+        final localBytes = Ipv6AddressUtil.tryParse(localIp);
+        if (localBytes != null) {
+          netV6Cidrs.forEach((netName, cidrs) {
+            for (final cidr in cidrs) {
+              final parts = cidr.split('/');
+              if (parts.length == 2) {
+                final prefix = int.tryParse(parts[1]);
+                final netBytes = Ipv6AddressUtil.tryParse(parts[0]);
+                if (prefix != null &&
+                    netBytes != null &&
+                    Ipv6AddressUtil.containsIp(netBytes, localBytes, prefix)) {
+                  srcNetworks.add(netName);
+                }
+              }
+            }
+          });
+        }
+      }
+
+      for (final zone in effectiveOverview.zones) {
+        final zName = zone.name.trim().toLowerCase();
+        if (zName.isEmpty) continue;
+        final zoneNets = zone.networks
+            .map((n) => n.trim().toLowerCase())
+            .toSet();
+        if (zoneNets.any(srcNetworks.contains)) {
+          managementSrcZones.add(zName);
+        }
+        if (zoneNets.any(destNetworks.contains)) {
+          managementDestZones.add(zName);
+        }
+      }
+
+      if (managementSrcZones.isEmpty && managementDestZones.isNotEmpty) {
+        managementSrcZones.addAll(managementDestZones);
+      }
+    }
+
+    bool? activeSessionIsIpv6;
+    if (hostNormalized.isNotEmpty) {
+      try {
+        Uri.parseIPv6Address(hostNormalized);
+        activeSessionIsIpv6 = true;
+      } catch (_) {
+        try {
+          Uri.parseIPv4Address(hostNormalized);
+          activeSessionIsIpv6 = false;
+        } catch (_) {}
+      }
+    }
+
+    final topology = RouterSelfGuardTopology(
+      routerIps: routerIps,
+      managementSrcZones: managementSrcZones,
+      managementDestZones: managementDestZones,
+      activeSessionIsIpv6: activeSessionIsIpv6,
+    );
+    final endpointKey =
+        '${router.useHttps ? "https" : "http"}://${router.ipAddress}';
+    SelfDeviceGuard.updateRouterTopologyContext(
+      router.id,
+      topology,
+      setAsActive: true,
+    );
+    SelfDeviceGuard.updateRouterTopologyContext(endpointKey, topology);
+  }
 
   @visibleForTesting
   set clientControllerForTesting(ClientController? controller) {

@@ -16,6 +16,7 @@ import 'package:yet_another_luci_app/screens/dashboard_screen.dart';
 import 'package:yet_another_luci_app/screens/more_screen.dart';
 import 'package:yet_another_luci_app/screens/settings_screen.dart';
 import 'package:yet_another_luci_app/services/api_service.dart';
+import 'package:yet_another_luci_app/services/mock_api_service.dart';
 import 'package:yet_another_luci_app/state/app_state.dart';
 import 'package:yet_another_luci_app/widgets/luci_toast.dart';
 import 'package:yet_another_luci_app/widgets/rpc_permissions_dialog.dart';
@@ -106,6 +107,8 @@ void main() {
         addTearDown(tester.view.resetPhysicalSize);
 
         final appState = AppState.instance;
+        appState.setApiServiceForTesting(MockApiService());
+        addTearDown(() => appState.setApiServiceForTesting(RealApiService()));
         appState.setCapabilitiesForTesting(_createCompleteCaps());
 
         await tester.pumpWidget(
@@ -143,6 +146,8 @@ void main() {
         addTearDown(tester.view.resetPhysicalSize);
 
         final appState = AppState.instance;
+        appState.setApiServiceForTesting(MockApiService());
+        addTearDown(() => appState.setApiServiceForTesting(RealApiService()));
         appState.setCapabilitiesForTesting(_createCompleteCaps());
 
         await tester.pumpWidget(
@@ -192,6 +197,8 @@ void main() {
         addTearDown(tester.view.resetPhysicalSize);
 
         final appState = AppState.instance;
+        appState.setApiServiceForTesting(MockApiService());
+        addTearDown(() => appState.setApiServiceForTesting(RealApiService()));
         appState.setCapabilitiesForTesting(_createCompleteCaps());
 
         await tester.pumpWidget(
@@ -298,7 +305,7 @@ void main() {
         await tester.pumpAndSettle();
 
         // Banner should initially be visible
-        expect(find.text('LuCI RPC Package Required'), findsOneWidget);
+        expect(find.text('RPC Modules & Permissions Required'), findsOneWidget);
         expect(find.byTooltip('Dismiss'), findsOneWidget);
 
         // Dismiss the banner
@@ -306,10 +313,85 @@ void main() {
         await tester.pumpAndSettle();
 
         // Ensure banner is gone AND no compact notice chip remains in Dashboard
+        expect(find.text('RPC Modules & Permissions Required'), findsNothing);
         expect(find.text('LuCI RPC Package Required'), findsNothing);
         expect(find.text('Missing RPC Packages'), findsNothing);
         expect(find.text('RPC Permissions Required'), findsNothing);
         expect(find.text('Fix Permissions'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'Dashboard shows RPC Execution Permissions Required without mentioning luci-mod-rpc when ubus RPC modules exist',
+      (tester) async {
+        tester.view.physicalSize = const Size(1080, 2400);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+
+        final appState = AppState.instance;
+        final testRouter = model.Router(
+          id: 'test_router_exec_missing',
+          ipAddress: '192.168.1.2',
+          username: 'root',
+          password: 'password',
+          useHttps: false,
+        );
+        await appState.routerService?.addRouter(testRouter);
+        await appState.routerService?.selectRouter(testRouter.id);
+
+        appState.setDashboardPreferencesForTesting(
+          DashboardPreferences(showQuickActions: true),
+        );
+        appState.setCapabilitiesForTesting(
+          RouterCapabilities(
+            routerId: 'test_router_exec_missing',
+            ubusObjects: const {'uci', 'system', 'luci-rpc', 'iwinfo', 'file'},
+            ubusMethods: const {
+              'file': ['read', 'stat'],
+            },
+            shellExecProbed: true,
+            shellExecAllowed: false,
+            packageEngine: PackageManagerEngine.apk,
+            firewallBackend: FirewallBackend.fw4,
+            networkModel: NetworkModel.dsa,
+            releaseVersion: 'OpenWrt 24.10.0',
+            boardName: 'test-board',
+            probedAt: DateTime.now(),
+          ),
+        );
+        appState.setDashboardDataForTesting({
+          'sysInfo': {
+            'uptime': 3600,
+            'memory': {
+              'total': 256000000,
+              'free': 128000000,
+              'buffered': 10000000,
+            },
+            'load': [0.15, 0.20, 0.25],
+          },
+          'boardInfo': {
+            'hostname': 'OpenWrt-Router',
+            'model': 'Test Hardware',
+            'release': {'version': '24.10.0'},
+          },
+          'temperature': RouterTemperature.unavailable(
+            hasPhysicalSensors: false,
+            isHandlerInstalled: false,
+            reason:
+                'Thermal sensors are not supported on this router hardware.',
+          ),
+          'wireless': <String, dynamic>{},
+          'clients': <Map<String, dynamic>>[],
+        });
+
+        await tester.pumpWidget(
+          const ProviderScope(child: MaterialApp(home: DashboardScreen())),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('RPC Execution Permissions Required'), findsOneWidget);
+        expect(find.text('LuCI RPC Package Required'), findsNothing);
+        expect(find.textContaining('luci-mod-rpc'), findsNothing);
       },
     );
   });

@@ -16,8 +16,8 @@ import 'package:yet_another_luci_app/widgets/rpc_permissions_dialog.dart';
 ///
 /// Performs live on-demand storage verification ([AppState.getFreeDiskSpace]),
 /// read-only overlay detection ([StorageOverview]), package manager engine
-/// validation ([PackageManagerEngine]), RPC execution permission checks
-/// ([AppState.isMissingRpcPackages]), and low-storage warnings before
+/// validation ([PackageManagerEngine]), package-manager execution checks
+/// ([AppState.isMissingPackageManagerPermissions]), and low-storage warnings before
 /// returning `true` on confirmation.
 class PackageInstallDialog extends ConsumerStatefulWidget {
   final String title;
@@ -268,7 +268,7 @@ class _PackageInstallDialogState extends ConsumerState<PackageInstallDialog> {
     final appState = ref.watch(appStateProvider);
     final caps = appState.capabilities;
     final effectivePkgMgr = caps?.packageEngine ?? _pkgMgr;
-    final isRpcMissing = appState.isMissingRpcPackages;
+    final isRpcMissing = appState.isMissingPackageManagerPermissions;
     final isNoPackageManager =
         !appState.reviewerModeEnabled &&
         caps != null &&

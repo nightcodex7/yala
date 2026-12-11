@@ -55,10 +55,14 @@ void main() {
         WidgetState.selected,
       });
 
-      // Thumb must be contrasting white when selected, not matching track color
-      expect(selectedThumbColor, Colors.white);
+      // Dark Amber selected thumb uses verified onPrimary token (>= 3:1 vs track)
+      expect(selectedThumbColor, theme.colorScheme.onPrimary);
       expect(selectedTrackColor, theme.colorScheme.primary);
       expect(selectedThumbColor, isNot(equals(selectedTrackColor)));
+      expect(
+        LuciContrast.contrastRatio(selectedThumbColor!, selectedTrackColor!),
+        greaterThanOrEqualTo(3.0),
+      );
       expect(selectedOutline, Colors.transparent);
 
       // Unselected states

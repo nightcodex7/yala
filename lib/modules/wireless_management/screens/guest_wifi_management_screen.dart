@@ -9,6 +9,7 @@ import 'package:yet_another_luci_app/state/app_state.dart';
 import 'package:yet_another_luci_app/utils/client_naming_helper.dart';
 import 'package:yet_another_luci_app/widgets/add_static_lease_dialog.dart';
 import 'package:yet_another_luci_app/widgets/luci_toast.dart';
+import 'package:yet_another_luci_app/widgets/luci_refresh_components.dart';
 import 'package:yet_another_luci_app/widgets/luci_guardrail.dart';
 import 'package:yet_another_luci_app/widgets/ban_wireless_client_dialog.dart';
 import '../models/wireless_info.dart';
@@ -96,7 +97,7 @@ class GuestWifiManagementScreen extends ConsumerWidget {
           children: [
             const WirelessRollbackBanner(),
             Expanded(
-              child: RefreshIndicator(
+              child: LuciPullToRefresh(
                 onRefresh: () async {
                   await appState.fetchDashboardData();
                 },

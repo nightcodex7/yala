@@ -42,9 +42,8 @@ class ControllableMockApiService extends MockApiService {
     String ipAddress,
     String username,
     String password,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     if (authResultsByPassword.containsKey(password)) {
       return authResultsByPassword[password]!;
     }
@@ -62,7 +61,6 @@ class ControllableMockApiService extends MockApiService {
     required String object,
     required String method,
     Map<String, dynamic>? params,
-    BuildContext? context,
   }) async {
     if (object == 'session' && method == 'destroy') {
       destroySessionCallCount++;
@@ -82,7 +80,6 @@ class ControllableMockApiService extends MockApiService {
       object: object,
       method: method,
       params: params,
-      context: context,
     );
   }
 }
@@ -95,9 +92,8 @@ class ControllableRealApiService extends RealApiService {
     String ipAddress,
     String username,
     String password,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     if (authCompleter != null) {
       return authCompleter!.future;
     }

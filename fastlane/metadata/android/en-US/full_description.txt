@@ -47,10 +47,12 @@ PACKAGE MANAGER, FIREWALL & VPN
 • Firewall zones, port forwarding & custom rules (fw3 iptables & fw4 nftables)
 • Monitor WireGuard, OpenVPN, Tailscale, Cloudflare Tunnels, and NextDNS
 
-LOCALIZATION (12 LOCALES)
-• Available in English, German, Spanish, French, Indonesian, Italian, Japanese, Portuguese (PT & BR), Russian, Ukrainian, and Simplified Chinese
+LOCALIZATION & THEMES
+• 12 languages: English, German, Spanish, French, Indonesian, Italian, Japanese, Portuguese (PT & BR), Russian, Ukrainian, and Simplified Chinese
+• System, Light & Dark modes, AMOLED pitch-black dark theme, Material You dynamic color, YALA Amber, LuCI Bootstrap, and custom hex accent color picker
 
-SECURITY & PRIVACY
+SECURITY, BIOMETRICS & PRIVACY
+• Biometric & device-credential app lock for profile logins/switching, saved passwords, SSH access, package updates, and firmware actions, plus screenshot prevention
 • Interface-aware self-device guard & atomic UCI rollback
 • 100% Free, Ad-Free, and cloud-free with zero telemetry
 

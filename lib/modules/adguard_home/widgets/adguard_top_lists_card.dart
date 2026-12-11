@@ -201,7 +201,6 @@ class _AdGuardTopListsCardState extends State<AdGuardTopListsCard>
       children: [
         Expanded(
           child: ListView.separated(
-            physics: const ClampingScrollPhysics(),
             itemCount: displayedItems.length,
             separatorBuilder: (_, _) => const Divider(height: 1),
             itemBuilder: (context, index) {

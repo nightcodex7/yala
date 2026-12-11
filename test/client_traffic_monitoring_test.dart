@@ -44,7 +44,6 @@ class TestMockApiService implements IApiService {
     required String ipAddress,
     required String sysauth,
     required bool useHttps,
-    BuildContext? context,
   }) async {
     return mockStationDetails;
   }
@@ -54,7 +53,6 @@ class TestMockApiService implements IApiService {
     required String ipAddress,
     required String sysauth,
     required bool useHttps,
-    BuildContext? context,
   }) async {
     final result = <String, Set<String>>{};
     mockStationDetails.forEach((k, v) {
@@ -71,7 +69,6 @@ class TestMockApiService implements IApiService {
     required String object,
     required String method,
     Map<String, dynamic>? params,
-    BuildContext? context,
   }) async {
     if (object == 'luci-rpc' && method == 'getDHCPLeases') {
       return [0, mockDhcpResult];
@@ -87,7 +84,6 @@ class TestMockApiService implements IApiService {
     required String ipAddress,
     required String sysauth,
     required bool useHttps,
-    BuildContext? context,
   }) async {
     return mockHostHints;
   }

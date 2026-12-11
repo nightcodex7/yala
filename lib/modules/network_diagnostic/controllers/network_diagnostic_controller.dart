@@ -143,9 +143,18 @@ class NetworkDiagnosticController
       currentStepTitle: 'Diagnostics cancelled.',
     );
   }
+
+  @override
+  void dispose() {
+    _orchestrator?.cancel();
+    super.dispose();
+  }
 }
 
 final networkDiagnosticControllerProvider =
-    StateNotifierProvider<NetworkDiagnosticController, NetworkDiagnosticState>(
-      (ref) => NetworkDiagnosticController(ref),
-    );
+    StateNotifierProvider<NetworkDiagnosticController, NetworkDiagnosticState>((
+      ref,
+    ) {
+      ref.watch(appStateProvider.select((s) => s.activeRouterSessionScope));
+      return NetworkDiagnosticController(ref);
+    });

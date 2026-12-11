@@ -195,6 +195,72 @@ class PackageManagerOverview {
     this.freeDiskSpace,
   });
 
+  static final RegExp _apkNvrRegex = RegExp(
+    r'^([a-zA-Z0-9_.+-]+)-([0-9][^\s-]*(?:-r[0-9]+)?)$',
+  );
+
+  /// Splits an APK `<name>-<version>` token (such as `kmod-6lowpan-6.12.112-r1`
+  /// or `464xlat-13`) into its package name and version without splitting on
+  /// digits inside package name segments.
+  static ({String name, String version}) parseApkNameAndVersion(
+    String token, {
+    String fallbackVersion = 'installed',
+  }) {
+    final trimmed = token.trim();
+    final match = _apkNvrRegex.firstMatch(trimmed);
+    if (match != null) {
+      return (name: match.group(1)!, version: match.group(2)!);
+    }
+    return (name: trimmed, version: fallbackVersion);
+  }
+
+  static bool _looksLikeApkListLine(
+    String trimmed,
+    List<String> whitespaceParts,
+    PackageManagerType type,
+  ) {
+    if (whitespaceParts.length < 2) return false;
+    if (type == PackageManagerType.apk) {
+      return _apkNvrRegex.hasMatch(whitespaceParts[0]);
+    }
+    final hasOriginBraces = trimmed.contains('{') && trimmed.contains('}');
+    return (hasOriginBraces ||
+            trimmed.contains('[installed]') ||
+            trimmed.contains('[upgradable')) &&
+        _apkNvrRegex.hasMatch(whitespaceParts[0]);
+  }
+
+  static OpenWrtPackage _parseApkListWhitespaceLine(
+    String trimmed,
+    List<String> parts, {
+    required bool isInstalled,
+  }) {
+    final split = parseApkNameAndVersion(
+      parts[0],
+      fallbackVersion: isInstalled ? 'installed' : 'available',
+    );
+    final arch = parts.length > 1 ? parts[1].trim() : null;
+    final originMatch = RegExp(r'\{([^}]*)\}').firstMatch(trimmed);
+    final licenseMatch = RegExp(r'\(([^)]*)\)').firstMatch(trimmed);
+    final origin = originMatch?.group(1)?.trim() ?? '';
+    final license = licenseMatch?.group(1)?.trim() ?? '';
+    final isUpgradable = trimmed.contains('[upgradable from:');
+    final fallbackDesc = isInstalled
+        ? 'OpenWrt package (${split.name})'
+        : 'OpenWrt repository package';
+
+    return OpenWrtPackage(
+      name: split.name,
+      version: split.version,
+      architecture: (arch != null && arch.isNotEmpty) ? arch : null,
+      license: license.isNotEmpty ? license : null,
+      description: origin.isNotEmpty ? origin : fallbackDesc,
+      isInstalled: isInstalled,
+      hasUpdate: isUpgradable && isInstalled,
+      managerType: PackageManagerType.apk,
+    );
+  }
+
   /// Parse standard RFC-822 / Debian / OPKG / APK package control blocks
   static List<OpenWrtPackage> parseControlBlocks(
     String rawText, {
@@ -373,6 +439,7 @@ class PackageManagerOverview {
   }) {
     final installed = <OpenWrtPackage>[];
     final available = <OpenWrtPackage>[];
+    final availableXrefCandidates = <OpenWrtPackage>[];
     PackageManagerType type = PackageManagerType.opkg;
 
     if (data != null) {
@@ -433,42 +500,76 @@ class PackageManagerOverview {
               continue;
             }
 
-            String pkgName;
-            String pkgVer = 'installed';
-            String pkgDesc = '';
-
             if (trimmed.contains(' - ')) {
               final parts = trimmed.split(' - ');
-              pkgName = parts[0].trim();
-              if (parts.length > 1) pkgVer = parts[1].trim();
-              if (parts.length > 2) pkgDesc = parts[2].trim();
-            } else if (trimmed.contains(' ')) {
-              final parts = trimmed.split(RegExp(r'\s+'));
-              pkgName = parts[0].trim();
-              if (parts.length > 1) pkgVer = parts[1].trim();
-              if (parts.length > 2) pkgDesc = parts.sublist(2).join(' ');
-            } else {
-              final match = RegExp(
-                r'^([a-zA-Z0-9_\-]+?)-([0-9].*)$',
-              ).firstMatch(trimmed);
-              if (match != null) {
-                pkgName = match.group(1)!;
-                pkgVer = match.group(2)!;
-              } else {
-                pkgName = trimmed;
+              final pkgName = parts[0].trim();
+              final pkgVer = parts.length > 1 ? parts[1].trim() : 'installed';
+              final pkgDesc = parts.length > 2 ? parts[2].trim() : '';
+              if (pkgName.isNotEmpty &&
+                  pkgName != 'Package:' &&
+                  pkgName != 'Status:') {
+                installed.add(
+                  OpenWrtPackage(
+                    name: pkgName,
+                    version: pkgVer,
+                    description: pkgDesc.isEmpty
+                        ? 'OpenWrt package ($pkgName)'
+                        : pkgDesc,
+                    isInstalled: true,
+                    managerType: type,
+                  ),
+                );
               }
+              continue;
             }
 
-            if (pkgName.isNotEmpty &&
-                pkgName != 'Package:' &&
-                pkgName != 'Status:') {
+            if (trimmed.contains(' ')) {
+              final parts = trimmed.split(RegExp(r'\s+'));
+              if (_looksLikeApkListLine(trimmed, parts, type)) {
+                final parsed = _parseApkListWhitespaceLine(
+                  trimmed,
+                  parts,
+                  isInstalled: true,
+                );
+                if (parsed.name.isNotEmpty &&
+                    parsed.name != 'Package:' &&
+                    parsed.name != 'Status:') {
+                  installed.add(parsed);
+                }
+                continue;
+              }
+              final pkgName = parts[0].trim();
+              final pkgVer = parts.length > 1 ? parts[1].trim() : 'installed';
+              final pkgDesc = parts.length > 2
+                  ? parts.sublist(2).join(' ')
+                  : '';
+              if (pkgName.isNotEmpty &&
+                  pkgName != 'Package:' &&
+                  pkgName != 'Status:') {
+                installed.add(
+                  OpenWrtPackage(
+                    name: pkgName,
+                    version: pkgVer,
+                    description: pkgDesc.isEmpty
+                        ? 'OpenWrt package ($pkgName)'
+                        : pkgDesc,
+                    isInstalled: true,
+                    managerType: type,
+                  ),
+                );
+              }
+              continue;
+            }
+
+            final split = parseApkNameAndVersion(trimmed);
+            if (split.name.isNotEmpty &&
+                split.name != 'Package:' &&
+                split.name != 'Status:') {
               installed.add(
                 OpenWrtPackage(
-                  name: pkgName,
-                  version: pkgVer,
-                  description: pkgDesc.isEmpty
-                      ? 'OpenWrt package ($pkgName)'
-                      : pkgDesc,
+                  name: split.name,
+                  version: split.version,
+                  description: 'OpenWrt package (${split.name})',
                   isInstalled: true,
                   managerType: type,
                 ),
@@ -532,6 +633,8 @@ class PackageManagerOverview {
         });
       }
 
+      final installedNames = installed.map((p) => p.name).toSet();
+
       dynamic availableRaw = data['availablePackages'];
       if (availableRaw is String) {
         final trimmed = availableRaw.trim();
@@ -555,7 +658,11 @@ class PackageManagerOverview {
           final lines = availableRaw.split('\n');
           for (final line in lines) {
             final trimmed = line.trim();
-            if (trimmed.isEmpty || trimmed.startsWith('#')) continue;
+            if (trimmed.isEmpty ||
+                trimmed.startsWith('#') ||
+                trimmed.startsWith('WARNING')) {
+              continue;
+            }
             if (trimmed.contains(' - ')) {
               final parts = trimmed.split(' - ');
               final pkgName = parts[0].trim();
@@ -563,34 +670,56 @@ class PackageManagerOverview {
               final pkgDesc = parts.length > 2
                   ? parts[2].trim()
                   : 'OpenWrt repository package';
-              if (!installed.any((p) => p.name == pkgName)) {
-                available.add(
-                  OpenWrtPackage(
-                    name: pkgName,
-                    version: pkgVer,
-                    description: pkgDesc,
-                    isInstalled: false,
-                    managerType: type,
-                  ),
-                );
+              final pkg = OpenWrtPackage(
+                name: pkgName,
+                version: pkgVer,
+                description: pkgDesc,
+                isInstalled: false,
+                managerType: type,
+              );
+              if (!installedNames.contains(pkgName)) {
+                available.add(pkg);
+              } else {
+                availableXrefCandidates.add(pkg);
               }
             } else {
               final parts = trimmed.split(RegExp(r'\s+'));
-              final pkgName = parts[0];
-              final pkgVer = parts.length > 1 ? parts[1] : 'available';
+              if (_looksLikeApkListLine(trimmed, parts, type)) {
+                final parsed = _parseApkListWhitespaceLine(
+                  trimmed,
+                  parts,
+                  isInstalled: false,
+                );
+                if (!installedNames.contains(parsed.name)) {
+                  available.add(parsed);
+                } else {
+                  availableXrefCandidates.add(parsed);
+                }
+                continue;
+              }
+              final split = parts.length == 1
+                  ? parseApkNameAndVersion(
+                      trimmed,
+                      fallbackVersion: 'available',
+                    )
+                  : (
+                      name: parts[0].trim(),
+                      version: parts.length > 1 ? parts[1].trim() : 'available',
+                    );
               final pkgDesc = parts.length > 2
                   ? parts.sublist(2).join(' ')
                   : 'OpenWrt repository package';
-              if (!installed.any((p) => p.name == pkgName)) {
-                available.add(
-                  OpenWrtPackage(
-                    name: pkgName,
-                    version: pkgVer,
-                    description: pkgDesc,
-                    isInstalled: false,
-                    managerType: type,
-                  ),
-                );
+              final pkg = OpenWrtPackage(
+                name: split.name,
+                version: split.version,
+                description: pkgDesc,
+                isInstalled: false,
+                managerType: type,
+              );
+              if (!installedNames.contains(split.name)) {
+                available.add(pkg);
+              } else {
+                availableXrefCandidates.add(pkg);
               }
             }
           }
@@ -664,15 +793,29 @@ class PackageManagerOverview {
     }
 
     // Cross-reference installed and available to identify upgradable packages
-    if (available.isNotEmpty) {
-      final availMap = {for (final a in available) a.name: a};
+    // Check both un-installed available packages and any already-installed feed entries.
+    final availCandidatesByName = <String, List<OpenWrtPackage>>{};
+    for (final a in available) {
+      availCandidatesByName.putIfAbsent(a.name, () => []).add(a);
+    }
+    if (availableXrefCandidates.isNotEmpty) {
+      for (final a in availableXrefCandidates) {
+        availCandidatesByName.putIfAbsent(a.name, () => []).add(a);
+      }
+    }
+    if (availCandidatesByName.isNotEmpty) {
       for (int i = 0; i < installed.length; i++) {
         final inst = installed[i];
-        final avail = availMap[inst.name];
-        if (avail != null &&
-            avail.version != inst.version &&
-            avail.version != 'available' &&
-            inst.version != 'installed') {
+        final candidates = availCandidatesByName[inst.name];
+        if (candidates == null || inst.version == 'installed') continue;
+        final avail = candidates.cast<OpenWrtPackage?>().firstWhere(
+          (a) =>
+              a != null &&
+              a.version != inst.version &&
+              a.version != 'available',
+          orElse: () => null,
+        );
+        if (avail != null) {
           final updated = inst.copyWith(
             hasUpdate: true,
             newVersion: avail.version,
@@ -821,26 +964,21 @@ class PackageManagerOverview {
       }
     }
 
-    // Helper to check if a package is installed
-    bool isPkgInstalled(String targetPkgName) {
+    bool matchesLuciAppPackage(OpenWrtPackage p, String targetPkgName) {
       final cleanTarget = targetPkgName.toLowerCase().trim();
       final coreName = cleanTarget.replaceFirst('luci-app-', '');
-      return installed.any((p) {
-        final pName = p.name.toLowerCase().trim();
-        return pName == cleanTarget ||
-            pName == 'luci-app-$coreName' ||
-            (coreName.length > 3 && pName == coreName);
-      });
+      final pName = p.name.toLowerCase().trim();
+      return pName == cleanTarget || pName == 'luci-app-$coreName';
+    }
+
+    // Helper to check if a LuCI package is installed
+    bool isPkgInstalled(String targetPkgName) {
+      return installed.any((p) => matchesLuciAppPackage(p, targetPkgName));
     }
 
     String? getPkgVersion(String targetPkgName) {
-      final cleanTarget = targetPkgName.toLowerCase().trim();
-      final coreName = cleanTarget.replaceFirst('luci-app-', '');
       for (final p in installed) {
-        final pName = p.name.toLowerCase().trim();
-        if (pName == cleanTarget ||
-            pName == 'luci-app-$coreName' ||
-            (coreName.length > 3 && pName == coreName)) {
+        if (matchesLuciAppPackage(p, targetPkgName)) {
           return p.version;
         }
       }
@@ -938,7 +1076,8 @@ class PackageManagerOverview {
       }
     }
 
-    // Ensure activeManager is APK if apk packages or apk tools are present
+    // Ensure activeManager is APK only from installed APK evidence or items
+    // explicitly parsed as APK (never from uninstalled feed packages on OPKG).
     if (type == PackageManagerType.opkg) {
       if (installed.any(
             (p) =>
@@ -946,11 +1085,9 @@ class PackageManagerOverview {
                 p.name == 'apk' ||
                 p.managerType == PackageManagerType.apk,
           ) ||
-          available.any(
-            (p) =>
-                p.name.startsWith('apk-') ||
-                p.name == 'apk' ||
-                p.managerType == PackageManagerType.apk,
+          available.any((p) => p.managerType == PackageManagerType.apk) ||
+          availableXrefCandidates.any(
+            (p) => p.managerType == PackageManagerType.apk,
           )) {
         type = PackageManagerType.apk;
       }

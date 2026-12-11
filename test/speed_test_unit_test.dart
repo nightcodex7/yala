@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import 'dart:async';
-import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:yet_another_luci_app/models/router_capabilities.dart';
 import 'package:yet_another_luci_app/modules/diagnostics/controllers/speed_test_controller.dart';
@@ -1099,7 +1098,6 @@ class _StubRouterSpeedTestApiService extends MockApiService {
     required String object,
     required String method,
     Map<String, dynamic>? params,
-    BuildContext? context,
   }) async {
     if (object == 'file' && method == 'exec') {
       final command = params?['command'] as String? ?? '';
@@ -1115,7 +1113,6 @@ class _StubRouterSpeedTestApiService extends MockApiService {
       object: object,
       method: method,
       params: params,
-      context: context,
     );
   }
 }

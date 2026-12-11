@@ -208,6 +208,10 @@ class _AdGuardProfileDialogState extends State<AdGuardProfileDialog> {
           case AdGuardConnectionStatus.apiUnreachable:
             _testMessage = 'Unreachable. Check host, port, and network.';
             break;
+          case AdGuardConnectionStatus.localNetworkDenied:
+            _testMessage =
+                'Local network permission required to reach this local AdGuard instance.';
+            break;
           case AdGuardConnectionStatus.invalidEndpoint:
             _testMessage = 'Endpoint responded, but is not AdGuard Home.';
             break;
@@ -442,8 +446,8 @@ class _AdGuardProfileDialogState extends State<AdGuardProfileDialog> {
                     suffixIcon: IconButton(
                       icon: Icon(
                         _obscurePassword
-                            ? Icons.visibility_outlined
-                            : Icons.visibility_off_outlined,
+                            ? Icons.visibility_off_outlined
+                            : Icons.visibility_outlined,
                       ),
                       onPressed: () {
                         setState(() {
@@ -544,6 +548,7 @@ class _AdGuardProfileDialogState extends State<AdGuardProfileDialog> {
       case AdGuardConnectionStatus.authRequired:
         return _testCredsProvided ? Colors.red.shade700 : Colors.amber.shade800;
       case AdGuardConnectionStatus.apiUnreachable:
+      case AdGuardConnectionStatus.localNetworkDenied:
       case AdGuardConnectionStatus.invalidEndpoint:
       case AdGuardConnectionStatus.error:
         return Colors.red.shade700;
@@ -562,6 +567,8 @@ class _AdGuardProfileDialogState extends State<AdGuardProfileDialog> {
             : Icons.lock_outline_rounded;
       case AdGuardConnectionStatus.apiUnreachable:
         return Icons.cloud_off_rounded;
+      case AdGuardConnectionStatus.localNetworkDenied:
+        return Icons.gpp_bad_rounded;
       case AdGuardConnectionStatus.invalidEndpoint:
         return Icons.warning_amber_rounded;
       default:

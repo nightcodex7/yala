@@ -133,7 +133,6 @@ class LogViewerController extends StateNotifier<LogViewerState> {
       _sysauth,
       _useHttps,
       lines: state.linesToFetch,
-      context: context,
     );
     state = state.copyWith(isLoadingSyslog: false, syslogResult: result);
   }
@@ -166,7 +165,6 @@ class LogViewerController extends StateNotifier<LogViewerState> {
       _sysauth,
       _useHttps,
       lines: state.linesToFetch,
-      context: context,
     );
     state = state.copyWith(isLoadingKernel: false, kernelResult: result);
   }

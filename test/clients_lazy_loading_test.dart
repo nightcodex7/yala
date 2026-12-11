@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import 'dart:async';
-import 'package:flutter/material.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:yet_another_luci_app/models/client.dart';
@@ -25,9 +24,8 @@ class _FakeLazyApiService implements IApiService {
     String ipAddress,
     String username,
     String password,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     return AuthResult.success('fake-token', actualUseHttps: useHttps);
   }
 
@@ -37,7 +35,6 @@ class _FakeLazyApiService implements IApiService {
     required String ipAddress,
     required String sysauth,
     required bool useHttps,
-    BuildContext? context,
   }) async {
     final completer = delaysByIp[ipAddress];
     if (completer != null) {
@@ -55,7 +52,6 @@ class _FakeLazyApiService implements IApiService {
     required String object,
     required String method,
     Map<String, dynamic>? params,
-    BuildContext? context,
   }) async {
     final completer = delaysByIp[ipAddress];
     if (completer != null) {
@@ -75,7 +71,6 @@ class _FakeLazyApiService implements IApiService {
     required String ipAddress,
     required String sysauth,
     required bool useHttps,
-    BuildContext? context,
   }) async {
     return hostHintsByIp[ipAddress] ?? <String, Map<String, dynamic>>{};
   }

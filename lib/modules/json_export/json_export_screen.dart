@@ -13,6 +13,7 @@ import 'package:yet_another_luci_app/modules/json_export/json_export_service.dar
 import 'package:yet_another_luci_app/state/app_state.dart';
 import 'package:yet_another_luci_app/utils/os_platform_integration.dart';
 import 'package:yet_another_luci_app/widgets/luci_app_bar.dart';
+import 'package:yet_another_luci_app/widgets/biometric_gate_helper.dart';
 import 'package:yet_another_luci_app/widgets/luci_toast.dart';
 
 /// Describes one exportable configuration category.
@@ -47,6 +48,7 @@ class _JsonExportScreenState extends ConsumerState<JsonExportScreen> {
 
   /// Whether the all-in-one export is in progress.
   bool _allExportBusy = false;
+  bool _authInProgress = false;
 
   static final _categories = <_ExportCategory>[
     _ExportCategory(
@@ -212,8 +214,47 @@ class _JsonExportScreenState extends ConsumerState<JsonExportScreen> {
     return 'yala-config-$routerLabel-$suffix-$dateStr.json';
   }
 
+  Future<bool> _ensureExportAuthorized() async {
+    final appState = ref.read(appStateProvider);
+    if (!appState.isBiometricPreferencesHydrated) {
+      try {
+        await appState.initializationFuture;
+      } catch (_) {
+        // Proceed with current hydrated defaults.
+      }
+      if (!mounted) return false;
+    }
+
+    if (!appState.biometricPreferences.requireForRouterPasswords) {
+      return true;
+    }
+
+    final l10n = AppLocalizations.of(context);
+    final gate = await BiometricGateHelper.verify(
+      context,
+      appState: appState,
+      localizedReason:
+          l10n?.biometricPromptReasonExportConfig ??
+          'Authenticate to export router configuration JSON',
+    );
+    return mounted && gate.isVerified;
+  }
+
   Future<void> _exportCategory(_ExportCategory category) async {
-    if (_busyCategories.contains(category.key) || _allExportBusy) return;
+    if (_authInProgress ||
+        _busyCategories.contains(category.key) ||
+        _allExportBusy) {
+      return;
+    }
+
+    _authInProgress = true;
+    bool authorized = false;
+    try {
+      authorized = await _ensureExportAuthorized();
+    } finally {
+      _authInProgress = false;
+    }
+    if (!authorized || !mounted) return;
 
     final l10n = AppLocalizations.of(context);
     final catTitle = category.getTitle(l10n);
@@ -300,7 +341,18 @@ class _JsonExportScreenState extends ConsumerState<JsonExportScreen> {
   }
 
   Future<void> _exportAll() async {
-    if (_allExportBusy || _busyCategories.isNotEmpty) return;
+    if (_authInProgress || _allExportBusy || _busyCategories.isNotEmpty) {
+      return;
+    }
+
+    _authInProgress = true;
+    bool authorized = false;
+    try {
+      authorized = await _ensureExportAuthorized();
+    } finally {
+      _authInProgress = false;
+    }
+    if (!authorized || !mounted) return;
 
     final l10n = AppLocalizations.of(context);
 

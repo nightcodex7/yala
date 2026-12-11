@@ -4,11 +4,16 @@
 // Copyright (C) 2017-2024 Stan Grishin <stangri@melmac.ca> & OpenWrt Contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import 'dart:async';
 import 'dart:convert';
+import 'package:flutter/foundation.dart' show Listenable, VoidCallback;
+import 'package:yet_another_luci_app/modules/ssh_console/models/ssh_profile_config.dart';
+import '../../../models/router.dart';
 import '../../../models/router_capabilities.dart';
 import '../../../services/interfaces/api_service_interface.dart';
 import '../../../services/interfaces/ssh_service_interface.dart';
 import '../../../utils/logger.dart';
+import '../../../utils/ssh_target_helper.dart';
 import '../adapters/boot_adapter_registry.dart';
 import '../adapters/ubi_dual_boot_adapter.dart';
 import '../adapters/uboot_boot_part_adapter.dart';
@@ -17,6 +22,16 @@ import '../adapters/uboot_dual_image_flag_adapter.dart';
 import '../models/reboot_capability.dart';
 import '../profiles/device_profile.dart';
 import '../profiles/device_profile_registry.dart';
+
+/// Lazy resolver providing a scope-validated [SshResolvedConnection] on first SSH need.
+typedef SshConnectionProvider =
+    Future<SshResolvedConnection?> Function({
+      String? routerId,
+      bool forceRefresh,
+    });
+
+/// Operation-local SSH dispatch callback shared across detector subqueries.
+typedef OperationSshRunner = Future<SshCommandResult?> Function(String command);
 
 /// Read-only detector for assessing router reboot and boot-selection capabilities.
 ///
@@ -29,14 +44,158 @@ class AdvancedRebootDetector {
   final ISshService? sshService;
   final DeviceProfileRegistry registry;
   final BootAdapterRegistry adapterRegistry;
+  final SshConnectionProvider? sshConnectionProvider;
 
   AdvancedRebootDetector({
     required this.apiService,
     this.sshService,
     DeviceProfileRegistry? registry,
     BootAdapterRegistry? adapterRegistry,
+    this.sshConnectionProvider,
   }) : registry = registry ?? DeviceProfileRegistry.instance,
        adapterRegistry = adapterRegistry ?? BootAdapterRegistry.instance;
+
+  static Future<
+    ({
+      String host,
+      String username,
+      String password,
+      int port,
+      SshAuthOptions authOptions,
+      SshResolvedConnection? resolved,
+    })?
+  >
+  _resolveLazyTarget({
+    required Future<SshResolvedConnection?>? resolutionFuture,
+    required String routerId,
+    required String ipAddress,
+    required String? legacyUsername,
+    required String? legacyPassword,
+    required int legacyPort,
+    bool Function()? isCancelled,
+    Listenable? cancelSignal,
+  }) async {
+    if (resolutionFuture != null) {
+      final resolved = await resolutionFuture;
+      if (resolved == null ||
+          resolved.isCancelled ||
+          !resolved.hasValidSettings) {
+        return null;
+      }
+      final cfg = resolved.takeCredentialsSnapshot();
+      if (cfg == null) return null;
+
+      final routerFallback = Router(
+        id: routerId,
+        ipAddress: ipAddress,
+        username: legacyUsername ?? 'root',
+        password: legacyPassword ?? '',
+        useHttps: resolved.useHttps,
+      );
+      if (!cfg.canAttemptConnection(
+        routerFallback,
+        isForegroundInteractive: false,
+      )) {
+        return null;
+      }
+
+      final effectiveUser = cfg.effectiveUsername(routerFallback);
+      final effectivePass = cfg.effectivePassword(routerFallback);
+      final host = resolved.normalizedHost.isNotEmpty
+          ? resolved.normalizedHost
+          : SshTargetHelper.extractHost(ipAddress);
+      if (host.isEmpty) return null;
+
+      return (
+        host: host,
+        username: effectiveUser,
+        password: effectivePass,
+        port: resolved.port,
+        authOptions: SshAuthOptions(
+          authMethod: cfg.authMethod,
+          privateKeyPem: cfg.privateKeyPem,
+          keyPassphrase: cfg.keyPassphrase,
+          isForegroundInteractive: false,
+          isCancelled: isCancelled,
+          cancelSignal: cancelSignal,
+        ),
+        resolved: resolved,
+      );
+    }
+
+    if (legacyUsername == null || legacyPassword == null) return null;
+    final cleanHost = SshTargetHelper.extractHost(ipAddress);
+    if (cleanHost.isEmpty) return null;
+    return (
+      host: cleanHost,
+      username: legacyUsername,
+      password: legacyPassword,
+      port: legacyPort,
+      authOptions: SshAuthOptions(
+        authMethod: SshAuthMethod.password,
+        isForegroundInteractive: false,
+        isCancelled: isCancelled,
+        cancelSignal: cancelSignal,
+      ),
+      resolved: null,
+    );
+  }
+
+  /// Creates an operation-local lazy SSH runner shared across all subqueries of a
+  /// single execution operation (reboot / partition write) without querying
+  /// Dropbear until SSH fallback is actually needed.
+  static OperationSshRunner createLazySshRunner({
+    required ISshService? sshService,
+    required String routerId,
+    required String ipAddress,
+    required SshConnectionProvider? connectionProvider,
+    bool forceRefresh = false,
+    String? legacyUsername,
+    String? legacyPassword,
+    int legacyPort = 22,
+  }) {
+    Future<SshResolvedConnection?>? cachedResolutionFuture;
+
+    return (String command) async {
+      if (sshService == null) return null;
+
+      if (connectionProvider != null) {
+        cachedResolutionFuture ??= connectionProvider(
+          routerId: routerId,
+          forceRefresh: forceRefresh,
+        );
+        final target = await _resolveLazyTarget(
+          resolutionFuture: cachedResolutionFuture,
+          routerId: routerId,
+          ipAddress: ipAddress,
+          legacyUsername: legacyUsername,
+          legacyPassword: legacyPassword,
+          legacyPort: legacyPort,
+        );
+        if (target == null) return null;
+
+        return executeSshCommandWithAuthFallback(
+          sshService,
+          host: target.host,
+          username: target.username,
+          password: target.password,
+          port: target.port,
+          command: command,
+          authOptions: target.authOptions,
+        );
+      }
+
+      // Legacy standalone test seam when constructed directly without controller provider.
+      if (legacyUsername == null || legacyPassword == null) return null;
+      return sshService.executeCommand(
+        host: ipAddress,
+        username: legacyUsername,
+        password: legacyPassword,
+        port: legacyPort,
+        command: command,
+      );
+    };
+  }
 
   /// Detects all reboot capabilities for the given router.
   Future<AdvancedRebootCapabilities> detect({
@@ -48,8 +207,28 @@ class AdvancedRebootDetector {
     String? sshPassword,
     int sshPort = 22,
     RouterCapabilities? routerCapabilities,
+    SshConnectionProvider? sshConnectionProviderOverride,
+    bool forceRefreshSsh = false,
+    bool Function()? isScopeCurrent,
+    bool Function(String routerId, int generation)? isResolutionCurrent,
+    Listenable? cancelSignal,
   }) async {
     final now = DateTime.now();
+    final sshOwner = _ScopedReadOnlySshOwner(
+      sshService: sshService,
+      routerId: routerId,
+      ipAddress: ipAddress,
+      connectionProvider:
+          sshConnectionProviderOverride ?? sshConnectionProvider,
+      forceRefresh: forceRefreshSsh,
+      legacyUsername: sshUsername,
+      legacyPassword: sshPassword,
+      legacyPort: sshPort,
+      isScopeCurrent: isScopeCurrent,
+      isResolutionCurrent: isResolutionCurrent,
+      cancelSignal: cancelSignal,
+    );
+    final runOperationSsh = sshOwner.run;
 
     try {
       // 1. Gather runtime system board and model info (read-only)
@@ -70,9 +249,7 @@ class AdvancedRebootDetector {
         ipAddress: ipAddress,
         sysauth: sysauth,
         useHttps: useHttps,
-        sshUsername: sshUsername,
-        sshPassword: sshPassword,
-        sshPort: sshPort,
+        runOperationSsh: runOperationSsh,
       );
 
       // 3. Read bootloader environment (read-only via fw_printenv)
@@ -80,9 +257,7 @@ class AdvancedRebootDetector {
         ipAddress: ipAddress,
         sysauth: sysauth,
         useHttps: useHttps,
-        sshUsername: sshUsername,
-        sshPassword: sshPassword,
-        sshPort: sshPort,
+        runOperationSsh: runOperationSsh,
       );
 
       final bootloaderEnv = bootEnvResult['env'] as Map<String, String>? ?? {};
@@ -139,9 +314,7 @@ class AdvancedRebootDetector {
             ipAddress: ipAddress,
             sysauth: sysauth,
             useHttps: useHttps,
-            sshUsername: sshUsername,
-            sshPassword: sshPassword,
-            sshPort: sshPort,
+            runOperationSsh: runOperationSsh,
             fallbackRelease: releaseVersion,
           );
 
@@ -152,9 +325,7 @@ class AdvancedRebootDetector {
             ipAddress: ipAddress,
             sysauth: sysauth,
             useHttps: useHttps,
-            sshUsername: sshUsername,
-            sshPassword: sshPassword,
-            sshPort: sshPort,
+            runOperationSsh: runOperationSsh,
             mtdPartitions: mtdPartitions,
             activeSlot: activeSlot,
           );
@@ -254,6 +425,13 @@ class AdvancedRebootDetector {
         rawDiagnostics: env.rawDiagnostics,
       );
 
+      if (!sshOwner.isScopeValid) {
+        return _buildErrorCapabilities(
+          routerId: routerId,
+          error: 'Capability detection cancelled or router session changed.',
+        );
+      }
+
       return AdvancedRebootCapabilities(
         routerId: routerId,
         detectedAt: now,
@@ -265,6 +443,8 @@ class AdvancedRebootDetector {
     } catch (e, stack) {
       Logger.exception('Advanced Reboot capability detection failed', e, stack);
       return _buildErrorCapabilities(routerId: routerId, error: e.toString());
+    } finally {
+      await sshOwner.close();
     }
   }
 
@@ -373,9 +553,7 @@ class AdvancedRebootDetector {
     required String ipAddress,
     required String sysauth,
     required bool useHttps,
-    String? sshUsername,
-    String? sshPassword,
-    int sshPort = 22,
+    required OperationSshRunner runOperationSsh,
   }) async {
     String? rawMtd;
 
@@ -393,19 +571,10 @@ class AdvancedRebootDetector {
     } catch (_) {}
 
     // 2. Try SSH cat /proc/mtd if available and RPC read failed
-    if ((rawMtd == null || rawMtd.trim().isEmpty) &&
-        sshService != null &&
-        sshUsername != null &&
-        sshPassword != null) {
+    if (rawMtd == null || rawMtd.trim().isEmpty) {
       try {
-        final sshRes = await sshService!.executeCommand(
-          host: ipAddress,
-          username: sshUsername,
-          password: sshPassword,
-          port: sshPort,
-          command: 'cat /proc/mtd',
-        );
-        if (sshRes.success) {
+        final sshRes = await runOperationSsh('cat /proc/mtd');
+        if (sshRes != null && sshRes.success) {
           rawMtd = sshRes.stdout;
         }
       } catch (_) {}
@@ -432,9 +601,7 @@ class AdvancedRebootDetector {
     required String ipAddress,
     required String sysauth,
     required bool useHttps,
-    String? sshUsername,
-    String? sshPassword,
-    int sshPort = 22,
+    required OperationSshRunner runOperationSsh,
   }) async {
     final env = <String, String>{};
     bool hasFwPrintenv = false;
@@ -548,19 +715,12 @@ class AdvancedRebootDetector {
     } catch (_) {}
 
     // Fallback via SSH if RPC execution was denied or unavailable
-    if (!hasFwPrintenv &&
-        sshService != null &&
-        sshUsername != null &&
-        sshPassword != null) {
+    if (!hasFwPrintenv) {
       try {
-        final sshRes = await sshService!.executeCommand(
-          host: ipAddress,
-          username: sshUsername,
-          password: sshPassword,
-          port: sshPort,
-          command: 'fw_printenv -n boot_part',
-        );
-        if (sshRes.success && sshRes.stdout.trim().isNotEmpty) {
+        final sshRes = await runOperationSsh('fw_printenv -n boot_part');
+        if (sshRes != null &&
+            sshRes.success &&
+            sshRes.stdout.trim().isNotEmpty) {
           hasFwPrintenv = true;
           env['boot_part'] = sshRes.stdout.trim();
 
@@ -570,28 +730,19 @@ class AdvancedRebootDetector {
             'active',
             'boot_bank',
           ]) {
-            final varRes = await sshService!.executeCommand(
-              host: ipAddress,
-              username: sshUsername,
-              password: sshPassword,
-              port: sshPort,
-              command: 'fw_printenv -n $varName',
-            );
-            if (varRes.success &&
+            final varRes = await runOperationSsh('fw_printenv -n $varName');
+            if (varRes != null &&
+                varRes.success &&
                 varRes.stdout.trim().isNotEmpty &&
                 !varRes.stdout.contains('not found')) {
               env[varName] = varRes.stdout.trim();
             }
           }
 
-          final whichRes = await sshService!.executeCommand(
-            host: ipAddress,
-            username: sshUsername,
-            password: sshPassword,
-            port: sshPort,
-            command: 'which fw_setenv',
-          );
-          if (whichRes.success && whichRes.stdout.contains('fw_setenv')) {
+          final whichRes = await runOperationSsh('which fw_setenv');
+          if (whichRes != null &&
+              whichRes.success &&
+              whichRes.stdout.contains('fw_setenv')) {
             hasFwSetenv = true;
           }
         }
@@ -834,9 +985,7 @@ class AdvancedRebootDetector {
     required String ipAddress,
     required String sysauth,
     required bool useHttps,
-    String? sshUsername,
-    String? sshPassword,
-    int sshPort = 22,
+    required OperationSshRunner runOperationSsh,
     String? fallbackRelease,
   }) async {
     String? output;
@@ -870,20 +1019,12 @@ class AdvancedRebootDetector {
     }
 
     // 3. Fallback to SSH if RPC file.read failed
-    if ((output == null || output.trim().isEmpty) &&
-        sshService != null &&
-        sshUsername != null &&
-        sshPassword != null) {
+    if (output == null || output.trim().isEmpty) {
       try {
-        final sshRes = await sshService!.executeCommand(
-          host: ipAddress,
-          username: sshUsername,
-          password: sshPassword,
-          port: sshPort,
-          command:
-              'cat /etc/os-release 2>/dev/null || cat /etc/openwrt_release 2>/dev/null',
+        final sshRes = await runOperationSsh(
+          'cat /etc/os-release 2>/dev/null || cat /etc/openwrt_release 2>/dev/null',
         );
-        if (sshRes.success) {
+        if (sshRes != null && sshRes.success) {
           output = sshRes.stdout;
         }
       } catch (_) {}
@@ -903,9 +1044,7 @@ class AdvancedRebootDetector {
     required String ipAddress,
     required String sysauth,
     required bool useHttps,
-    String? sshUsername,
-    String? sshPassword,
-    int sshPort = 22,
+    required OperationSshRunner runOperationSsh,
     required List<MtdPartitionInfo> mtdPartitions,
     required String? activeSlot,
   }) async {
@@ -1015,19 +1154,11 @@ class AdvancedRebootDetector {
     }
 
     // 3. Fallback to SSH if RPC exec is unavailable
-    if ((output == null || output.trim().isEmpty) &&
-        sshService != null &&
-        sshUsername != null &&
-        sshPassword != null) {
+    if (output == null || output.trim().isEmpty) {
       try {
-        final sshRes = await sshService!.executeCommand(
-          host: ipAddress,
-          username: sshUsername,
-          password: sshPassword,
-          port: sshPort,
-          command: "sh -c '$script'",
-        );
-        if (sshRes.success) {
+        final quotedScript = "'${script.replaceAll("'", "'\\''")}'";
+        final sshRes = await runOperationSsh('sh -c $quotedScript');
+        if (sshRes != null && sshRes.success) {
           output = sshRes.stdout;
         }
       } catch (_) {}
@@ -1271,5 +1402,183 @@ class AdvancedRebootDetector {
       if (out != null) return out.toString();
     }
     return null;
+  }
+}
+
+class _ScopedReadOnlySshOwner {
+  _ScopedReadOnlySshOwner({
+    required this.sshService,
+    required this.routerId,
+    required this.ipAddress,
+    required this.connectionProvider,
+    required this.forceRefresh,
+    required this.legacyUsername,
+    required this.legacyPassword,
+    required this.legacyPort,
+    required this.isScopeCurrent,
+    required this.isResolutionCurrent,
+    required this.cancelSignal,
+  }) {
+    final sig = cancelSignal;
+    if (sig != null) {
+      _cancelListener = () {
+        _cancelled = true;
+        unawaited(close());
+      };
+      sig.addListener(_cancelListener!);
+    }
+  }
+
+  final ISshService? sshService;
+  final String routerId;
+  final String ipAddress;
+  final SshConnectionProvider? connectionProvider;
+  final bool forceRefresh;
+  final String? legacyUsername;
+  final String? legacyPassword;
+  final int legacyPort;
+  final bool Function()? isScopeCurrent;
+  final bool Function(String routerId, int generation)? isResolutionCurrent;
+  final Listenable? cancelSignal;
+
+  VoidCallback? _cancelListener;
+  Future<SshResolvedConnection?>? _cachedResolutionFuture;
+  SshResolvedConnection? _resolvedResolution;
+  ISshScopedExecSession? _scopedSession;
+  bool _closed = false;
+  bool _cancelled = false;
+  bool _connectionLost = false;
+
+  bool get isScopeValid {
+    if (_cancelled) return false;
+    if (isScopeCurrent != null && !isScopeCurrent!()) return false;
+    final resolved = _resolvedResolution;
+    if (resolved != null) {
+      if (resolved.isCancelled || !resolved.hasValidSettings) return false;
+      if (isResolutionCurrent != null &&
+          !isResolutionCurrent!(resolved.routerId, resolved.generation)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool get _canRunQuery => !_closed && !_connectionLost && isScopeValid;
+
+  Future<SshCommandResult?> run(String command) async {
+    final service = sshService;
+    if (service == null || !_canRunQuery) {
+      if (!isScopeValid) {
+        await close();
+      }
+      return null;
+    }
+
+    if (connectionProvider != null) {
+      _cachedResolutionFuture ??= connectionProvider!(
+        routerId: routerId,
+        forceRefresh: forceRefresh,
+      );
+    }
+
+    final target = await AdvancedRebootDetector._resolveLazyTarget(
+      resolutionFuture: _cachedResolutionFuture,
+      routerId: routerId,
+      ipAddress: ipAddress,
+      legacyUsername: legacyUsername,
+      legacyPassword: legacyPassword,
+      legacyPort: legacyPort,
+      isCancelled: () => !_canRunQuery,
+      cancelSignal: cancelSignal,
+    );
+    _resolvedResolution = target?.resolved;
+    if (!_canRunQuery || target == null) {
+      await close();
+      return null;
+    }
+
+    if (service is ISshSessionPoolService) {
+      if (_scopedSession == null) {
+        final session = await service.openScopedExecSession(
+          host: target.host,
+          username: target.username,
+          password: target.password,
+          port: target.port,
+          authOptions: target.authOptions,
+        );
+        if (!_canRunQuery) {
+          await session.close();
+          await close();
+          return null;
+        }
+        _scopedSession = session;
+      }
+
+      final active = _scopedSession;
+      if (active == null || active.isClosed || !_canRunQuery) {
+        _connectionLost = true;
+        await close();
+        return null;
+      }
+
+      final res = await active.executeCommand(command);
+      if (!isScopeValid) {
+        await close();
+        return null;
+      }
+      if (res.executionOutcome == SshExecutionOutcome.disconnectedUncertain ||
+          (!res.exitStatusConfirmed && res.errorType != null) ||
+          active.isClosed) {
+        _connectionLost = true;
+        await close();
+      }
+      return res;
+    }
+
+    final SshCommandResult res;
+    if (connectionProvider != null) {
+      res = await executeSshCommandWithAuthFallback(
+        service,
+        host: target.host,
+        username: target.username,
+        password: target.password,
+        port: target.port,
+        command: command,
+        authOptions: target.authOptions,
+      );
+    } else {
+      res = await service.executeCommand(
+        host: target.host,
+        username: target.username,
+        password: target.password,
+        port: target.port,
+        command: command,
+      );
+    }
+    if (!isScopeValid) {
+      await close();
+      return null;
+    }
+    if (res.executionOutcome == SshExecutionOutcome.disconnectedUncertain ||
+        (!res.exitStatusConfirmed && res.errorType != null)) {
+      _connectionLost = true;
+    }
+    return res;
+  }
+
+  Future<void> close() async {
+    _closed = true;
+    final listener = _cancelListener;
+    _cancelListener = null;
+    if (listener != null && cancelSignal != null) {
+      try {
+        cancelSignal!.removeListener(listener);
+      } catch (_) {}
+    }
+    final session = _scopedSession;
+    _scopedSession = null;
+    if (session != null) {
+      await session.close();
+    }
   }
 }

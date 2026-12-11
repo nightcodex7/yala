@@ -25,7 +25,6 @@ class SpyApiService implements IApiService {
     required String object,
     required String method,
     Map<String, dynamic>? params,
-    dynamic context,
   }) async {
     recordedCalls.add('$object.$method');
     if (object == 'file' && method == 'exec') {

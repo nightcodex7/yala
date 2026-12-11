@@ -897,14 +897,7 @@ class BandwidthMonitorController extends StateNotifier<BandwidthMonitorState> {
               }
 
               var res = await runInstall();
-              if (!res.isSuccess &&
-                  !res.isInsufficientStorage &&
-                  !res.isMemoryExhausted &&
-                  !res.isPermissionDenied &&
-                  !((res.errorMessage ?? '').toLowerCase().contains(
-                    'read-only file system',
-                  )) &&
-                  res.isMissingPackageIndex) {
+              if (res.shouldRetryAfterFeedUpdate) {
                 onUpdatingPackageLists?.call();
                 final updateRes = await runUpdate();
                 if (!updateRes.isSuccess) {

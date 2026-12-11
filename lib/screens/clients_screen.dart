@@ -26,6 +26,7 @@ import 'package:yet_another_luci_app/modules/wireless_management/models/wireless
 import 'package:yet_another_luci_app/widgets/rpc_permissions_dialog.dart';
 import 'package:yet_another_luci_app/widgets/device_network_access_card.dart';
 import 'package:yet_another_luci_app/widgets/client_speed_limit_dialog.dart';
+import 'package:yet_another_luci_app/widgets/logout_dialog_helper.dart';
 import 'package:yet_another_luci_app/l10n/app_localizations.dart';
 
 class ClientsScreen extends ConsumerStatefulWidget {
@@ -60,6 +61,17 @@ class _ClientsScreenState extends ConsumerState<ClientsScreen>
   ClientCategoryFilter _categoryFilter = ClientCategoryFilter.all;
   bool _hasSeenRestrictedTooltip = true;
   Widget? _lastRenderedScaffold;
+
+  List<Client>? _memoSourceClients;
+  int _memoSourceLength = -1;
+  String _memoSearchQuery = '';
+  ClientCategoryFilter? _memoCategoryFilter;
+  bool _memoOnlyActiveConnected = false;
+  bool _memoShowDumbApClients = true;
+  int _memoBannedSignature = 0;
+  List<Client> _memoFilteredClients = const [];
+  Map<String, int> _memoClientMacToIndex = const {};
+  int _memoDumbApCount = 0;
 
   @override
   void initState() {
@@ -308,9 +320,30 @@ class _ClientsScreenState extends ConsumerState<ClientsScreen>
     super.build(context);
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
-    final watchedAppState = ref.watch(appStateProvider);
-    if (watchedAppState.requestedClientCategoryFilter != null) {
-      final reqFilter = watchedAppState.requestedClientCategoryFilter!;
+    final currentId = ref.watch(
+      appStateProvider.select((s) => s.selectedRouter?.id),
+    );
+    final lastUpdated = ref.watch(
+      appStateProvider.select((s) => s.dashboardData?['_lastUpdated']),
+    );
+    final requestedFilter = ref.watch(
+      appStateProvider.select((s) => s.requestedClientCategoryFilter),
+    );
+    final dashboardData = ref.watch(
+      appStateProvider.select((s) => s.dashboardData),
+    );
+    final reviewerModeEnabled = ref.watch(
+      appStateProvider.select((s) => s.reviewerModeEnabled),
+    );
+    final customGuestSections = ref.watch(
+      appStateProvider.select((s) => s.customGuestSections),
+    );
+    final excludedGuestSections = ref.watch(
+      appStateProvider.select((s) => s.excludedGuestSections),
+    );
+    final watchedAppState = ref.read(appStateProvider);
+    if (requestedFilter != null) {
+      final reqFilter = requestedFilter;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) {
           setState(() {
@@ -322,18 +355,17 @@ class _ClientsScreenState extends ConsumerState<ClientsScreen>
             }
           });
         }
-        watchedAppState.requestedClientCategoryFilter = null;
+        ref.read(appStateProvider).requestedClientCategoryFilter = null;
       });
     }
     // Recompute future when selected router changes or (if active) dashboard data timestamp changes
-    final currentId = watchedAppState.selectedRouter?.id;
-    final lastUpdated = watchedAppState.dashboardData?['_lastUpdated'];
     final routerChanged = currentId != _lastSelectedRouterId;
 
     if (routerChanged) {
       _lastSelectedRouterId = currentId;
       _lastDashboardUpdated = lastUpdated;
       _lastRenderedScaffold = null;
+      _memoSourceClients = null;
       _cachedClientsRouterId = currentId;
       _cachedClients = [];
       _expandedClientMacs.clear();
@@ -374,629 +406,576 @@ class _ClientsScreenState extends ConsumerState<ClientsScreen>
             : (isMatchingRouter ? _cachedClients : <Client>[]);
         final l10n = AppLocalizations.of(context);
         return Scaffold(
-          appBar: LuciAppBar(title: l10n?.navClients ?? 'Clients'),
-          body: Stack(
-            children: [
-              LuciPullToRefresh(
-                onRefresh: () async {
-                  // Trigger a refresh by re-fetching dashboard data for selected router
-                  await ref.read(appStateProvider).fetchDashboardData();
-                  if (mounted) {
-                    setState(() {
-                      _computeClientsFuture(forRouterId: currentId);
-                    });
-                  }
-                },
-                child: Builder(
-                  builder: (context) {
-                    final appState = ref.watch(appStateProvider);
-                    final l10n = AppLocalizations.of(context);
-                    final isWaitingData =
-                        snapshot.connectionState == ConnectionState.waiting ||
-                        appState.isLoading ||
-                        appState.isDashboardLoading ||
-                        appState.isClientsLoading;
-                    final isLoading =
-                        isWaitingData && (aggregatedClients.isEmpty);
-                    final dashboardError = appState.dashboardError;
+          appBar: LuciAppBar(
+            title: l10n?.navClients ?? 'Clients',
+            actions: [
+              LogoutDialogHelper.buildAppBarAction(context, watchedAppState),
+            ],
+          ),
+          body: Builder(
+            builder: (context) {
+              Future<void> handleRefresh() async {
+                // Trigger a refresh by re-fetching dashboard data for selected router
+                await ref.read(appStateProvider).fetchDashboardData();
+                if (mounted) {
+                  setState(() {
+                    _computeClientsFuture(forRouterId: currentId);
+                  });
+                }
+              }
 
-                    if (isLoading) {
-                      return Column(
+              final isWaitingData =
+                  snapshot.connectionState == ConnectionState.waiting ||
+                  ref.watch(
+                    appStateProvider.select(
+                      (s) =>
+                          s.isLoading ||
+                          s.isDashboardLoading ||
+                          s.isClientsLoading,
+                    ),
+                  );
+              final l10n = AppLocalizations.of(context);
+              final isLoading = isWaitingData && (aggregatedClients.isEmpty);
+              final dashboardError = ref.watch(
+                appStateProvider.select((s) => s.dashboardError),
+              );
+
+              if (isLoading) {
+                return Column(
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 16.0,
+                        vertical: 6.0,
+                      ),
+                      child: SizedBox(
+                        height: 40,
+                        child: TextField(
+                          enabled: false,
+                          autofocus: false,
+                          decoration: InputDecoration(
+                            isDense: true,
+                            contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 12.0,
+                              vertical: 0.0,
+                            ),
+                            hintText:
+                                l10n?.searchClientsPlaceholder ??
+                                'Search by name, IP, MAC, vendor...',
+                            prefixIcon: Icon(
+                              Icons.search,
+                              size: 19,
+                              color: colorScheme.onSurfaceVariant.withValues(
+                                alpha: 0.7,
+                              ),
+                            ),
+                            prefixIconConstraints: const BoxConstraints(
+                              minWidth: 38,
+                              minHeight: 38,
+                            ),
+                            filled: true,
+                            fillColor: colorScheme.surfaceContainerHighest
+                                .withValues(alpha: 0.45),
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(14.0),
+                              borderSide: BorderSide.none,
+                            ),
+                            hintStyle: TextStyle(
+                              fontSize: 13,
+                              color: colorScheme.onSurfaceVariant.withValues(
+                                alpha: 0.6,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.only(
+                        left: 16.0,
+                        right: 16.0,
+                        bottom: 6.0,
+                      ),
+                      child: Row(
                         children: [
-                          Padding(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 16.0,
-                              vertical: 6.0,
-                            ),
-                            child: SizedBox(
-                              height: 40,
-                              child: TextField(
-                                enabled: false,
-                                autofocus: false,
-                                decoration: InputDecoration(
-                                  isDense: true,
-                                  contentPadding: const EdgeInsets.symmetric(
-                                    horizontal: 12.0,
-                                    vertical: 0.0,
-                                  ),
-                                  hintText:
-                                      l10n?.searchClientsPlaceholder ??
-                                      'Search by name, IP, MAC, vendor...',
-                                  prefixIcon: Icon(
-                                    Icons.search,
-                                    size: 19,
-                                    color: colorScheme.onSurfaceVariant
-                                        .withValues(alpha: 0.7),
-                                  ),
-                                  prefixIconConstraints: const BoxConstraints(
-                                    minWidth: 38,
-                                    minHeight: 38,
-                                  ),
-                                  filled: true,
-                                  fillColor: colorScheme.surfaceContainerHighest
-                                      .withValues(alpha: 0.45),
-                                  border: OutlineInputBorder(
-                                    borderRadius: BorderRadius.circular(14.0),
-                                    borderSide: BorderSide.none,
-                                  ),
-                                  hintStyle: TextStyle(
-                                    fontSize: 13,
-                                    color: colorScheme.onSurfaceVariant
-                                        .withValues(alpha: 0.6),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                          Padding(
-                            padding: const EdgeInsets.only(
-                              left: 16.0,
-                              right: 16.0,
-                              bottom: 6.0,
-                            ),
-                            child: Row(
-                              children: [
-                                Expanded(
-                                  child: _buildFilterChip(
-                                    icon: Icons.devices_other,
-                                    label:
-                                        l10n?.filterActiveConnectedOnly ??
-                                        'Active Connected Only',
-                                    isSelected: false,
-                                    onTap: () {},
-                                    colorScheme: colorScheme,
-                                  ),
-                                ),
-                                const SizedBox(width: 8),
-                                Expanded(
-                                  child: _buildFilterChip(
-                                    icon: Icons.settings_input_antenna_rounded,
-                                    label:
-                                        l10n?.filterShowDumbApClients ??
-                                        'Show Dumb AP Clients',
-                                    isSelected: false,
-                                    onTap: () {},
-                                    colorScheme: colorScheme,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                          _buildClientSummaryRow(
-                            [],
-                            colorScheme,
-                            theme.textTheme,
-                            isLoading: true,
-                          ),
-                          const SizedBox(height: 4),
                           Expanded(
-                            child: ListView.separated(
-                              padding: const EdgeInsets.only(bottom: 100),
-                              itemCount: 6,
-                              separatorBuilder: (context, index) =>
-                                  const SizedBox(height: 4),
-                              itemBuilder: (context, index) => Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 16.0,
-                                  vertical: 8.0,
-                                ),
-                                child: Card(
-                                  elevation: 2,
-                                  shape: RoundedRectangleBorder(
-                                    borderRadius: BorderRadius.circular(18.0),
-                                    side: BorderSide(
-                                      color: colorScheme.surfaceContainerHighest
-                                          .withValues(alpha: 0.10),
-                                      width: 1,
-                                    ),
-                                  ),
-                                  child: const Padding(
-                                    padding: EdgeInsets.symmetric(
-                                      horizontal: 4.0,
-                                      vertical: 2.0,
-                                    ),
-                                    child: LuciListItemSkeleton(
-                                      showLeading: true,
-                                      showTrailing: true,
-                                    ),
-                                  ),
-                                ),
-                              ),
+                            child: _buildFilterChip(
+                              icon: Icons.devices_other,
+                              label:
+                                  l10n?.filterActiveConnectedOnly ??
+                                  'Active Connected Only',
+                              isSelected: false,
+                              onTap: () {},
+                              colorScheme: colorScheme,
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: _buildFilterChip(
+                              icon: Icons.settings_input_antenna_rounded,
+                              label:
+                                  l10n?.filterShowDumbApClients ??
+                                  'Show Dumb AP Clients',
+                              isSelected: false,
+                              onTap: () {},
+                              colorScheme: colorScheme,
                             ),
                           ),
                         ],
-                      );
-                    }
-
-                    final hasError =
-                        dashboardError != null || snapshot.hasError;
-                    if (hasError && aggregatedClients.isEmpty) {
-                      return LuciErrorDisplay(
-                        title:
-                            l10n?.clientsFailedToLoad ??
-                            'Failed to Load Clients',
-                        message:
-                            l10n?.clientsFailedToLoadMessage ??
-                            'Could not connect to the router. Please check your network connection and the router\'s IP address.',
-                        actionLabel: l10n?.actionRetry ?? 'Retry',
-                        onAction: () async {
-                          await ref.read(appStateProvider).fetchDashboardData();
-                          if (mounted) {
-                            setState(() {
-                              _computeClientsFuture(forRouterId: currentId);
-                            });
-                          }
-                        },
-                        icon: Icons.wifi_off_rounded,
-                      );
-                    }
-
-                    final clients = aggregatedClients;
-
-                    // Include synthetic client entries for banned/paused MACs that are not in aggregatedClients
-                    final allBannedMacs = <String>{
-                      ...appState.bannedWirelessMacs,
-                      ...appState.pausedInternetMacs,
-                    };
-
-                    final extraBannedClients = <Client>[];
-                    if (allBannedMacs.isNotEmpty) {
-                      final existingMacs = clients
-                          .map((c) => c.normalizedMac)
-                          .toSet();
-                      for (final mac in allBannedMacs) {
-                        final normMac = mac.toUpperCase().replaceAll('-', ':');
-                        if (!existingMacs.contains(normMac)) {
-                          extraBannedClients.add(
-                            Client(
-                              ipAddress: 'N/A',
-                              macAddress: normMac,
-                              hostname: normMac,
-                              isConnected: false,
-                              connectionType: ConnectionType.wireless,
-                            ),
-                          );
-                        }
-                      }
-                    }
-
-                    final guestSsids = <String>{};
-                    final guestIfaces = <String>{};
-                    if (watchedAppState.dashboardData != null) {
-                      final overview = WirelessOverview.fromDashboardData(
-                        watchedAppState.dashboardData,
-                        isReviewerMode: watchedAppState.reviewerModeEnabled,
-                      );
-                      for (final r in overview.radios) {
-                        for (final i in r.interfaces) {
-                          if (i.isGuestInterface(
-                            watchedAppState.customGuestSections,
-                            watchedAppState.excludedGuestSections,
-                          )) {
-                            if (i.ssid.isNotEmpty) {
-                              guestSsids.add(i.ssid);
-                            }
-                            if (i.sectionName.isNotEmpty) {
-                              guestIfaces.add(i.sectionName);
-                            }
-                            if (i.ifName.isNotEmpty) {
-                              guestIfaces.add(i.ifName);
-                            }
-                          }
-                        }
-                      }
-                    }
-
-                    final List<Client> allClientsForView =
-                        extraBannedClients.isEmpty
-                        ? clients
-                        : [...clients, ...extraBannedClients];
-
-                    final query = _searchQuery.trim().toLowerCase();
-                    final hasQuery = query.isNotEmpty;
-                    final hasBannedOrPaused = allBannedMacs.isNotEmpty;
-
-                    final filteredClients = allClientsForView.where((client) {
-                      final isBannedOrPaused =
-                          hasBannedOrPaused &&
-                          allBannedMacs.contains(client.normalizedMac);
-
-                      if (_categoryFilter == ClientCategoryFilter.banned) {
-                        if (!isBannedOrPaused) return false;
-                      } else {
-                        // Exclude banned/paused clients from Total, Wired, Wireless options
-                        if (isBannedOrPaused) return false;
-
-                        if (_showOnlyActiveConnected && !client.isConnected) {
-                          return false;
-                        }
-                        if (!_showDumbApClients && client.isDumbApClient) {
-                          return false;
-                        }
-                        if (_categoryFilter == ClientCategoryFilter.wired) {
-                          if (!clientHasActiveWiredBadge(client)) {
-                            return false;
-                          }
-                        }
-                        if (_categoryFilter == ClientCategoryFilter.wireless &&
-                            client.connectionType != ConnectionType.wireless) {
-                          return false;
-                        }
-                        if (_categoryFilter == ClientCategoryFilter.dumbAp &&
-                            !client.isDumbApClient) {
-                          return false;
-                        }
-                      }
-
-                      if (!hasQuery) return true;
-
-                      return client.displayName.toLowerCase().contains(query) ||
-                          client.ipAddress.contains(query) ||
-                          client.normalizedMac.toLowerCase().contains(query) ||
-                          client.hostname.toLowerCase().contains(query) ||
-                          (client.vendor != null &&
-                              client.vendor!.toLowerCase().contains(query)) ||
-                          (client.dnsName != null &&
-                              client.dnsName!.toLowerCase().contains(query)) ||
-                          (client.ssid != null &&
-                              client.ssid!.toLowerCase().contains(query)) ||
-                          (client.apName != null &&
-                              client.apName!.toLowerCase().contains(query));
-                    }).toList();
-
-                    final clientMacToIndex = <String, int>{
-                      for (int i = 0; i < filteredClients.length; i++)
-                        filteredClients[i].macAddress: i,
-                    };
-
-                    final dumbApCount = clients.where((c) {
-                      final isBannedOrPaused =
-                          hasBannedOrPaused &&
-                          allBannedMacs.contains(c.normalizedMac);
-                      if (isBannedOrPaused) return false;
-                      if (_showOnlyActiveConnected && !c.isConnected) {
-                        return false;
-                      }
-                      return c.isDumbApClient;
-                    }).length;
-
-                    return Column(
-                      children: [
-                        if (!_hasSeenRestrictedTooltip)
-                          Container(
-                            margin: const EdgeInsets.symmetric(
+                      ),
+                    ),
+                    _buildClientSummaryRow(
+                      [],
+                      colorScheme,
+                      theme.textTheme,
+                      isLoading: true,
+                    ),
+                    const SizedBox(height: 4),
+                    Expanded(
+                      child: LuciPullToRefresh(
+                        onRefresh: handleRefresh,
+                        child: ListView.separated(
+                          padding: const EdgeInsets.only(bottom: 100),
+                          itemCount: 6,
+                          separatorBuilder: (context, index) =>
+                              const SizedBox(height: 4),
+                          itemBuilder: (context, index) => Padding(
+                            padding: const EdgeInsets.symmetric(
                               horizontal: 16.0,
-                              vertical: 6.0,
+                              vertical: 8.0,
                             ),
-                            padding: const EdgeInsets.all(12.0),
+                            child: Card(
+                              elevation: 2,
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(18.0),
+                                side: BorderSide(
+                                  color: colorScheme.surfaceContainerHighest
+                                      .withValues(alpha: 0.10),
+                                  width: 1,
+                                ),
+                              ),
+                              child: const Padding(
+                                padding: EdgeInsets.symmetric(
+                                  horizontal: 4.0,
+                                  vertical: 2.0,
+                                ),
+                                child: LuciListItemSkeleton(
+                                  showLeading: true,
+                                  showTrailing: true,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                );
+              }
+
+              final hasError = dashboardError != null || snapshot.hasError;
+              if (hasError && aggregatedClients.isEmpty) {
+                return LuciPullToRefresh(
+                  onRefresh: handleRefresh,
+                  child: LuciScrollableFill(
+                    child: LuciErrorDisplay(
+                      title:
+                          l10n?.clientsFailedToLoad ?? 'Failed to Load Clients',
+                      message:
+                          l10n?.clientsFailedToLoadMessage ??
+                          'Could not connect to the router. Please check your network connection and the router\'s IP address.',
+                      actionLabel: l10n?.actionRetry ?? 'Retry',
+                      onAction: handleRefresh,
+                      icon: Icons.wifi_off_rounded,
+                    ),
+                  ),
+                );
+              }
+
+              final clients = aggregatedClients;
+
+              final bannedWirelessMacs = ref.watch(
+                appStateProvider.select((s) => s.bannedWirelessMacs),
+              );
+              final pausedInternetMacs = ref.watch(
+                appStateProvider.select((s) => s.pausedInternetMacs),
+              );
+
+              // Include synthetic client entries for banned/paused MACs that are not in aggregatedClients
+              final allBannedMacs = <String>{
+                ...bannedWirelessMacs,
+                ...pausedInternetMacs,
+              };
+
+              final extraBannedClients = <Client>[];
+              if (allBannedMacs.isNotEmpty) {
+                final existingMacs = clients
+                    .map((c) => c.normalizedMac)
+                    .toSet();
+                for (final mac in allBannedMacs) {
+                  final normMac = mac.toUpperCase().replaceAll('-', ':');
+                  if (!existingMacs.contains(normMac)) {
+                    extraBannedClients.add(
+                      Client(
+                        ipAddress: 'N/A',
+                        macAddress: normMac,
+                        hostname: normMac,
+                        isConnected: false,
+                        connectionType: ConnectionType.wireless,
+                      ),
+                    );
+                  }
+                }
+              }
+
+              final guestSsids = <String>{};
+              final guestIfaces = <String>{};
+              if (dashboardData != null) {
+                final overview = WirelessOverview.fromDashboardData(
+                  dashboardData,
+                  isReviewerMode: reviewerModeEnabled,
+                );
+                for (final r in overview.radios) {
+                  for (final i in r.interfaces) {
+                    if (i.isGuestInterface(
+                      customGuestSections,
+                      excludedGuestSections,
+                    )) {
+                      if (i.ssid.isNotEmpty) {
+                        guestSsids.add(i.ssid);
+                      }
+                      if (i.sectionName.isNotEmpty) {
+                        guestIfaces.add(i.sectionName);
+                      }
+                      if (i.ifName.isNotEmpty) {
+                        guestIfaces.add(i.ifName);
+                      }
+                    }
+                  }
+                }
+              }
+
+              final filteredView = _getMemoizedFilteredClients(
+                clients: clients,
+                extraBannedClients: extraBannedClients,
+                allBannedMacs: allBannedMacs,
+              );
+              final filteredClients = filteredView.filteredClients;
+              final clientMacToIndex = filteredView.clientMacToIndex;
+              final dumbApCount = filteredView.dumbApCount;
+
+              return Column(
+                children: [
+                  if (!_hasSeenRestrictedTooltip)
+                    Container(
+                      margin: const EdgeInsets.symmetric(
+                        horizontal: 16.0,
+                        vertical: 6.0,
+                      ),
+                      padding: const EdgeInsets.all(12.0),
+                      decoration: BoxDecoration(
+                        color: colorScheme.primaryContainer.withValues(
+                          alpha: 0.7,
+                        ),
+                        borderRadius: BorderRadius.circular(16.0),
+                        border: Border.all(
+                          color: colorScheme.primary.withValues(alpha: 0.3),
+                          width: 1.2,
+                        ),
+                      ),
+                      child: Row(
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.all(8),
                             decoration: BoxDecoration(
-                              color: colorScheme.primaryContainer.withValues(
-                                alpha: 0.7,
+                              color: colorScheme.primary.withValues(
+                                alpha: 0.15,
                               ),
-                              borderRadius: BorderRadius.circular(16.0),
-                              border: Border.all(
-                                color: colorScheme.primary.withValues(
-                                  alpha: 0.3,
-                                ),
-                                width: 1.2,
-                              ),
+                              shape: BoxShape.circle,
                             ),
-                            child: Row(
+                            child: Icon(
+                              Icons.shield_rounded,
+                              color: colorScheme.primary,
+                              size: 20,
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                Container(
-                                  padding: const EdgeInsets.all(8),
-                                  decoration: BoxDecoration(
-                                    color: colorScheme.primary.withValues(
-                                      alpha: 0.15,
-                                    ),
-                                    shape: BoxShape.circle,
-                                  ),
-                                  child: Icon(
-                                    Icons.shield_rounded,
-                                    color: colorScheme.primary,
-                                    size: 20,
+                                Text(
+                                  l10n?.bannedClientsHubTitle ??
+                                      'Banned Clients Hub',
+                                  style: TextStyle(
+                                    fontWeight: FontWeight.bold,
+                                    fontSize: 12.5,
+                                    color: colorScheme.onPrimaryContainer,
                                   ),
                                 ),
-                                const SizedBox(width: 12),
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      Text(
-                                        l10n?.bannedClientsHubTitle ??
-                                            'Banned Clients Hub',
-                                        style: TextStyle(
-                                          fontWeight: FontWeight.bold,
-                                          fontSize: 12.5,
-                                          color: colorScheme.onPrimaryContainer,
-                                        ),
-                                      ),
-                                      const SizedBox(height: 2),
-                                      Text(
-                                        l10n?.bannedClientsHubMessage ??
-                                            'All banned Wi-Fi devices and internet-paused clients are automatically moved to the Banned Clients section. Tap the "Banned" count in the summary bar to view and manage them.',
-                                        style: TextStyle(
-                                          fontSize: 11,
-                                          color: colorScheme.onPrimaryContainer
-                                              .withValues(alpha: 0.85),
-                                        ),
-                                      ),
-                                    ],
+                                const SizedBox(height: 2),
+                                Text(
+                                  l10n?.bannedClientsHubMessage ??
+                                      'All banned Wi-Fi devices and internet-paused clients are automatically moved to the Banned Clients section. Tap the "Banned" count in the summary bar to view and manage them.',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: colorScheme.onPrimaryContainer
+                                        .withValues(alpha: 0.85),
                                   ),
-                                ),
-                                IconButton(
-                                  icon: const Icon(Icons.close, size: 18),
-                                  onPressed: _dismissRestrictedTooltip,
-                                  tooltip: l10n?.dismissHint ?? 'Dismiss hint',
                                 ),
                               ],
                             ),
                           ),
-                        Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 16.0,
-                            vertical: 6.0,
+                          IconButton(
+                            icon: const Icon(Icons.close, size: 18),
+                            onPressed: _dismissRestrictedTooltip,
+                            tooltip: l10n?.dismissHint ?? 'Dismiss hint',
                           ),
-                          child: SizedBox(
-                            height: 40,
-                            child: TextField(
-                              autofocus: false,
-                              controller: _searchController,
-                              style: TextStyle(
-                                fontSize: 13,
-                                color: colorScheme.onSurface,
-                              ),
-                              decoration: InputDecoration(
-                                isDense: true,
-                                contentPadding: const EdgeInsets.symmetric(
-                                  horizontal: 12.0,
-                                  vertical: 0.0,
-                                ),
-                                hintText:
-                                    l10n?.searchClientsPlaceholder ??
-                                    'Search by name, IP, MAC, vendor...',
-                                prefixIcon: Icon(
-                                  Icons.search,
-                                  size: 19,
-                                  color: colorScheme.onSurfaceVariant,
-                                ),
-                                prefixIconConstraints: const BoxConstraints(
-                                  minWidth: 38,
-                                  minHeight: 38,
-                                ),
-                                suffixIcon: _searchQuery.isNotEmpty
-                                    ? IconButton(
-                                        padding: EdgeInsets.zero,
-                                        iconSize: 18,
-                                        icon: const Icon(Icons.clear),
-                                        onPressed: () {
-                                          setState(() {
-                                            _searchController.clear();
-                                          });
-                                        },
-                                        tooltip:
-                                            l10n?.clearSearchTooltip ??
-                                            'Clear search',
-                                      )
-                                    : null,
-                                suffixIconConstraints: const BoxConstraints(
-                                  minWidth: 36,
-                                  minHeight: 36,
-                                ),
-                                filled: true,
-                                fillColor: colorScheme.surfaceContainerHighest
-                                    .withValues(alpha: 0.65),
-                                border: OutlineInputBorder(
-                                  borderRadius: BorderRadius.circular(14.0),
-                                  borderSide: BorderSide.none,
-                                ),
-                                hintStyle: TextStyle(
-                                  fontSize: 13,
-                                  color: colorScheme.onSurfaceVariant
-                                      .withValues(alpha: 0.7),
-                                ),
-                              ),
+                        ],
+                      ),
+                    ),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16.0,
+                      vertical: 6.0,
+                    ),
+                    child: SizedBox(
+                      height: 40,
+                      child: TextField(
+                        autofocus: false,
+                        controller: _searchController,
+                        style: TextStyle(
+                          fontSize: 13,
+                          color: colorScheme.onSurface,
+                        ),
+                        decoration: InputDecoration(
+                          isDense: true,
+                          contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 12.0,
+                            vertical: 0.0,
+                          ),
+                          hintText:
+                              l10n?.searchClientsPlaceholder ??
+                              'Search by name, IP, MAC, vendor...',
+                          prefixIcon: Icon(
+                            Icons.search,
+                            size: 19,
+                            color: colorScheme.onSurfaceVariant,
+                          ),
+                          prefixIconConstraints: const BoxConstraints(
+                            minWidth: 38,
+                            minHeight: 38,
+                          ),
+                          suffixIcon: _searchQuery.isNotEmpty
+                              ? IconButton(
+                                  padding: EdgeInsets.zero,
+                                  iconSize: 18,
+                                  icon: const Icon(Icons.clear),
+                                  onPressed: () {
+                                    setState(() {
+                                      _searchController.clear();
+                                    });
+                                  },
+                                  tooltip:
+                                      l10n?.clearSearchTooltip ??
+                                      'Clear search',
+                                )
+                              : null,
+                          suffixIconConstraints: const BoxConstraints(
+                            minWidth: 36,
+                            minHeight: 36,
+                          ),
+                          filled: true,
+                          fillColor: colorScheme.surfaceContainerHighest
+                              .withValues(alpha: 0.65),
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(14.0),
+                            borderSide: BorderSide.none,
+                          ),
+                          hintStyle: TextStyle(
+                            fontSize: 13,
+                            color: colorScheme.onSurfaceVariant.withValues(
+                              alpha: 0.7,
                             ),
                           ),
                         ),
-                        Padding(
-                          padding: const EdgeInsets.only(
-                            left: 16.0,
-                            right: 16.0,
-                            bottom: 6.0,
-                          ),
-                          child: Row(
-                            children: [
-                              Expanded(
-                                child: _buildFilterChip(
-                                  icon: _showOnlyActiveConnected
-                                      ? Icons.wifi_tethering
-                                      : Icons.devices_other,
-                                  label:
-                                      l10n?.filterActiveConnectedOnly ??
-                                      'Active Connected Only',
-                                  isSelected: _showOnlyActiveConnected,
-                                  onTap: () {
-                                    setState(() {
-                                      _showOnlyActiveConnected =
-                                          !_showOnlyActiveConnected;
-                                    });
-                                  },
-                                  colorScheme: colorScheme,
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: _buildFilterChip(
-                                  icon: Icons.settings_input_antenna_rounded,
-                                  label:
-                                      l10n?.filterShowDumbApClients ??
-                                      'Show Dumb AP Clients',
-                                  isSelected: _showDumbApClients,
-                                  countBadge: dumbApCount,
-                                  onTap: () {
-                                    setState(() {
-                                      _showDumbApClients = !_showDumbApClients;
-                                    });
-                                  },
-                                  colorScheme: colorScheme,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        _buildClientSummaryRow(
-                          clients,
-                          colorScheme,
-                          theme.textTheme,
-                        ),
-                        const SizedBox(height: 4),
+                      ),
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.only(
+                      left: 16.0,
+                      right: 16.0,
+                      bottom: 6.0,
+                    ),
+                    child: Row(
+                      children: [
                         Expanded(
-                          child: filteredClients.isEmpty
-                              ? LuciEmptyState(
-                                  title:
-                                      _categoryFilter ==
-                                          ClientCategoryFilter.banned
-                                      ? (l10n?.noBannedClientsTitle ??
-                                            'No Banned Clients')
-                                      : (_categoryFilter ==
-                                                ClientCategoryFilter.dumbAp
-                                            ? (l10n?.noDumbApClientsTitle ??
-                                                  'No Dumb AP Clients')
-                                            : (_searchQuery.isEmpty
-                                                  ? (l10n?.noActiveClientsFound ??
-                                                        'No Active Clients Found')
-                                                  : (l10n?.noMatchingClients ??
-                                                        'No Matching Clients'))),
-                                  message:
-                                      _categoryFilter ==
-                                          ClientCategoryFilter.banned
-                                      ? (l10n?.noBannedClientsMessage ??
-                                            'No clients are currently banned from Wi-Fi or internet access.')
-                                      : (_categoryFilter ==
-                                                ClientCategoryFilter.dumbAp
-                                            ? (l10n?.noDumbApClientsMessage ??
-                                                  'No clients are currently associated with the secondary Access Point.')
-                                            : (_searchQuery.isEmpty
-                                                  ? (l10n?.noClientsConnectedMessage ??
-                                                        'No clients are currently connected to the router. Pull down to refresh the list.')
-                                                  : (l10n?.noClientsMatchingMessage ??
-                                                        'No clients match your search criteria. Try a different search term.'))),
-                                  icon:
-                                      _categoryFilter ==
-                                          ClientCategoryFilter.banned
-                                      ? Icons.shield_outlined
-                                      : (_categoryFilter ==
-                                                ClientCategoryFilter.dumbAp
-                                            ? Icons
-                                                  .settings_input_antenna_rounded
-                                            : Icons.people_outline),
-                                )
-                              : ListView.separated(
-                                  padding: const EdgeInsets.only(bottom: 100),
-                                  // ignore: deprecated_member_use
-                                  cacheExtent: 500.0,
-                                  keyboardDismissBehavior:
-                                      ScrollViewKeyboardDismissBehavior.onDrag,
-                                  physics:
-                                      const AlwaysScrollableScrollPhysics(),
-                                  // ignore: deprecated_member_use
-                                  findChildIndexCallback: (Key key) {
-                                    if (key is ValueKey<String>) {
-                                      return clientMacToIndex[key.value];
-                                    }
-                                    return null;
-                                  },
-                                  separatorBuilder: (context, idx) =>
-                                      const SizedBox(height: 4),
-                                  itemCount: filteredClients.length,
-                                  itemBuilder: (context, index) {
-                                    final client = filteredClients[index];
-                                    final isExpanded = _expandedClientMacs
-                                        .contains(client.macAddress);
-
-                                    final isIpv6Expanded = _expandedIpv6Macs
-                                        .contains(client.macAddress);
-                                    return RepaintBoundary(
-                                      key: ValueKey<String>(client.macAddress),
-                                      child: Padding(
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 16.0,
-                                          vertical: 8.0,
-                                        ),
-                                        child: _UnifiedClientCard(
-                                          client: client,
-                                          isExpanded: isExpanded,
-                                          isIpv6Expanded: isIpv6Expanded,
-                                          guestSsids: guestSsids,
-                                          guestIfaces: guestIfaces,
-                                          allClients: clients,
-                                          onLeaseRemoved:
-                                              _onClientStaticLeaseRemoved,
-                                          onRefreshNeeded: () {
-                                            setState(() {
-                                              _computeClientsFuture();
-                                            });
-                                          },
-                                          onToggleIpv6: () {
-                                            setState(() {
-                                              if (isIpv6Expanded) {
-                                                _expandedIpv6Macs.remove(
-                                                  client.macAddress,
-                                                );
-                                              } else {
-                                                _expandedIpv6Macs.add(
-                                                  client.macAddress,
-                                                );
-                                              }
-                                            });
-                                          },
-                                          onTap: () {
-                                            setState(() {
-                                              if (isExpanded) {
-                                                _expandedClientMacs.remove(
-                                                  client.macAddress,
-                                                );
-                                              } else {
-                                                _expandedClientMacs.add(
-                                                  client.macAddress,
-                                                );
-                                              }
-                                            });
-                                          },
-                                        ),
-                                      ),
-                                    );
-                                  },
-                                ),
+                          child: _buildFilterChip(
+                            icon: _showOnlyActiveConnected
+                                ? Icons.wifi_tethering
+                                : Icons.devices_other,
+                            label:
+                                l10n?.filterActiveConnectedOnly ??
+                                'Active Connected Only',
+                            isSelected: _showOnlyActiveConnected,
+                            onTap: () {
+                              setState(() {
+                                _showOnlyActiveConnected =
+                                    !_showOnlyActiveConnected;
+                              });
+                            },
+                            colorScheme: colorScheme,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: _buildFilterChip(
+                            icon: Icons.settings_input_antenna_rounded,
+                            label:
+                                l10n?.filterShowDumbApClients ??
+                                'Show Dumb AP Clients',
+                            isSelected: _showDumbApClients,
+                            countBadge: dumbApCount,
+                            onTap: () {
+                              setState(() {
+                                _showDumbApClients = !_showDumbApClients;
+                              });
+                            },
+                            colorScheme: colorScheme,
+                          ),
                         ),
                       ],
-                    );
-                  },
-                ),
-              ),
-            ],
+                    ),
+                  ),
+                  _buildClientSummaryRow(clients, colorScheme, theme.textTheme),
+                  const SizedBox(height: 4),
+                  Expanded(
+                    child: LuciPullToRefresh(
+                      onRefresh: handleRefresh,
+                      child: filteredClients.isEmpty
+                          ? LuciScrollableFill(
+                              child: LuciEmptyState(
+                                title:
+                                    _categoryFilter ==
+                                        ClientCategoryFilter.banned
+                                    ? (l10n?.noBannedClientsTitle ??
+                                          'No Banned Clients')
+                                    : (_categoryFilter ==
+                                              ClientCategoryFilter.dumbAp
+                                          ? (l10n?.noDumbApClientsTitle ??
+                                                'No Dumb AP Clients')
+                                          : (_searchQuery.isEmpty
+                                                ? (l10n?.noActiveClientsFound ??
+                                                      'No Active Clients Found')
+                                                : (l10n?.noMatchingClients ??
+                                                      'No Matching Clients'))),
+                                message:
+                                    _categoryFilter ==
+                                        ClientCategoryFilter.banned
+                                    ? (l10n?.noBannedClientsMessage ??
+                                          'No clients are currently banned from Wi-Fi or internet access.')
+                                    : (_categoryFilter ==
+                                              ClientCategoryFilter.dumbAp
+                                          ? (l10n?.noDumbApClientsMessage ??
+                                                'No clients are currently associated with the secondary Access Point.')
+                                          : (_searchQuery.isEmpty
+                                                ? (l10n?.noClientsConnectedMessage ??
+                                                      'No clients are currently connected to the router. Pull down to refresh the list.')
+                                                : (l10n?.noClientsMatchingMessage ??
+                                                      'No clients match your search criteria. Try a different search term.'))),
+                                icon:
+                                    _categoryFilter ==
+                                        ClientCategoryFilter.banned
+                                    ? Icons.shield_outlined
+                                    : (_categoryFilter ==
+                                              ClientCategoryFilter.dumbAp
+                                          ? Icons.settings_input_antenna_rounded
+                                          : Icons.people_outline),
+                              ),
+                            )
+                          : ListView.separated(
+                              padding: const EdgeInsets.only(bottom: 100),
+                              // ignore: deprecated_member_use
+                              cacheExtent: 500.0,
+                              keyboardDismissBehavior:
+                                  ScrollViewKeyboardDismissBehavior.onDrag,
+                              physics: const AlwaysScrollableScrollPhysics(),
+                              // ignore: deprecated_member_use
+                              findChildIndexCallback: (Key key) {
+                                if (key is ValueKey<String>) {
+                                  return clientMacToIndex[key.value];
+                                }
+                                return null;
+                              },
+                              separatorBuilder: (context, idx) =>
+                                  const SizedBox(height: 4),
+                              itemCount: filteredClients.length,
+                              itemBuilder: (context, index) {
+                                final client = filteredClients[index];
+                                final isExpanded = _expandedClientMacs.contains(
+                                  client.macAddress,
+                                );
+
+                                final isIpv6Expanded = _expandedIpv6Macs
+                                    .contains(client.macAddress);
+                                return RepaintBoundary(
+                                  key: ValueKey<String>(client.macAddress),
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 16.0,
+                                      vertical: 8.0,
+                                    ),
+                                    child: _UnifiedClientCard(
+                                      client: client,
+                                      isExpanded: isExpanded,
+                                      isIpv6Expanded: isIpv6Expanded,
+                                      guestSsids: guestSsids,
+                                      guestIfaces: guestIfaces,
+                                      allClients: clients,
+                                      onLeaseRemoved:
+                                          _onClientStaticLeaseRemoved,
+                                      onRefreshNeeded: () {
+                                        setState(() {
+                                          _computeClientsFuture();
+                                        });
+                                      },
+                                      onToggleIpv6: () {
+                                        setState(() {
+                                          if (isIpv6Expanded) {
+                                            _expandedIpv6Macs.remove(
+                                              client.macAddress,
+                                            );
+                                          } else {
+                                            _expandedIpv6Macs.add(
+                                              client.macAddress,
+                                            );
+                                          }
+                                        });
+                                      },
+                                      onTap: () {
+                                        setState(() {
+                                          if (isExpanded) {
+                                            _expandedClientMacs.remove(
+                                              client.macAddress,
+                                            );
+                                          } else {
+                                            _expandedClientMacs.add(
+                                              client.macAddress,
+                                            );
+                                          }
+                                        });
+                                      },
+                                    ),
+                                  ),
+                                );
+                              },
+                            ),
+                    ),
+                  ),
+                ],
+              );
+            },
           ),
         );
       },
@@ -1104,13 +1083,126 @@ class _ClientsScreenState extends ConsumerState<ClientsScreen>
     );
   }
 
+  ({
+    List<Client> filteredClients,
+    Map<String, int> clientMacToIndex,
+    int dumbApCount,
+  })
+  _getMemoizedFilteredClients({
+    required List<Client> clients,
+    required List<Client> extraBannedClients,
+    required Set<String> allBannedMacs,
+  }) {
+    final bannedSig = Object.hashAllUnordered(allBannedMacs);
+    if (identical(_memoSourceClients, clients) &&
+        _memoSourceLength == clients.length &&
+        _memoSearchQuery == _searchQuery &&
+        _memoCategoryFilter == _categoryFilter &&
+        _memoOnlyActiveConnected == _showOnlyActiveConnected &&
+        _memoShowDumbApClients == _showDumbApClients &&
+        _memoBannedSignature == bannedSig) {
+      return (
+        filteredClients: _memoFilteredClients,
+        clientMacToIndex: _memoClientMacToIndex,
+        dumbApCount: _memoDumbApCount,
+      );
+    }
+
+    final List<Client> allClientsForView = extraBannedClients.isEmpty
+        ? clients
+        : [...clients, ...extraBannedClients];
+    final query = _searchQuery.trim().toLowerCase();
+    final hasQuery = query.isNotEmpty;
+    final hasBannedOrPaused = allBannedMacs.isNotEmpty;
+
+    final filteredClients = allClientsForView.where((client) {
+      final isBannedOrPaused =
+          hasBannedOrPaused && allBannedMacs.contains(client.normalizedMac);
+
+      if (_categoryFilter == ClientCategoryFilter.banned) {
+        if (!isBannedOrPaused) return false;
+      } else {
+        if (isBannedOrPaused) return false;
+        if (_showOnlyActiveConnected && !client.isConnected) {
+          return false;
+        }
+        if (!_showDumbApClients && client.isDumbApClient) {
+          return false;
+        }
+        if (_categoryFilter == ClientCategoryFilter.wired &&
+            !clientHasActiveWiredBadge(client)) {
+          return false;
+        }
+        if (_categoryFilter == ClientCategoryFilter.wireless &&
+            client.connectionType != ConnectionType.wireless) {
+          return false;
+        }
+        if (_categoryFilter == ClientCategoryFilter.dumbAp &&
+            !client.isDumbApClient) {
+          return false;
+        }
+      }
+
+      if (!hasQuery) return true;
+
+      return client.displayName.toLowerCase().contains(query) ||
+          client.ipAddress.contains(query) ||
+          client.normalizedMac.toLowerCase().contains(query) ||
+          client.hostname.toLowerCase().contains(query) ||
+          (client.vendor != null &&
+              client.vendor!.toLowerCase().contains(query)) ||
+          (client.dnsName != null &&
+              client.dnsName!.toLowerCase().contains(query)) ||
+          (client.ssid != null && client.ssid!.toLowerCase().contains(query)) ||
+          (client.apName != null &&
+              client.apName!.toLowerCase().contains(query));
+    }).toList();
+
+    final clientMacToIndex = <String, int>{
+      for (int i = 0; i < filteredClients.length; i++)
+        filteredClients[i].macAddress: i,
+    };
+
+    final dumbApCount = clients.where((c) {
+      final isBannedOrPaused =
+          hasBannedOrPaused && allBannedMacs.contains(c.normalizedMac);
+      if (isBannedOrPaused) return false;
+      if (_showOnlyActiveConnected && !c.isConnected) {
+        return false;
+      }
+      return c.isDumbApClient;
+    }).length;
+
+    _memoSourceClients = clients;
+    _memoSourceLength = clients.length;
+    _memoSearchQuery = _searchQuery;
+    _memoCategoryFilter = _categoryFilter;
+    _memoOnlyActiveConnected = _showOnlyActiveConnected;
+    _memoShowDumbApClients = _showDumbApClients;
+    _memoBannedSignature = bannedSig;
+    _memoFilteredClients = filteredClients;
+    _memoClientMacToIndex = clientMacToIndex;
+    _memoDumbApCount = dumbApCount;
+
+    return (
+      filteredClients: filteredClients,
+      clientMacToIndex: clientMacToIndex,
+      dumbApCount: dumbApCount,
+    );
+  }
+
   Widget _buildClientSummaryRow(
     List<Client> clients,
     ColorScheme colorScheme,
     TextTheme textTheme, {
     bool isLoading = false,
   }) {
-    final appState = ref.watch(appStateProvider);
+    final pausedInternetMacs = ref.watch(
+      appStateProvider.select((s) => s.pausedInternetMacs),
+    );
+    final bannedWirelessMacs = ref.watch(
+      appStateProvider.select((s) => s.bannedWirelessMacs),
+    );
     final l10n = AppLocalizations.of(context);
 
     int totalCount = 0;
@@ -1118,8 +1210,8 @@ class _ClientsScreenState extends ConsumerState<ClientsScreen>
     int wirelessCount = 0;
 
     final allBannedMacs = <String>{
-      ...appState.pausedInternetMacs.map(normalizeMac),
-      ...appState.bannedWirelessMacs.map(normalizeMac),
+      ...pausedInternetMacs.map(normalizeMac),
+      ...bannedWirelessMacs.map(normalizeMac),
     };
 
     for (final c in clients) {
@@ -1235,7 +1327,6 @@ class _ClientsScreenState extends ConsumerState<ClientsScreen>
             if (isNarrow) {
               return SingleChildScrollView(
                 scrollDirection: Axis.horizontal,
-                physics: const BouncingScrollPhysics(),
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [

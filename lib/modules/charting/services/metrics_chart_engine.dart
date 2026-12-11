@@ -4,6 +4,7 @@
 
 import 'dart:math' as math;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:yet_another_luci_app/main.dart';
 
 /// Class encapsulating real-time history series data.
 class RealtimeMetricsData {
@@ -157,5 +158,6 @@ class MetricsChartEngine extends StateNotifier<RealtimeMetricsData> {
 
 final metricsChartEngineProvider =
     StateNotifierProvider<MetricsChartEngine, RealtimeMetricsData>((ref) {
+      ref.watch(appStateProvider.select((s) => s.activeRouterSessionScope));
       return MetricsChartEngine();
     });

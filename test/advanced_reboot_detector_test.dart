@@ -2,7 +2,6 @@
 // Copyright (C) 2025-2026 cogwheel0
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import 'package:flutter/src/widgets/framework.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:yet_another_luci_app/modules/advanced_reboot/models/reboot_capability.dart';
 import 'package:yet_another_luci_app/modules/advanced_reboot/services/advanced_reboot_detector.dart';
@@ -57,7 +56,6 @@ mtd8: 02800000 00020000 "alt_rootfs"
     required String object,
     required String method,
     Map<String, dynamic>? params,
-    BuildContext? context,
   }) async {
     recordedCalls.add('$object.$method(${params ?? ""})');
 
@@ -147,7 +145,6 @@ mtd8: 02800000 00020000 "alt_rootfs"
       object: object,
       method: method,
       params: params,
-      context: context,
     );
   }
 }

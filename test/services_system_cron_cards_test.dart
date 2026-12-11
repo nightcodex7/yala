@@ -321,6 +321,7 @@ class _CronCardsWidget extends StatelessWidget {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  GoogleFonts.config.allowRuntimeFetching = false;
 
   group('Cron Job Cards Visibility & Usability Tests', () {
     const longCommand =
@@ -344,6 +345,7 @@ void main() {
         await tester.pumpWidget(
           _buildCronTestHarness(cronJobs: [testJob1, testJob2]),
         );
+        await tester.runAsync(() => GoogleFonts.pendingFonts());
         await tester.pumpAndSettle();
 
         expect(tester.takeException(), isNull);

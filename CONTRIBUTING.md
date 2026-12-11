@@ -106,6 +106,8 @@ For testing with a real router:
 
 ## Pull Request Process
 
+> **Note:** Pull Requests are currently closed and will be enabled soon. In the meantime, please share bug reports or feature suggestions via [GitHub Issues](https://github.com/nightcodex7/yala/issues). The workflow below will apply once PRs are re-enabled.
+
 ### 1. Create a Feature Branch
 
 ```bash

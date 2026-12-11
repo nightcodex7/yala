@@ -11,41 +11,88 @@ class LogLevelBadge extends StatelessWidget {
 
   const LogLevelBadge({super.key, required this.level});
 
-  Color _badgeColor(BuildContext context) {
+  ({Color foreground, Color background, Color border}) _badgeColors(
+    BuildContext context,
+  ) {
     final theme = Theme.of(context);
+    final tokens = theme.extension<LuciAppearanceTokens>();
+    final isEnhanced = tokens?.isEnhancedPath ?? false;
+
     switch (level) {
       case LogLevel.emergency:
       case LogLevel.alert:
       case LogLevel.critical:
       case LogLevel.error:
-        return theme.colorScheme.error;
+        if (isEnhanced) {
+          return (
+            foreground: tokens!.error.foreground,
+            background: tokens.error.background,
+            border: tokens.error.border,
+          );
+        }
+        final err = theme.colorScheme.error;
+        return (
+          foreground: err,
+          background: err.withValues(alpha: 0.15),
+          border: err.withValues(alpha: 0.5),
+        );
       case LogLevel.warning:
-        return LuciStatusColors.warningColor(context);
+        if (isEnhanced) {
+          return (
+            foreground: tokens!.warning.foreground,
+            background: tokens.warning.background,
+            border: tokens.warning.border,
+          );
+        }
+        return (
+          foreground: LuciStatusColors.warningText(context),
+          background: LuciStatusColors.warningBg(context),
+          border: LuciStatusColors.warningBorder(context),
+        );
       case LogLevel.notice:
       case LogLevel.info:
-        return theme.colorScheme.primary;
+        if (isEnhanced) {
+          return (
+            foreground: tokens!.info.foreground,
+            background: tokens.info.background,
+            border: tokens.info.border,
+          );
+        }
+        final primary = theme.colorScheme.primary;
+        return (
+          foreground: primary,
+          background: primary.withValues(alpha: 0.15),
+          border: primary.withValues(alpha: 0.5),
+        );
       case LogLevel.debug:
       case LogLevel.unknown:
-        return theme.colorScheme.onSurfaceVariant;
+        final fg = theme.colorScheme.onSurfaceVariant;
+        return (
+          foreground: fg,
+          background: theme.colorScheme.surfaceContainerHigh,
+          border: isEnhanced
+              ? tokens!.controlOutline
+              : fg.withValues(alpha: 0.5),
+        );
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final color = _badgeColor(context);
+    final palette = _badgeColors(context);
     final label = level.name.toUpperCase();
 
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
       decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.15),
+        color: palette.background,
         borderRadius: BorderRadius.circular(4),
-        border: Border.all(color: color.withValues(alpha: 0.5), width: 1),
+        border: Border.all(color: palette.border, width: 1),
       ),
       child: Text(
         label,
         style: TextStyle(
-          color: color,
+          color: palette.foreground,
           fontSize: 10,
           fontWeight: FontWeight.bold,
           letterSpacing: 0.5,

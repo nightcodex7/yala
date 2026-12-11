@@ -270,7 +270,6 @@ class FakeLuciApiService implements IApiService {
     bool useHttps, {
     required String serviceName,
     required String action,
-    BuildContext? context,
   }) async {
     executedServiceActions.add('$serviceName:$action');
     return serviceActionSuccess;
@@ -284,7 +283,6 @@ class FakeLuciApiService implements IApiService {
     required String object,
     required String method,
     Map<String, dynamic>? params,
-    BuildContext? context,
   }) async {
     if (object == 'luci' && method == 'getProcessList') {
       if (throwOnProcessList) {

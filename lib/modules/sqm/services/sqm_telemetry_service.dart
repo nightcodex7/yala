@@ -5,6 +5,7 @@ import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 import 'package:yet_another_luci_app/services/api_service.dart';
 import 'package:yet_another_luci_app/services/interfaces/api_service_interface.dart';
+import '../models/sqm_queue.dart';
 import '../models/sqm_telemetry.dart';
 
 /// Service responsible for querying and parsing Linux Traffic Control (`tc`) telemetry.
@@ -337,6 +338,20 @@ class SqmTelemetryService {
     return numVal;
   }
 
+  /// Returns `true` when [telemetry] proves an active Linux Traffic Control
+  /// shaping qdisc managed by SQM (rejecting kernel placeholders/defaults such
+  /// as `noqueue`, `pfifo_fast`, `mq`, and unconfirmed kernel-default `fq_codel 0:`).
+  static bool isActiveSqmQdisc(
+    SqmQueueTelemetry? telemetry, {
+    bool hasStateFile = false,
+  }) {
+    if (telemetry == null) return false;
+    if (hasStateFile && telemetry.isFqCodel && telemetry.root) {
+      return true;
+    }
+    return telemetry.isKernelShapingQdisc;
+  }
+
   /// Executes structured `tc -s qdisc show dev <interface>` RPC via [ApiServiceInterface].
   ///
   /// Strictly rejects malformed or unvalidated interface names before RPC execution.
@@ -349,71 +364,349 @@ class SqmTelemetryService {
     required String interfaceName,
     bool isReviewerMode = false,
   }) async {
+    final result = await _fetchQueueTelemetryDetailedCore(
+      apiService: apiService,
+      ipAddress: ipAddress,
+      sysauth: sysauth,
+      useHttps: useHttps,
+      interfaceName: interfaceName,
+      isReviewerMode: isReviewerMode,
+    );
+    return result.telemetry;
+  }
+
+  /// Probes `tc` telemetry with binary fallback (`/sbin/tc`, `/usr/sbin/tc`),
+  /// IFB ingress companion lookup (`ifb4<iface>`), and structured failure classification.
+  Future<SqmTelemetryFetchResult> fetchQueueTelemetryDetailed({
+    required IApiService apiService,
+    required String ipAddress,
+    required String sysauth,
+    required bool useHttps,
+    required String interfaceName,
+    bool isReviewerMode = false,
+    bool checkIngressIfb = false,
+    int downloadKbps = 0,
+    int uploadKbps = 0,
+  }) async {
+    // Preserve full compatibility with test mocks that subclass SqmTelemetryService
+    // and override only fetchQueueTelemetry().
+    if (runtimeType != SqmTelemetryService) {
+      final legacy = await fetchQueueTelemetry(
+        apiService: apiService,
+        ipAddress: ipAddress,
+        sysauth: sysauth,
+        useHttps: useHttps,
+        interfaceName: interfaceName,
+        isReviewerMode: isReviewerMode,
+      );
+      if (legacy != null) {
+        return SqmTelemetryFetchResult(telemetry: legacy);
+      }
+      return const SqmTelemetryFetchResult(
+        failureReason: SqmTelemetryFailureReason.transientError,
+      );
+    }
+
+    return _fetchQueueTelemetryDetailedCore(
+      apiService: apiService,
+      ipAddress: ipAddress,
+      sysauth: sysauth,
+      useHttps: useHttps,
+      interfaceName: interfaceName,
+      isReviewerMode: isReviewerMode,
+      checkIngressIfb: checkIngressIfb,
+      downloadKbps: downloadKbps,
+      uploadKbps: uploadKbps,
+    );
+  }
+
+  Future<SqmTelemetryFetchResult> _fetchQueueTelemetryDetailedCore({
+    required IApiService apiService,
+    required String ipAddress,
+    required String sysauth,
+    required bool useHttps,
+    required String interfaceName,
+    bool isReviewerMode = false,
+    bool checkIngressIfb = false,
+    int downloadKbps = 0,
+    int uploadKbps = 0,
+  }) async {
     final clean = interfaceName.trim();
     if (clean.isEmpty || !validInterfaceRegex.hasMatch(clean)) {
       if (kDebugMode) {
         debugPrint('Invalid interface name for tc execution: "$interfaceName"');
       }
-      return null;
+      return const SqmTelemetryFetchResult(
+        failureReason: SqmTelemetryFailureReason.interfaceNotFound,
+      );
     }
 
     if (isReviewerMode) {
-      return generateMockTelemetry(clean);
+      return SqmTelemetryFetchResult(telemetry: generateMockTelemetry(clean));
+    }
+
+    final primaryProbe = await _execTcQdiscShow(
+      apiService: apiService,
+      ipAddress: ipAddress,
+      sysauth: sysauth,
+      useHttps: useHttps,
+      deviceName: clean,
+    );
+
+    if (primaryProbe.failure == SqmTelemetryFailureReason.aclDenied ||
+        primaryProbe.failure == SqmTelemetryFailureReason.commandNotFound) {
+      return SqmTelemetryFetchResult(
+        failureReason: primaryProbe.failure,
+        diagnosticMessage: primaryProbe.diagnostic,
+      );
+    }
+
+    final primaryStdout = primaryProbe.stdout ?? '';
+    SqmQueueTelemetry? primaryTelemetry;
+    if (primaryStdout.isNotEmpty ||
+        (primaryProbe.failure == SqmTelemetryFailureReason.none &&
+            primaryProbe.code == 0)) {
+      primaryTelemetry = parseTcOutput(clean, primaryStdout);
+    }
+
+    // Ingress-only queues (download > 0, upload == 0) leave `noqueue` at root on
+    // the physical WAN interface and attach CAKE/HTB to `ifb4<iface>`.
+    final shouldProbeIfb =
+        !isActiveSqmQdisc(primaryTelemetry) &&
+        (checkIngressIfb ||
+            (downloadKbps > 0 && uploadKbps <= 0) ||
+            primaryStdout.toLowerCase().contains('ingress'));
+
+    if (shouldProbeIfb) {
+      final ifbDevice = SqmQueue.ifbDeviceName(clean);
+      final ifbProbe = await _execTcQdiscShow(
+        apiService: apiService,
+        ipAddress: ipAddress,
+        sysauth: sysauth,
+        useHttps: useHttps,
+        deviceName: ifbDevice,
+      );
+      if (ifbProbe.failure == SqmTelemetryFailureReason.none &&
+          (ifbProbe.stdout ?? '').isNotEmpty) {
+        final ifbTelemetry = parseTcOutput(ifbDevice, ifbProbe.stdout!);
+        if (isActiveSqmQdisc(ifbTelemetry)) {
+          return SqmTelemetryFetchResult(
+            telemetry: ifbTelemetry.copyWith(
+              interfaceName: clean,
+              shapingDevice: ifbDevice,
+              isIngressOnlyRedirect: true,
+            ),
+          );
+        }
+      }
+    }
+
+    if (primaryTelemetry != null) {
+      bool verifiedState = false;
+      if (primaryTelemetry.isFqCodel &&
+          primaryTelemetry.root &&
+          primaryTelemetry.handle == '0:') {
+        verifiedState = await hasActiveSqmStateFile(
+          apiService: apiService,
+          ipAddress: ipAddress,
+          sysauth: sysauth,
+          useHttps: useHttps,
+          interfaceName: clean,
+        );
+      }
+      return SqmTelemetryFetchResult(
+        telemetry: primaryTelemetry,
+        verifiedActiveByStateFile: verifiedState,
+      );
+    }
+
+    return SqmTelemetryFetchResult(
+      failureReason: primaryProbe.failure == SqmTelemetryFailureReason.none
+          ? SqmTelemetryFailureReason.transientError
+          : primaryProbe.failure,
+      diagnosticMessage: primaryProbe.diagnostic,
+    );
+  }
+
+  /// Checks `/tmp/run/sqm/<iface>.state` via optional `file.read` RPC to distinguish
+  /// active `fq_codel` SQM scripts from OpenWrt's kernel `default_qdisc = fq_codel`.
+  Future<bool> hasActiveSqmStateFile({
+    required IApiService apiService,
+    required String ipAddress,
+    required String sysauth,
+    required bool useHttps,
+    required String interfaceName,
+  }) async {
+    final clean = interfaceName.trim();
+    if (clean.isEmpty || !validInterfaceRegex.hasMatch(clean)) {
+      return false;
     }
 
     try {
-      final arguments = ['-s', 'qdisc', 'show', 'dev', clean];
-
-      // 1. Primary: file.exec with structured parameters
-      final execRes = await apiService.call(
+      final res = await apiService.call(
         ipAddress,
         sysauth,
         useHttps,
         object: 'file',
-        method: 'exec',
-        params: RealApiService.fileExecParams('tc', arguments),
+        method: 'read',
+        params: {'path': '/tmp/run/sqm/$clean.state'},
       );
-
-      Map<String, dynamic>? data;
-      if (execRes is List && execRes.length > 1 && execRes[0] == 0) {
-        data = execRes[1] as Map<String, dynamic>?;
-      } else if (execRes is Map<String, dynamic>) {
-        data = execRes;
+      String? content;
+      if (res is List && res.length > 1 && res[0] == 0 && res[1] is Map) {
+        content = (res[1] as Map)['data']?.toString();
+      } else if (res is Map && res['data'] != null) {
+        content = res['data'].toString();
       }
+      if (content == null || content.isEmpty) return false;
 
-      // 2. Secondary fallback: try args key or /sbin/tc
-      if (data == null || data['stdout'] == null) {
-        final fallbackRes = await apiService.call(
-          ipAddress,
-          sysauth,
-          useHttps,
-          object: 'file',
-          method: 'exec',
-          params: RealApiService.fileExecArgs('tc', arguments),
-        );
-        if (fallbackRes is List &&
-            fallbackRes.length > 1 &&
-            fallbackRes[0] == 0) {
-          data = fallbackRes[1] as Map<String, dynamic>?;
-        } else if (fallbackRes is Map<String, dynamic>) {
-          data = fallbackRes;
+      final dlMatch = RegExp(
+        r'''DOWNLINK\s*=\s*["']?(\d+)["']?''',
+      ).firstMatch(content);
+      final ulMatch = RegExp(
+        r'''UPLINK\s*=\s*["']?(\d+)["']?''',
+      ).firstMatch(content);
+      final dl = int.tryParse(dlMatch?.group(1) ?? '0') ?? 0;
+      final ul = int.tryParse(ulMatch?.group(1) ?? '0') ?? 0;
+      return dl > 0 || ul > 0;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<
+    ({
+      int? code,
+      String? stdout,
+      SqmTelemetryFailureReason failure,
+      String? diagnostic,
+    })
+  >
+  _execTcQdiscShow({
+    required IApiService apiService,
+    required String ipAddress,
+    required String sysauth,
+    required bool useHttps,
+    required String deviceName,
+  }) async {
+    const candidates = ['tc', '/sbin/tc', '/usr/sbin/tc'];
+    final arguments = ['-s', 'qdisc', 'show', 'dev', deviceName];
+    SqmTelemetryFailureReason lastFailure =
+        SqmTelemetryFailureReason.transientError;
+    String? lastDiagnostic;
+
+    for (final cmd in candidates) {
+      for (final useLegacyArgs in [false, true]) {
+        try {
+          final res = await apiService.call(
+            ipAddress,
+            sysauth,
+            useHttps,
+            object: 'file',
+            method: 'exec',
+            params: useLegacyArgs
+                ? RealApiService.fileExecArgs(cmd, arguments)
+                : RealApiService.fileExecParams(cmd, arguments),
+          );
+
+          if (_isAclDeniedResponse(res)) {
+            return (
+              code: null,
+              stdout: null,
+              failure: SqmTelemetryFailureReason.aclDenied,
+              diagnostic: 'Permission denied executing $cmd via RPCD.',
+            );
+          }
+
+          Map<String, dynamic>? data;
+          if (res is List && res.length > 1 && res[0] == 0 && res[1] is Map) {
+            data = Map<String, dynamic>.from(res[1] as Map);
+          } else if (res is Map<String, dynamic>) {
+            data = res;
+          } else if (res is Map) {
+            data = Map<String, dynamic>.from(res);
+          }
+
+          if (data == null || data['stdout'] == null && data['code'] == null) {
+            continue;
+          }
+
+          final code = data['code'] is int
+              ? data['code'] as int
+              : int.tryParse('${data['code']}');
+          final stdout = data['stdout']?.toString() ?? '';
+          final stderr = data['stderr']?.toString() ?? '';
+          final stderrLower = stderr.toLowerCase();
+
+          if (code == 127 ||
+              stderrLower.contains('not found') ||
+              stderrLower.contains('no such file') ||
+              stderrLower.contains('enoent')) {
+            lastFailure = SqmTelemetryFailureReason.commandNotFound;
+            lastDiagnostic = stderr.isNotEmpty ? stderr : '$cmd not found';
+            break; // Try next tc binary path
+          }
+
+          if (stderrLower.contains('cannot find device')) {
+            return (
+              code: code,
+              stdout: stdout,
+              failure: SqmTelemetryFailureReason.interfaceNotFound,
+              diagnostic: stderr.trim(),
+            );
+          }
+
+          if (code == 0 || stdout.isNotEmpty) {
+            return (
+              code: code ?? 0,
+              stdout: stdout,
+              failure: SqmTelemetryFailureReason.none,
+              diagnostic: null,
+            );
+          }
+
+          lastFailure = SqmTelemetryFailureReason.transientError;
+          lastDiagnostic = stderr.isNotEmpty ? stderr : 'Exit code $code';
+        } catch (e) {
+          final msg = e.toString().toLowerCase();
+          if (msg.contains('access denied') ||
+              msg.contains('permission') ||
+              msg.contains('not allowed')) {
+            return (
+              code: null,
+              stdout: null,
+              failure: SqmTelemetryFailureReason.aclDenied,
+              diagnostic: e.toString(),
+            );
+          }
+          if (kDebugMode) {
+            debugPrint('tc exec ($cmd) failed for $deviceName: $e');
+          }
+          lastFailure = SqmTelemetryFailureReason.transientError;
+          lastDiagnostic = e.toString();
+          break;
         }
-      }
-
-      if (data != null) {
-        final code = data['code'];
-        final stdout = data['stdout']?.toString() ?? '';
-        if (code == 0 || stdout.isNotEmpty) {
-          return parseTcOutput(clean, stdout);
-        }
-      }
-    } catch (e) {
-      if (kDebugMode) {
-        debugPrint('tc exec failed for $clean: $e');
       }
     }
 
-    return null;
+    return (
+      code: null,
+      stdout: null,
+      failure: lastFailure,
+      diagnostic: lastDiagnostic,
+    );
+  }
+
+  static bool _isAclDeniedResponse(dynamic res) {
+    if (res is List && res.isNotEmpty && res[0] == 6) {
+      return true;
+    }
+    if (res is Map) {
+      final err = res['error']?.toString().toLowerCase() ?? '';
+      if (err.contains('access denied') || err.contains('permission')) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /// Generates deterministic, realistic mock SQM telemetry for Reviewer Mode.

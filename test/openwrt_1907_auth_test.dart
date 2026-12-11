@@ -187,7 +187,7 @@ void main() {
     );
 
     test(
-      'OpenWrt 19.07 HTTP->HTTPS redirect replays full auth sequence on HTTPS without sending HTTP form login',
+      'OpenWrt 19.07 HTTP->HTTPS redirect stops cleanly with httpsRequired without auto-upgrading or sending HTTP form login',
       () async {
         final requests = <_CapturedRequest>[];
         final api = _createTestApiService(requests, (options) {
@@ -217,18 +217,39 @@ void main() {
           return _textBody('Not Found', statusCode: 404);
         });
 
-        final auth = await api.authenticate('192.168.1.1', 'root', 'pw', false);
-        expect(auth.isSuccess, isTrue);
-        expect(auth.actualUseHttps, isTrue);
-        expect(auth.token, equals('sid_1907_https_0000000000000002'));
+        final httpAuth = await api.authenticate(
+          '192.168.1.1',
+          'root',
+          'pw',
+          false,
+        );
+        expect(httpAuth.status, equals(AuthStatus.unreachable));
+        expect(httpAuth.failureCause, equals(AuthFailureCause.httpsRequired));
+        expect(httpAuth.errorHint, equals(AuthErrorHint.httpsRedirectRequired));
+        expect(
+          httpAuth.sanitizedTechnicalDetail,
+          equals('HTTPS_REQUIRED_REDIRECT'),
+        );
 
-        // Should stop HTTP pass immediately on /ubus 302->https:// redirect (no plaintext Step 2 CGI POST!)
+        // Should stop HTTP pass immediately on /ubus 302->https:// redirect without plaintext Step 2 CGI POST or silent HTTPS auto-upgrade
         expect(
           requests.where(
             (r) => r.scheme == 'http' && r.path.contains('/cgi-bin/luci'),
           ),
           isEmpty,
         );
+        expect(requests.where((r) => r.scheme == 'https'), isEmpty);
+
+        // Explicit HTTPS selection succeeds normally
+        final httpsAuth = await api.authenticate(
+          '192.168.1.1',
+          'root',
+          'pw',
+          true,
+        );
+        expect(httpsAuth.isSuccess, isTrue);
+        expect(httpsAuth.actualUseHttps, isTrue);
+        expect(httpsAuth.token, equals('sid_1907_https_0000000000000002'));
         expect(
           requests.where((r) => r.scheme == 'https').map((r) => r.path),
           equals(['/ubus', '/cgi-bin/luci/admin/ubus']),
@@ -351,7 +372,7 @@ void main() {
     );
 
     test(
-      'HTTP port closed (ECONNREFUSED) triggers fast Step 4 HTTPS fallback replay',
+      'HTTP port closed (ECONNREFUSED) reports connectionRefused without auto-upgrading to HTTPS',
       () async {
         final requests = <_CapturedRequest>[];
         final api = _createTestApiService(requests, (options) {
@@ -381,10 +402,28 @@ void main() {
           return _textBody('Not Found', statusCode: 404);
         });
 
-        final auth = await api.authenticate('192.168.1.1', 'root', 'pw', false);
-        expect(auth.isSuccess, isTrue);
-        expect(auth.actualUseHttps, isTrue);
-        expect(auth.token, equals('sid_https_only_0000000000000001'));
+        final httpAuth = await api.authenticate(
+          '192.168.1.1',
+          'root',
+          'pw',
+          false,
+        );
+        expect(httpAuth.status, equals(AuthStatus.unreachable));
+        expect(httpAuth.failureCause, equals(AuthFailureCause.hostUnreachable));
+        expect(httpAuth.errorHint, equals(AuthErrorHint.connectionRefused));
+        expect(httpAuth.sanitizedTechnicalDetail, equals('ECONNREFUSED'));
+        expect(requests.where((r) => r.scheme == 'https'), isEmpty);
+
+        // Explicit HTTPS connection still works
+        final httpsAuth = await api.authenticate(
+          '192.168.1.1',
+          'root',
+          'pw',
+          true,
+        );
+        expect(httpsAuth.isSuccess, isTrue);
+        expect(httpsAuth.actualUseHttps, isTrue);
+        expect(httpsAuth.token, equals('sid_https_only_0000000000000001'));
       },
     );
 

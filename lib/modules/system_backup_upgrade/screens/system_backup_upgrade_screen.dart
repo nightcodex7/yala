@@ -15,6 +15,7 @@ import '../../../state/app_state.dart';
 import '../../../design/luci_design_system.dart';
 import '../../../utils/os_platform_integration.dart';
 import '../../../widgets/luci_app_bar.dart';
+import 'package:yet_another_luci_app/widgets/biometric_gate_helper.dart';
 import 'package:yet_another_luci_app/widgets/luci_toast.dart';
 import '../../../utils/logger.dart';
 import '../../../widgets/luci_contextual_hint_banner.dart';
@@ -22,6 +23,7 @@ import '../../../widgets/luci_collapsible_card.dart';
 import 'package:yet_another_luci_app/l10n/app_localizations.dart';
 import '../widgets/preserved_backup_files_sheet.dart';
 import 'package:dio/dio.dart';
+import '../../../utils/http_client_manager.dart';
 import '../../../utils/sha256.dart';
 import '../models/router_upgrade_scan.dart';
 import '../models/upgrade_models.dart';
@@ -31,7 +33,12 @@ import '../services/upgrade_readiness_assessor.dart';
 import '../services/preservation_impact_analyzer.dart';
 
 class SystemBackupUpgradeScreen extends ConsumerStatefulWidget {
-  const SystemBackupUpgradeScreen({super.key});
+  final FirmwareUpgradeAvailability? initialUpgradeAvailabilityForTesting;
+
+  const SystemBackupUpgradeScreen({
+    super.key,
+    @visibleForTesting this.initialUpgradeAvailabilityForTesting,
+  });
 
   @override
   ConsumerState<SystemBackupUpgradeScreen> createState() =>
@@ -109,6 +116,7 @@ class _SystemBackupUpgradeScreenState
   @override
   void initState() {
     super.initState();
+    _upgradeAvailability = widget.initialUpgradeAvailabilityForTesting;
     _tabController = TabController(length: 3, vsync: this);
     _loadRouterSysInfo();
     _loadMtdBlocks();
@@ -798,9 +806,10 @@ class _SystemBackupUpgradeScreenState
     for (final urlStr in candidateUrls) {
       // 1. Try POST with application/x-www-form-urlencoded and explicit Content-Length (Native LuCI cgi-backup protocol)
       try {
-        final client = HttpClient();
-        client.badCertificateCallback = (cert, host, port) => true;
-        client.connectionTimeout = const Duration(seconds: 5);
+        final client = await HttpClientManager().createPinnedHttpClient(
+          ip,
+          connectionTimeout: const Duration(seconds: 5),
+        );
         try {
           final request = await client.postUrl(Uri.parse(urlStr));
           request.headers.contentType = ContentType(
@@ -844,9 +853,10 @@ class _SystemBackupUpgradeScreenState
 
       // 2. Try GET request fallback for older LuCI versions
       try {
-        final client = HttpClient();
-        client.badCertificateCallback = (cert, host, port) => true;
-        client.connectionTimeout = const Duration(seconds: 4);
+        final client = await HttpClientManager().createPinnedHttpClient(
+          ip,
+          connectionTimeout: const Duration(seconds: 4),
+        );
         try {
           final request = await client.getUrl(Uri.parse(urlStr));
           request.headers.add(
@@ -1441,6 +1451,19 @@ class _SystemBackupUpgradeScreenState
 
     if (confirm != true) return;
 
+    final appState = ref.read(appStateProvider);
+    if (appState.biometricPreferences.requireForFactoryReset) {
+      if (!mounted) return;
+      final gate = await BiometricGateHelper.verify(
+        context,
+        appState: appState,
+        localizedReason:
+            l10n?.biometricPromptReasonFactoryReset ??
+            'Authenticate to perform a router factory reset',
+      );
+      if (!mounted || !gate.isVerified) return;
+    }
+
     setState(() {
       _isProcessing = true;
       _uploadProgress = null;
@@ -1449,7 +1472,6 @@ class _SystemBackupUpgradeScreenState
           'The system is erasing the configuration partition now and will reboot itself when finished.';
     });
 
-    final appState = ref.read(appStateProvider);
     final success = await appState.executeRouterCommand('firstboot', [
       '-r',
       '-y',
@@ -1556,9 +1578,10 @@ class _SystemBackupUpgradeScreenState
 
             for (final urlStr in candidateUrls) {
               try {
-                final client = HttpClient();
-                client.badCertificateCallback = (cert, host, port) => true;
-                client.connectionTimeout = const Duration(seconds: 5);
+                final client = await HttpClientManager().createPinnedHttpClient(
+                  ip,
+                  connectionTimeout: const Duration(seconds: 5),
+                );
                 try {
                   final request = await client.postUrl(Uri.parse(urlStr));
                   request.headers.contentType = ContentType(
@@ -2159,8 +2182,23 @@ class _SystemBackupUpgradeScreenState
         ),
       );
 
-      // Clean up uploaded firmware file from router /tmp on cancel
-      if (proceed != true) {
+      // Verify biometrics/passcode before executing sysupgrade flash when protected
+      bool firmwareAuthorized = proceed == true;
+      if (firmwareAuthorized &&
+          appState.biometricPreferences.requireForFirmwareUpgrade) {
+        if (!mounted) return;
+        final gate = await BiometricGateHelper.verify(
+          context,
+          appState: appState,
+          localizedReason:
+              l10n?.biometricPromptReasonFirmwareUpgrade ??
+              'Authenticate to flash or upgrade router firmware',
+        );
+        firmwareAuthorized = mounted && gate.isVerified;
+      }
+
+      // Clean up uploaded firmware file from router /tmp on cancel or denied auth
+      if (!firmwareAuthorized) {
         final router = appState.selectedRouter;
         final sysauth = appState.sysauth;
         final api = appState.apiService;
@@ -2506,6 +2544,18 @@ class _SystemBackupUpgradeScreenState
     );
 
     if (confirmed != true) return;
+
+    if (appState.biometricPreferences.requireForFirmwareUpgrade) {
+      if (!mounted) return;
+      final gate = await BiometricGateHelper.verify(
+        context,
+        appState: appState,
+        localizedReason:
+            l10n?.biometricPromptReasonFirmwareUpgrade ??
+            'Authenticate to flash or upgrade router firmware',
+      );
+      if (!mounted || !gate.isVerified) return;
+    }
 
     if (_flashStarted) {
       Logger.warning(
@@ -2905,10 +2955,12 @@ class _SystemBackupUpgradeScreenState
 
       for (final target in candidates) {
         if (isOnline) break;
+        HttpClient? client;
         try {
-          final client = HttpClient()
-            ..connectionTimeout = const Duration(seconds: 2)
-            ..badCertificateCallback = ((cert, host, port) => true);
+          client = await HttpClientManager().createPinnedHttpClient(
+            target.host,
+            connectionTimeout: const Duration(seconds: 2),
+          );
           final uri = Uri.parse('${target.scheme}://${target.host}/ubus');
           final request = await client.postUrl(uri);
           request.headers.contentType = ContentType.json;
@@ -2929,7 +2981,10 @@ class _SystemBackupUpgradeScreenState
             t.cancel();
             break;
           }
-        } catch (_) {}
+        } catch (_) {
+        } finally {
+          client?.close(force: true);
+        }
       }
     });
 

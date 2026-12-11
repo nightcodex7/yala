@@ -46,11 +46,31 @@ class _SqmStatusCardState extends ConsumerState<SqmStatusCard> {
   Future<void> _toggleService(bool enable) async {
     if (_isToggling) return;
 
+    final l10n = AppLocalizations.of(context);
     final overview = _effectiveOverview;
-    if (enable && overview.hasAnyFlowOffloading) {
-      final proceed = await showFlowOffloadingWarningDialog(context, ref: ref);
-      if (proceed != true || !mounted) {
+
+    if (enable) {
+      final hasConfiguredEnabledQueue = overview.queues.any(
+        (q) => q.enabled && q.isConfigured,
+      );
+      if (!hasConfiguredEnabledQueue) {
+        context.showToastWarning(
+          'Enable at least one queue with Download or Upload > 0 Mbps first.',
+          subtitle:
+              'OpenWrt sqm-scripts requires non-zero bandwidth before starting kernel shaping.',
+          actionKey: 'sqm_service_requires_bandwidth',
+        );
         return;
+      }
+
+      if (overview.hasAnyFlowOffloading) {
+        final proceed = await showFlowOffloadingWarningDialog(
+          context,
+          ref: ref,
+        );
+        if (proceed != true || !mounted) {
+          return;
+        }
       }
     }
 
@@ -58,7 +78,6 @@ class _SqmStatusCardState extends ConsumerState<SqmStatusCard> {
 
     setState(() => _isToggling = true);
 
-    final l10n = AppLocalizations.of(context);
     const actionKey = 'sqm_service_toggle';
 
     if (mounted) {
@@ -167,11 +186,15 @@ class _SqmStatusCardState extends ConsumerState<SqmStatusCard> {
         l10n?.modSqmOperatingStateConflict ?? 'Offloading Conflict',
         Icons.warning_amber_rounded,
       ),
-      SqmOperatingState.telemetryUnavailable ||
-      SqmOperatingState.tcCommandUnavailable => (
+      SqmOperatingState.telemetryUnavailable => (
         theme.colorScheme.tertiary,
         l10n?.modSqmOperatingStateTelemetryUnavailable ?? 'Telemetry N/A',
         Icons.info_outline_rounded,
+      ),
+      SqmOperatingState.tcCommandUnavailable => (
+        LuciStatusColors.warning,
+        'tc Unavailable',
+        Icons.terminal_rounded,
       ),
       SqmOperatingState.inactive || SqmOperatingState.notInstalled => (
         LuciStatusColors.inactive,
@@ -212,8 +235,33 @@ class _SqmStatusCardState extends ConsumerState<SqmStatusCard> {
     final overview = _effectiveOverview;
     final isRunning = overview.isServiceRunning;
     final isEnabled = overview.isServiceEnabled;
-    final isLive = widget.sqmState?.isTelemetryPolling ?? false;
+    final isPollingSession = widget.sqmState?.isTelemetryPolling ?? false;
     final opState = widget.sqmState?.operatingState;
+    // Never show the green Live (3s) pill alongside Stopped, Disabled, Inactive,
+    // Offloading Conflict, or Telemetry/tc unavailable states.
+    final showLiveBadge =
+        isPollingSession && isRunning && opState == SqmOperatingState.active;
+
+    String? inactiveReason;
+    if (!isRunning) {
+      if (opState == SqmOperatingState.tcCommandUnavailable) {
+        inactiveReason =
+            'Unable to verify kernel qdiscs (tc binary missing or blocked by RPCD permissions).';
+      } else if (overview.hasAnyFlowOffloading) {
+        inactiveReason =
+            'Firewall flow offloading is active and bypasses SQM tc shaping.';
+      } else if (overview.queues.isEmpty) {
+        inactiveReason =
+            'Add and configure a queue below with Download/Upload speeds to activate SQM.';
+      } else if (overview.queues.every((q) => !q.enabled)) {
+        inactiveReason = 'All configured queues are currently disabled.';
+      } else if (overview.queues
+          .where((q) => q.enabled)
+          .every((q) => !q.isConfigured)) {
+        inactiveReason =
+            'Enabled queues have 0 Mbps speeds — set Download or Upload above 0 Mbps to activate kernel shaping.';
+      }
+    }
 
     final statusColor = isRunning
         ? LuciStatusColors.connected
@@ -262,7 +310,7 @@ class _SqmStatusCardState extends ConsumerState<SqmStatusCard> {
                             ),
                           ),
                           const SizedBox(width: 8),
-                          if (isLive) ...[
+                          if (showLiveBadge) ...[
                             Container(
                               padding: const EdgeInsets.symmetric(
                                 horizontal: 6,
@@ -333,6 +381,42 @@ class _SqmStatusCardState extends ConsumerState<SqmStatusCard> {
                   ),
               ],
             ),
+            if (inactiveReason != null) ...[
+              const SizedBox(height: 10),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 8,
+                ),
+                decoration: BoxDecoration(
+                  color: LuciStatusColors.warning.withValues(alpha: 0.1),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(
+                    color: LuciStatusColors.warning.withValues(alpha: 0.28),
+                  ),
+                ),
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.info_outline_rounded,
+                      size: 16,
+                      color: LuciStatusColors.warningColor(context),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        inactiveReason,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant,
+                          fontSize: 11.5,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
             const SizedBox(height: 12),
             const Divider(height: 1),
             const SizedBox(height: 8),

@@ -8,6 +8,7 @@ import '../../../models/router.dart';
 import '../../../services/interfaces/api_service_interface.dart';
 import '../../../services/interfaces/ssh_service_interface.dart';
 import '../../../services/operation_queue.dart';
+import '../../../utils/http_client_manager.dart';
 import '../../../utils/logger.dart';
 import '../adapters/acpi_poweroff_adapter.dart';
 import '../adapters/boot_adapter_registry.dart';
@@ -17,6 +18,8 @@ import '../profiles/device_profile_registry.dart';
 import 'advanced_reboot_detector.dart';
 
 typedef ProgressCallback = void Function(RebootExecutionProgress progress);
+typedef PostBootSessionProvider =
+    Future<({String? sysauth, bool isCurrentScope})> Function(String routerId);
 
 /// Coordinates safe, serialized execution and post-operation verification of reboot actions.
 class AdvancedRebootCoordinator {
@@ -31,6 +34,9 @@ class AdvancedRebootCoordinator {
   final Duration Function(int attempt)? pollDelayProvider;
   final Future<bool> Function(String ipAddress, bool useHttps)? onlineProber;
   final int maxPollAttempts;
+  final SshConnectionProvider? sshConnectionProvider;
+  final PostBootSessionProvider? postBootSessionProvider;
+  final void Function(String routerId)? onPostBootInvalidate;
 
   bool _isCancelled = false;
 
@@ -46,6 +52,9 @@ class AdvancedRebootCoordinator {
     this.pollDelayProvider,
     this.onlineProber,
     this.maxPollAttempts = 30,
+    this.sshConnectionProvider,
+    this.postBootSessionProvider,
+    this.onPostBootInvalidate,
   }) : operationQueue = operationQueue ?? RouterScopedOperationQueue.instance,
        registry = registry ?? DeviceProfileRegistry.instance,
        adapterRegistry = adapterRegistry ?? BootAdapterRegistry.instance,
@@ -56,6 +65,7 @@ class AdvancedRebootCoordinator {
              sshService: sshService,
              registry: registry,
              adapterRegistry: adapterRegistry,
+             sshConnectionProvider: sshConnectionProvider,
            );
 
   /// Requests cancellation if the operation has not yet dispatched commands to the router.
@@ -75,7 +85,16 @@ class AdvancedRebootCoordinator {
     String? sshPassword,
     int sshPort = 22,
     ProgressCallback? onProgress,
+    SshConnectionProvider? sshConnectionProviderOverride,
+    PostBootSessionProvider? postBootSessionProviderOverride,
+    void Function(String routerId)? onPostBootInvalidateOverride,
   }) async {
+    final effectiveSshProvider =
+        sshConnectionProviderOverride ?? sshConnectionProvider;
+    final effectivePostBootProvider =
+        postBootSessionProviderOverride ?? postBootSessionProvider;
+    final effectivePostBootInvalidate =
+        onPostBootInvalidateOverride ?? onPostBootInvalidate;
     final wasPreCancelled = _isCancelled;
     _isCancelled = false;
     final routerId = router.id;
@@ -181,6 +200,7 @@ class AdvancedRebootCoordinator {
             sshUsername: sshUsername,
             sshPassword: sshPassword,
             sshPort: sshPort,
+            sshConnectionProvider: effectiveSshProvider,
           );
 
           if (!dispatchSuccess) {
@@ -292,14 +312,35 @@ class AdvancedRebootCoordinator {
           }
 
           if (operation == RebootOperationType.alternatePartitionBoot) {
+            // Discard pre-boot discovery and refresh post-boot session before verification.
+            effectivePostBootInvalidate?.call(routerId);
+            String? verificationSysauth = sysauth;
+            if (effectivePostBootProvider != null) {
+              final postBootSession = await effectivePostBootProvider(routerId);
+              if (!postBootSession.isCurrentScope ||
+                  postBootSession.sysauth == null ||
+                  postBootSession.sysauth!.isEmpty) {
+                progress = progress.copyWith(
+                  state: RebootExecutionState.outcomeUnknown,
+                  message:
+                      'Router rebooted, but active partition could not be verified (no valid post-boot session for this router).',
+                  failureReason: 'Post-boot RPC session unavailable or stale',
+                );
+                updateProgress(progress);
+                return progress;
+              }
+              verificationSysauth = postBootSession.sysauth;
+            }
+
             final verified = await _verifyAlternatePartitionBoot(
               router: router,
-              sysauth: sysauth,
+              sysauth: verificationSysauth!,
               capabilities: capabilities,
               expectedSlot: targetSlot!,
               sshUsername: sshUsername,
               sshPassword: sshPassword,
               sshPort: sshPort,
+              sshConnectionProvider: effectiveSshProvider,
             );
 
             if (verified.isVerified) {
@@ -357,9 +398,19 @@ class AdvancedRebootCoordinator {
     String? sshUsername,
     String? sshPassword,
     int sshPort = 22,
+    SshConnectionProvider? sshConnectionProvider,
   }) async {
     final ipAddress = router.ipAddress;
     final useHttps = router.useHttps;
+    final runOperationSsh = AdvancedRebootDetector.createLazySshRunner(
+      sshService: sshService,
+      routerId: router.id,
+      ipAddress: ipAddress,
+      connectionProvider: sshConnectionProvider,
+      legacyUsername: sshUsername,
+      legacyPassword: sshPassword,
+      legacyPort: sshPort,
+    );
 
     switch (operation) {
       case RebootOperationType.standardReboot:
@@ -401,9 +452,7 @@ class AdvancedRebootCoordinator {
             useHttps: useHttps,
             command: cmd[0],
             args: cmd.sublist(1),
-            sshUsername: sshUsername,
-            sshPassword: sshPassword,
-            sshPort: sshPort,
+            runOperationSsh: runOperationSsh,
           );
           if (!execSuccess) {
             Logger.error(
@@ -432,9 +481,7 @@ class AdvancedRebootCoordinator {
             useHttps: useHttps,
             command: cmd[0],
             args: cmd.sublist(1),
-            sshUsername: sshUsername,
-            sshPassword: sshPassword,
-            sshPort: sshPort,
+            runOperationSsh: runOperationSsh,
           );
           if (!execSuccess) return false;
         }
@@ -449,9 +496,7 @@ class AdvancedRebootCoordinator {
     required bool useHttps,
     required String command,
     required List<String> args,
-    String? sshUsername,
-    String? sshPassword,
-    int sshPort = 22,
+    required Future<SshCommandResult?> Function(String command) runOperationSsh,
   }) async {
     // 1. Try LuCI RPC file.exec
     try {
@@ -472,19 +517,11 @@ class AdvancedRebootCoordinator {
     } catch (_) {}
 
     // 2. Fallback to SSH if available
-    if (sshService != null && sshUsername != null && sshPassword != null) {
-      try {
-        final fullCmd = ([command, ...args]).join(' ');
-        final sshRes = await sshService!.executeCommand(
-          host: ipAddress,
-          username: sshUsername,
-          password: sshPassword,
-          port: sshPort,
-          command: fullCmd,
-        );
-        return sshRes.success;
-      } catch (_) {}
-    }
+    try {
+      final fullCmd = ([command, ...args]).join(' ');
+      final sshRes = await runOperationSsh(fullCmd);
+      return sshRes != null && sshRes.success;
+    } catch (_) {}
 
     return false;
   }
@@ -529,10 +566,12 @@ class AdvancedRebootCoordinator {
     if (onlineProber != null) {
       return await onlineProber!(ipAddress, useHttps);
     }
+    HttpClient? client;
     try {
-      final client = HttpClient()
-        ..connectionTimeout = const Duration(seconds: 4)
-        ..badCertificateCallback = ((cert, host, port) => true);
+      client = await HttpClientManager().createPinnedHttpClient(
+        ipAddress,
+        connectionTimeout: const Duration(seconds: 4),
+      );
       final scheme = useHttps ? 'https' : 'http';
       final uri = Uri.parse('$scheme://$ipAddress/ubus');
       final request = await client.postUrl(uri);
@@ -544,6 +583,8 @@ class AdvancedRebootCoordinator {
           response.statusCode == 400;
     } catch (_) {
       return false;
+    } finally {
+      client?.close(force: true);
     }
   }
 
@@ -556,6 +597,7 @@ class AdvancedRebootCoordinator {
     String? sshUsername,
     String? sshPassword,
     int sshPort = 22,
+    SshConnectionProvider? sshConnectionProvider,
   }) async {
     try {
       // Re-detect environment using read-only queries
@@ -567,6 +609,8 @@ class AdvancedRebootCoordinator {
         sshUsername: sshUsername,
         sshPassword: sshPassword,
         sshPort: sshPort,
+        sshConnectionProviderOverride: sshConnectionProvider,
+        forceRefreshSsh: true,
       );
 
       final currentSlot = envRes.environment.activeSlot;

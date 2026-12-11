@@ -4,6 +4,7 @@
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:yet_another_luci_app/l10n/app_localizations.dart';
+import 'package:yet_another_luci_app/widgets/luci_refresh_components.dart';
 import '../controllers/adguard_controller.dart';
 import '../models/adguard_models.dart';
 
@@ -510,7 +511,7 @@ class _AdGuardFilterListsDialogState extends State<AdGuardFilterListsDialog>
       );
     }
 
-    return RefreshIndicator(
+    return LuciPullToRefresh(
       onRefresh: _refreshLists,
       child: ListView.separated(
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),

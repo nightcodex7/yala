@@ -223,7 +223,10 @@ class _ClientSpeedLimitDialogState
     final normMac = ClientNamingHelper.normalizeMac(widget.client.macAddress);
 
     // Self device safety check
-    final isSelf = await SelfDeviceGuard.isSelfDevice(normMac);
+    final isSelf = await SelfDeviceGuard.isSelfDevice(
+      normMac,
+      widget.client.ipAddress,
+    );
     if (isSelf && mounted) {
       final proceed = await showDialog<bool>(
         context: context,

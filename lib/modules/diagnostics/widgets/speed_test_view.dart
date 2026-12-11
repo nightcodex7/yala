@@ -245,6 +245,8 @@ class SpeedTestView extends ConsumerWidget {
                             onPressed: () => RpcPermissionsDialog.show(
                               context,
                               actionName: 'Router Speed Test',
+                              runtimePermissionDenied: true,
+                              onRepaired: controller.clearPermissionError,
                             ),
                             icon: const Icon(Icons.build_rounded, size: 16),
                             label: Text(

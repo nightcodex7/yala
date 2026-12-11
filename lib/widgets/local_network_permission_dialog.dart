@@ -5,22 +5,26 @@ import 'package:flutter/material.dart';
 import 'package:yet_another_luci_app/l10n/app_localizations.dart';
 import 'package:yet_another_luci_app/services/local_network_permission_service.dart';
 
-/// Modal bottom sheet dialog providing an educational in-app prominent disclosure
-/// and settings recovery flow for local network access (`ACCESS_LOCAL_NETWORK`).
+/// Modal bottom sheet dialog providing an educational in-app prominent disclosure,
+/// retryable denial notice, and settings recovery flow for local network access
+/// (`ACCESS_LOCAL_NETWORK`).
 ///
-/// Designed in accordance with Google Play's Restricted Permissions policy (answer/18100766).
+/// Designed in accordance with Google Play's Restricted Permissions policy.
 class LocalNetworkPermissionDialog extends StatelessWidget {
   final bool isPermanentlyDenied;
+  final bool isRetryableDenial;
 
   const LocalNetworkPermissionDialog({
     super.key,
     this.isPermanentlyDenied = false,
+    this.isRetryableDenial = false,
   });
 
-  /// Displays the prominent disclosure or settings recovery sheet.
+  /// Displays the prominent disclosure, retryable denial, or settings recovery sheet.
   static Future<bool?> show(
     BuildContext context, {
     bool isPermanentlyDenied = false,
+    bool isRetryableDenial = false,
   }) {
     return showModalBottomSheet<bool>(
       context: context,
@@ -32,6 +36,7 @@ class LocalNetworkPermissionDialog extends StatelessWidget {
       ),
       builder: (ctx) => LocalNetworkPermissionDialog(
         isPermanentlyDenied: isPermanentlyDenied,
+        isRetryableDenial: isRetryableDenial,
       ),
     );
   }
@@ -45,13 +50,19 @@ class LocalNetworkPermissionDialog extends StatelessWidget {
     final title = isPermanentlyDenied
         ? (l10n?.localNetworkPermissionDeniedTitle ??
               'Local Network Access Denied')
+        : isRetryableDenial
+        ? 'Local Network Permission Needed'
         : (l10n?.localNetworkPermissionTitle ?? 'Local Network Permission');
 
     final desc = isPermanentlyDenied
         ? (l10n?.localNetworkPermissionDeniedDesc ??
               'Local network access was denied. Yala requires this permission to communicate with your router gateway over the local network. You can enable it in device Settings.')
+        : isRetryableDenial
+        ? 'Local network access was not granted, so Yala cannot reach devices on your local network yet. Saved profiles, settings, and public connections remain unaffected. Try again to allow access.'
         : (l10n?.localNetworkPermissionDesc ??
               'Yet Another LuCI App connects directly to your OpenWrt router gateway (such as 192.168.1.1) to manage Wi-Fi, firewall, and system settings.');
+
+    final isDeniedSheet = isPermanentlyDenied || isRetryableDenial;
 
     return Padding(
       padding: EdgeInsets.fromLTRB(
@@ -67,13 +78,13 @@ class LocalNetworkPermissionDialog extends StatelessWidget {
           Center(
             child: CircleAvatar(
               radius: 32,
-              backgroundColor: isPermanentlyDenied
+              backgroundColor: isDeniedSheet
                   ? colorScheme.errorContainer
                   : colorScheme.primaryContainer,
               child: Icon(
-                isPermanentlyDenied ? Icons.gpp_bad_rounded : Icons.lan_rounded,
+                isDeniedSheet ? Icons.gpp_bad_rounded : Icons.lan_rounded,
                 size: 36,
-                color: isPermanentlyDenied
+                color: isDeniedSheet
                     ? colorScheme.onErrorContainer
                     : colorScheme.onPrimaryContainer,
               ),
@@ -95,7 +106,7 @@ class LocalNetworkPermissionDialog extends StatelessWidget {
               color: colorScheme.onSurfaceVariant,
             ),
           ),
-          if (!isPermanentlyDenied) ...[
+          if (!isDeniedSheet) ...[
             const SizedBox(height: 16),
             Container(
               padding: const EdgeInsets.all(12),
@@ -128,6 +139,28 @@ class LocalNetworkPermissionDialog extends StatelessWidget {
           const SizedBox(height: 24),
           if (isPermanentlyDenied) ...[
             FilledButton.icon(
+              icon: const Icon(Icons.settings_rounded),
+              label: Text(
+                l10n?.localNetworkPermissionBtnOpenSettings ??
+                    'Open App Settings',
+              ),
+              onPressed: () {
+                Navigator.of(context).pop(false);
+                LocalNetworkPermissionService.openAppSettings();
+              },
+            ),
+            const SizedBox(height: 8),
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(false),
+              child: Text(l10n?.actionCancel ?? 'Cancel'),
+            ),
+          ] else if (isRetryableDenial) ...[
+            FilledButton(
+              onPressed: () => Navigator.of(context).pop(true),
+              child: Text(l10n?.actionRetry ?? 'Try Again'),
+            ),
+            const SizedBox(height: 8),
+            OutlinedButton.icon(
               icon: const Icon(Icons.settings_rounded),
               label: Text(
                 l10n?.localNetworkPermissionBtnOpenSettings ??

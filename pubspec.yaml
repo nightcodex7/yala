@@ -15,7 +15,7 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 # build by specifying --build-name and --build-number, respectively.
 # In Android, build-name is used as versionName while build-number used as versionCode.
 # Read more about Android versioning at https://developer.android.com/studio/publish/versioning
-version: 2.8.14+238
+version: 2.11.6+239
 
 environment:
   sdk: ^3.8.1
@@ -31,30 +31,32 @@ dependencies:
     sdk: flutter
   flutter_localizations:
     sdk: flutter
-  intl: any
+  intl: ^0.20.2
 
   flutter_riverpod: ^2.6.1
   google_fonts: ^8.2.1
-  fl_chart: ">=1.0.0 <3.0.0"
-  dio: ">=5.4.0 <7.0.0"
-  flutter_secure_storage: ">=11.0.0 <13.0.0"
-  shared_preferences: "^2.3.5"
-  package_info_plus: ">=10.2.1 <12.0.0"
-  url_launcher: ">=6.3.0 <8.0.0"
-  file_picker: ">=12.0.0 <14.0.0"
-  path_provider: ">=2.1.5 <4.0.0"
-  http: ">=1.2.0 <3.0.0"
-  fluttertoast: ^10.0.0
+  fl_chart: ^1.0.0
+  dio: ^5.4.0
+  flutter_secure_storage: ^11.0.0
+  shared_preferences: ^2.3.5
+  package_info_plus: ^10.2.1
+  url_launcher: ^6.3.0
+  file_picker: ^12.0.0
+  path_provider: ^2.1.5
+  http: ^1.2.0
   qr_flutter: ^4.1.0
   dynamic_color: ^1.7.0
   dartssh2: ^4.1.0
   xterm: ^4.0.0
+  local_auth: ^3.0.2
+  local_auth_android: ^2.3.1
+  local_auth_darwin: ^2.0.5
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
 
-  flutter_lints: ">=6.0.0 <8.0.0"
+  flutter_lints: ^6.0.0
 
 # For information on the generic Dart part of this file, see the
 # following page: https://dart.dev/tools/pub/pubspec
@@ -76,4 +78,46 @@ flutter:
     - assets/images/app_logo_router_clean.png
     - assets/images/app_logo_transparent.png
     - assets/images/app_logo.png
+
+  fonts:
+    - family: Geist
+      fonts:
+        - asset: assets/fonts/Geist-Thin.ttf
+          weight: 100
+        - asset: assets/fonts/Geist-ExtraLight.ttf
+          weight: 200
+        - asset: assets/fonts/Geist-Light.ttf
+          weight: 300
+        - asset: assets/fonts/Geist-Regular.ttf
+          weight: 400
+        - asset: assets/fonts/Geist-Medium.ttf
+          weight: 500
+        - asset: assets/fonts/Geist-SemiBold.ttf
+          weight: 600
+        - asset: assets/fonts/Geist-Bold.ttf
+          weight: 700
+        - asset: assets/fonts/Geist-ExtraBold.ttf
+          weight: 800
+        - asset: assets/fonts/Geist-Black.ttf
+          weight: 900
+    - family: GeistMono
+      fonts:
+        - asset: assets/fonts/GeistMono-Thin.ttf
+          weight: 100
+        - asset: assets/fonts/GeistMono-ExtraLight.ttf
+          weight: 200
+        - asset: assets/fonts/GeistMono-Light.ttf
+          weight: 300
+        - asset: assets/fonts/GeistMono-Regular.ttf
+          weight: 400
+        - asset: assets/fonts/GeistMono-Medium.ttf
+          weight: 500
+        - asset: assets/fonts/GeistMono-SemiBold.ttf
+          weight: 600
+        - asset: assets/fonts/GeistMono-Bold.ttf
+          weight: 700
+        - asset: assets/fonts/GeistMono-ExtraBold.ttf
+          weight: 800
+        - asset: assets/fonts/GeistMono-Black.ttf
+          weight: 900
 

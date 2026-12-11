@@ -144,7 +144,6 @@ class DomainBlockingService {
             ipAddress,
             sysauth,
             useHttps,
-            context: context,
           );
           final rules = domains
               .map(
@@ -256,7 +255,6 @@ class DomainBlockingService {
             sysauth,
             useHttps,
             normalized,
-            context: context,
           );
 
           if (!success) {
@@ -346,7 +344,6 @@ class DomainBlockingService {
             sysauth,
             useHttps,
             normalized,
-            context: context,
           );
 
           if (!success) {

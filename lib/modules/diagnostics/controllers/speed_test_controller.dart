@@ -46,13 +46,16 @@ final speedTestServiceProvider = Provider<ISpeedTestService>((ref) {
 final speedTestControllerProvider =
     StateNotifierProvider<SpeedTestController, SpeedTestState>((ref) {
       final service = ref.watch(speedTestServiceProvider);
-      final routerKey = ref.watch(
+      final (_, routerKey) = ref.watch(
         appStateProvider.select(
-          (s) => s.reviewerModeEnabled
-              ? 'reviewer-mock-router'
-              : (s.selectedRouter?.id.isNotEmpty == true
-                    ? s.selectedRouter!.id
-                    : s.selectedRouter?.ipAddress),
+          (s) => (
+            s.sessionEpoch,
+            s.reviewerModeEnabled
+                ? 'reviewer-mock-router'
+                : (s.selectedRouter?.id.isNotEmpty == true
+                      ? s.selectedRouter!.id
+                      : s.selectedRouter?.ipAddress),
+          ),
         ),
       );
       return SpeedTestController(service, ref, routerKey);
@@ -166,6 +169,11 @@ class SpeedTestController extends StateNotifier<SpeedTestState> {
         return;
       }
 
+      if (!mounted) return;
+      if (res.isRpcPermissionError) {
+        unawaited(appState?.invalidateCapabilitiesCache());
+      }
+
       state = state.copyWith(
         isRunning: false,
         result: res,
@@ -180,8 +188,27 @@ class SpeedTestController extends StateNotifier<SpeedTestState> {
         _routerResultsCache[currentKey] = res;
       }
     } catch (e) {
+      if (!mounted) return;
       state = state.copyWith(isRunning: false, errorMessage: e.toString());
     }
+  }
+
+  void clearPermissionError() {
+    final currentKey =
+        _routerKey ?? _resolveRouterKey(_ref?.read(appStateProvider));
+    if (currentKey != null) {
+      _routerResultsCache.remove(currentKey);
+    }
+    state = SpeedTestState(
+      isRunning: state.isRunning,
+      result: state.result?.stage == SpeedTestStage.failed
+          ? null
+          : state.result,
+      progress: state.progress?.stage == SpeedTestStage.failed
+          ? null
+          : state.progress,
+      errorMessage: null,
+    );
   }
 
   void cancelTest() {

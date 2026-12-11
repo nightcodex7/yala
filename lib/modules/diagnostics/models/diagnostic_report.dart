@@ -147,17 +147,22 @@ class DiagnosticReport {
     return '[REDACTED_MAC]';
   }
 
+  static final RegExp _macRedactRegex = RegExp(
+    r'\b([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5})\b',
+  );
+  static final RegExp _ipv4RedactRegex = RegExp(
+    r'\b(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\b',
+  );
+
   /// Replaces sensitive IP and MAC occurrences throughout a text block.
   static String redactText(String text) {
     // Redact MACs: xx:xx:xx:xx:xx:xx
-    final macRegex = RegExp(r'\b([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5})\b');
-    var redacted = text.replaceAllMapped(macRegex, (m) {
+    var redacted = text.replaceAllMapped(_macRedactRegex, (m) {
       return maskMac(m.group(1)!);
     });
 
     // Redact public IPv4s
-    final ipv4Regex = RegExp(r'\b(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\b');
-    redacted = redacted.replaceAllMapped(ipv4Regex, (m) {
+    redacted = redacted.replaceAllMapped(_ipv4RedactRegex, (m) {
       final ip = m.group(1)!;
       return maskIp(ip);
     });

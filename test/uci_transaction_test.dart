@@ -2,7 +2,6 @@
 // Copyright (C) 2025-2026 cogwheel0
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:yet_another_luci_app/modules/firewall_security/models/firewall_info.dart';
@@ -603,7 +602,6 @@ class ControllableTxRealApiService extends RealApiService {
     required String object,
     required String method,
     Map<String, dynamic>? params,
-    BuildContext? context,
     bool isRetry = false,
   }) async {
     final key = '$object.$method';
@@ -641,7 +639,6 @@ class ControllableTxRealApiService extends RealApiService {
     String sysauth,
     bool useHttps, {
     required String config,
-    BuildContext? context,
   }) async {
     uciRevertCalls++;
     return [0];

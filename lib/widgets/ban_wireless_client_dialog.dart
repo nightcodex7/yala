@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import 'package:flutter/material.dart';
-import 'package:google_fonts/google_fonts.dart';
+import 'package:yet_another_luci_app/design/luci_design_system.dart';
 import 'package:yet_another_luci_app/utils/self_device_guard.dart';
 import 'package:yet_another_luci_app/l10n/app_localizations.dart';
 
@@ -334,7 +334,7 @@ class _BanWirelessClientDialogState extends State<BanWirelessClientDialog> {
                     const SizedBox(height: 6),
                     Text(
                       'MAC: ${widget.macAddress.toUpperCase()}${widget.ipAddress != null ? " • IP: ${widget.ipAddress}" : ""}',
-                      style: GoogleFonts.geistMono(
+                      style: LuciTypography.monoStyle(
                         fontSize: 11,
                         color: theme.colorScheme.onSurfaceVariant,
                       ),

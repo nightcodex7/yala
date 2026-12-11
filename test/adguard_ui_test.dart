@@ -230,7 +230,6 @@ class UiTestFakeLuciApiService implements IApiService {
     bool useHttps, {
     required String serviceName,
     required String action,
-    BuildContext? context,
   }) async {
     executedServiceActions.add('$serviceName:$action');
     return true;
@@ -244,7 +243,6 @@ class UiTestFakeLuciApiService implements IApiService {
     required String object,
     required String method,
     Map<String, dynamic>? params,
-    BuildContext? context,
   }) async {
     if (object == 'luci' && method == 'getProcessList') {
       return {

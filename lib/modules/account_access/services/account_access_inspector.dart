@@ -4,9 +4,11 @@
 import 'dart:async';
 import 'package:yet_another_luci_app/models/router.dart';
 import 'package:yet_another_luci_app/models/router_capabilities.dart';
+import 'package:yet_another_luci_app/modules/ssh_console/models/ssh_profile_config.dart';
 import 'package:yet_another_luci_app/services/interfaces/api_service_interface.dart';
 import 'package:yet_another_luci_app/services/interfaces/ssh_service_interface.dart';
 import 'package:yet_another_luci_app/utils/logger.dart';
+import 'package:yet_another_luci_app/utils/ssh_target_helper.dart';
 import '../models/account_access_models.dart';
 
 /// Service performing bounded, non-destructive, strictly read-only inspection
@@ -15,12 +17,23 @@ import '../models/account_access_models.dart';
 class AccountAccessInspector {
   final IApiService? _apiService;
   final ISshService? _sshService;
+  final Future<SshResolvedConnection?> Function({
+    String? routerId,
+    bool forceRefresh,
+  })?
+  _resolveSshConnection;
 
   const AccountAccessInspector({
     IApiService? apiService,
     ISshService? sshService,
+    Future<SshResolvedConnection?> Function({
+      String? routerId,
+      bool forceRefresh,
+    })?
+    resolveSshConnection,
   }) : _apiService = apiService,
-       _sshService = sshService;
+       _sshService = sshService,
+       _resolveSshConnection = resolveSshConnection;
 
   /// Performs a thorough, non-destructive read-only audit of the current router session.
   Future<AccountAccessSnapshot> inspect({
@@ -94,6 +107,7 @@ class AccountAccessInspector {
     bool isDropbearConfigFound = false;
     final otherAccountUsers = <String>{};
     bool boardNetworkFailed = false;
+    SshResolvedConnection? resolvedSsh;
 
     try {
       final boardFuture = _apiService
@@ -125,17 +139,24 @@ class AccountAccessInspector {
             return null;
           });
 
-      final dropbearFuture = _apiService
-          ?.call(
-            router.ipAddress,
-            sysauth,
-            router.useHttps,
-            object: 'uci',
-            method: 'get',
-            params: {'config': 'dropbear'},
-          )
-          .timeout(const Duration(seconds: 4))
-          .catchError((_) => null);
+      final Future<dynamic>? dropbearFuture = _resolveSshConnection == null
+          ? _apiService
+                ?.call(
+                  router.ipAddress,
+                  sysauth,
+                  router.useHttps,
+                  object: 'uci',
+                  method: 'get',
+                  params: {'config': 'dropbear'},
+                )
+                .timeout(const Duration(seconds: 4))
+                .catchError((_) => null)
+          : null;
+
+      final Future<SshResolvedConnection?>? sharedSshFuture =
+          _resolveSshConnection != null
+          ? _resolveSshConnection(routerId: router.id).catchError((_) => null)
+          : null;
 
       final rpcdFuture = _apiService
           ?.call(
@@ -154,12 +175,14 @@ class AccountAccessInspector {
         accessFuture ?? Future.value(null),
         dropbearFuture ?? Future.value(null),
         rpcdFuture ?? Future.value(null),
+        sharedSshFuture ?? Future.value(null),
       ]);
 
       final boardRes = rpcResults[0];
       final accessRes = rpcResults[1];
       final dropbearUci = rpcResults[2];
       final rpcdRes = rpcResults[3];
+      resolvedSsh = rpcResults[4] as SshResolvedConnection?;
 
       // Parse system.board
       if (boardNetworkFailed) {
@@ -235,35 +258,49 @@ class AccountAccessInspector {
         }
       }
 
-      // Parse UCI dropbear
-      if (dropbearUci is List &&
-          dropbearUci.length > 1 &&
-          dropbearUci[0] == 0 &&
-          dropbearUci[1] is Map) {
-        isDropbearConfigFound = true;
-        sshDaemonStatus = 'Dropbear SSH configuration detected in UCI';
-        final rawData = dropbearUci[1] as Map;
-        final values = rawData['values'] is Map
-            ? rawData['values'] as Map
-            : rawData;
-
-        for (final sec in values.values) {
-          if (sec is Map) {
-            final pVal = sec['Port'] ?? sec['port'];
-            if (pVal != null) {
-              final parsed = int.tryParse(pVal.toString().trim());
-              if (parsed != null && parsed > 0) {
-                sshPort = parsed;
-                sshPortSource = 'UCI dropbear configuration';
-                break;
-              }
-            }
-          }
+      // Parse UCI dropbear (via shared cache when wired, or direct legacy probe in standalone mode)
+      if (resolvedSsh != null) {
+        sshPort = resolvedSsh.port;
+        final resSource = resolvedSsh.portResolution.source;
+        final dropbearCfg = resolvedSsh.portResolution.dropbearConfig;
+        if (resSource == SshPortResolutionSource.custom) {
+          sshPortSource = 'Profile custom configuration';
+          sshDaemonStatus = 'Unknown (Custom SSH port configured)';
+          logDiag(
+            'Using profile custom SSH port override',
+            evidence: 'SSH Port: $sshPort (Dropbear probe skipped)',
+          );
+        } else if (dropbearCfg != null && dropbearCfg.configFound) {
+          isDropbearConfigFound = true;
+          sshDaemonStatus = dropbearCfg.isExplicitlyDisabled
+              ? 'Dropbear SSH daemon disabled in UCI'
+              : (dropbearCfg.isConfirmedAbsent
+                    ? 'Unknown (Dropbear UCI configuration absent)'
+                    : 'Dropbear SSH configuration detected in UCI');
+          sshPortSource = dropbearCfg.portSource;
+          logDiag(
+            'Dropbear UCI configuration read via shared session cache',
+            evidence: 'SSH Port: $sshPort (Source: $sshPortSource)',
+          );
+        } else {
+          sshPortSource = resSource == SshPortResolutionSource.unavailable
+              ? 'Detection unavailable (defaulting to 22)'
+              : 'Standard default port (22)';
         }
-        logDiag(
-          'Dropbear UCI configuration read successfully',
-          evidence: 'SSH Port: $sshPort (Source: $sshPortSource)',
-        );
+      } else {
+        final dropbearCfg = SshTargetHelper.inspectDropbearConfig(dropbearUci);
+        if (dropbearCfg.configFound) {
+          isDropbearConfigFound = true;
+          sshDaemonStatus = dropbearCfg.isExplicitlyDisabled
+              ? 'Dropbear SSH daemon disabled in UCI'
+              : 'Dropbear SSH configuration detected in UCI';
+          sshPort = dropbearCfg.port;
+          sshPortSource = dropbearCfg.portSource;
+          logDiag(
+            'Dropbear UCI configuration read successfully',
+            evidence: 'SSH Port: $sshPort (Source: $sshPortSource)',
+          );
+        }
       }
 
       // Parse UCI rpcd for configured logins
@@ -307,11 +344,46 @@ class AccountAccessInspector {
     String? sanitizedSshOutput;
     String sshExplanation = 'SSH probe was not performed.';
 
+    final sshProfileCfg = resolvedSsh?.takeCredentialsSnapshot();
+    final effectiveSshUser =
+        sshProfileCfg?.effectiveUsername(router) ?? router.username;
+    final effectiveSshPass =
+        sshProfileCfg?.effectivePassword(router) ?? router.password;
+    final effectiveAuthMethod =
+        sshProfileCfg?.authMethod ?? SshAuthMethod.password;
+
     if (_sshService == null) {
       sshReachability = SshReachabilityStatus.unknown;
       sshExplanation = 'No SSH service abstraction available in environment.';
       logDiag('SSH probe skipped: ISshService instance is null');
-    } else if (router.password.isEmpty) {
+    } else if (resolvedSsh != null && !resolvedSsh.hasValidSettings) {
+      sshReachability = SshReachabilityStatus.notTested;
+      sshExplanation =
+          resolvedSsh.errorMessage ??
+          'Stored SSH configuration for this profile is invalid or unreadable.';
+      logDiag(
+        'SSH probe skipped: ${resolvedSsh.errorMessage}',
+        isWarning: true,
+      );
+    } else if (effectiveAuthMethod == SshAuthMethod.keyboardInteractive) {
+      sshReachability = SshReachabilityStatus.notTested;
+      sshExplanation =
+          'SSH profile uses keyboard-interactive authentication, which requires live user input in SSH Console.';
+      logDiag(
+        'SSH probe skipped: keyboard-interactive auth requires live input',
+      );
+    } else if (resolvedSsh != null &&
+        resolvedSsh.metadata.requiresKeyPassphrasePrompt) {
+      sshReachability = SshReachabilityStatus.notTested;
+      sshExplanation =
+          'SSH private key passphrase is not saved; interactive entry is required in SSH Console or Test Connection.';
+      logDiag('SSH probe skipped: encrypted key passphrase is not saved');
+    } else if (sshProfileCfg != null
+        ? !sshProfileCfg.canAttemptConnection(
+            router,
+            isForegroundInteractive: false,
+          )
+        : effectiveSshPass.isEmpty) {
       sshReachability = SshReachabilityStatus.notTested;
       sshExplanation =
           'Router profile does not contain stored SSH credentials; password guessing is strictly avoided.';
@@ -319,22 +391,29 @@ class AccountAccessInspector {
     } else {
       try {
         logDiag('Executing bounded read-only SSH probe: id -u -n');
-        final sshRes = await _sshService
-            .executeCommand(
-              host: router.ipAddress,
-              username: router.username,
-              password: router.password,
-              command: 'id -u -n',
-              port: sshPort,
-              timeout: const Duration(seconds: 4),
-            )
-            .timeout(const Duration(seconds: 6));
+        final sshHost = SshTargetHelper.extractHost(router.ipAddress);
+        final authOptions = SshAuthOptions(
+          authMethod: effectiveAuthMethod,
+          privateKeyPem: sshProfileCfg?.privateKeyPem,
+          keyPassphrase: sshProfileCfg?.keyPassphrase,
+          isForegroundInteractive: false,
+        );
+        final sshRes = await executeSshCommandWithAuthFallback(
+          _sshService,
+          host: sshHost.isNotEmpty ? sshHost : router.ipAddress,
+          username: effectiveSshUser,
+          password: effectiveSshPass,
+          command: 'id -u -n',
+          port: sshPort,
+          timeout: const Duration(seconds: 4),
+          authOptions: authOptions,
+        ).timeout(const Duration(seconds: 6));
 
         if (sshRes.success && sshRes.exitCode == 0) {
           sshReachability = SshReachabilityStatus.verifiedWorking;
           readOnlySshSuccess = true;
           final out = sshRes.stdout.trim();
-          confirmedSshUser = out.isNotEmpty ? out : router.username;
+          confirmedSshUser = out.isNotEmpty ? out : effectiveSshUser;
           sanitizedSshOutput = 'UNIX username: $confirmedSshUser';
           sshExplanation =
               'SSH connection verified on port $sshPort; authenticated as $confirmedSshUser.';
@@ -347,7 +426,9 @@ class AccountAccessInspector {
           final errMsg = sshRes.errorMessage ?? sshRes.stderr;
           final lowerErr = errMsg.toLowerCase();
 
-          if (lowerErr.contains('auth') ||
+          if (sshRes.errorType == SshTransportErrorType.authenticationFailed ||
+              sshRes.errorType == SshTransportErrorType.authenticationAborted ||
+              lowerErr.contains('auth') ||
               lowerErr.contains('password') ||
               lowerErr.contains('denied') ||
               lowerErr.contains('rejected')) {
@@ -358,7 +439,11 @@ class AccountAccessInspector {
               'SSH login rejected by server: permission denied',
               isWarning: true,
             );
-          } else if (lowerErr.contains('refused') ||
+          } else if (sshRes.errorType ==
+                  SshTransportErrorType.connectionRefused ||
+              sshRes.errorType == SshTransportErrorType.connectionTimeout ||
+              sshRes.errorType == SshTransportErrorType.hostUnreachable ||
+              lowerErr.contains('refused') ||
               lowerErr.contains('closed') ||
               lowerErr.contains('timeout') ||
               lowerErr.contains('timed out') ||
@@ -689,9 +774,12 @@ class AccountAccessInspector {
     final hasPkg =
         ubusObjects.contains('opkg') ||
         ubusObjects.contains('apk') ||
+        capabilities?.canRunPackageManagerAction('list-installed') == true ||
         capabilities?.hasFileExec == true ||
         ubusObjects.contains('*');
-    final canWritePkg = capabilities?.hasFileExec == true
+    final canWritePkg =
+        (capabilities?.hasPackageManagerAccess == true ||
+            capabilities?.hasFileExec == true)
         ? PermissionAccessStatus.verifiedWriteAuthorization
         : PermissionAccessStatus.unknown;
     list.add(
@@ -703,9 +791,10 @@ class AccountAccessInspector {
             ? PermissionAccessStatus.verifiedReadAccess
             : PermissionAccessStatus.unknown,
         writeStatus: canWritePkg,
-        evidenceSource: 'ubus opkg/apk & backend file.exec',
+        evidenceSource:
+            'ubus opkg/apk, package-manager-call ACL & backend file.exec',
         explanation:
-            'Package manager read capabilities verified; write authorization inferred from backend file.exec.',
+            'Package manager read capabilities verified; write authorization inferred from package-manager-call ACL or backend file.exec.',
       ),
     );
 

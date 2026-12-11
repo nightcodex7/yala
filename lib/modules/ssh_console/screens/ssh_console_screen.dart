@@ -16,18 +16,26 @@ import 'package:xterm/xterm.dart';
 import 'package:yet_another_luci_app/main.dart';
 import 'package:yet_another_luci_app/l10n/app_localizations.dart';
 import 'package:yet_another_luci_app/services/interfaces/ssh_persistent_session_interface.dart';
+import 'package:yet_another_luci_app/services/interfaces/ssh_service_interface.dart';
+import 'package:yet_another_luci_app/services/local_network_permission_service.dart';
+import 'package:yet_another_luci_app/utils/app_lifecycle_coordinator.dart';
 import 'package:yet_another_luci_app/utils/logger.dart';
+import 'package:yet_another_luci_app/widgets/biometric_gate_helper.dart';
 import 'package:yet_another_luci_app/widgets/luci_guardrail.dart';
 import 'package:yet_another_luci_app/widgets/luci_toast.dart';
 import '../controllers/ssh_console_controller.dart';
 import '../models/saved_ssh_command.dart';
 import '../models/ssh_command_risk.dart';
+import '../models/ssh_profile_config.dart';
 import '../services/saved_commands_service.dart';
 import '../widgets/save_command_dialog.dart';
 import '../widgets/saved_commands_sheet.dart';
+import '../widgets/ssh_interactive_dialogs.dart';
 
 class SshConsoleScreen extends ConsumerStatefulWidget {
-  const SshConsoleScreen({super.key});
+  final bool biometricallyVerified;
+
+  const SshConsoleScreen({super.key, this.biometricallyVerified = false});
 
   @override
   ConsumerState<SshConsoleScreen> createState() => _SshConsoleScreenState();
@@ -48,10 +56,18 @@ class _SshConsoleScreenState extends ConsumerState<SshConsoleScreen>
   final ScrollController _scrollController = ScrollController();
   final OverlayPortalController _toolbarController = OverlayPortalController();
 
+  bool _isAuthorized = false;
+  bool _hasBiometricGrant = false;
+  bool _isAuthorizing = false;
+  bool _isOpeningConfig = false;
   bool _noteDismissed = false;
   bool _softKeyboardEnabled = false;
   bool _isScrolledUp = false;
   double _lastBottomInset = 0.0;
+
+  String? _attachedRouterId;
+  SshConsoleController? _attachedController;
+  final SshPromptCancelTrigger _promptCancelTrigger = SshPromptCancelTrigger();
 
   // Selection handle & context menu tracking
   bool _isPointerDown = false;
@@ -76,14 +92,78 @@ class _SshConsoleScreenState extends ConsumerState<SshConsoleScreen>
   @override
   void initState() {
     super.initState();
+    final appState = ref.read(appStateProvider);
+    _hasBiometricGrant = widget.biometricallyVerified;
+    _isAuthorized =
+        widget.biometricallyVerified ||
+        !appState.biometricPreferences.requireForSsh;
     WidgetsBinding.instance.addObserver(this);
     _terminalFocusNode.addListener(_onFocusChange);
     _scrollController.addListener(_onScrollPositionChanged);
     _terminalController.addListener(_onSelectionChanged);
+    if (!_isAuthorized) {
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => _authenticateDirectEntry(),
+      );
+    }
+  }
+
+  Future<void> _authenticateDirectEntry() async {
+    if (!mounted || _isAuthorized || _isAuthorizing) return;
+    final appState = ref.read(appStateProvider);
+    if (!appState.biometricPreferences.requireForSsh) {
+      setState(() => _isAuthorized = true);
+      return;
+    }
+
+    setState(() => _isAuthorizing = true);
+    try {
+      final l10n = AppLocalizations.of(context);
+      final gate = await BiometricGateHelper.verify(
+        context,
+        appState: appState,
+        localizedReason:
+            l10n?.biometricPromptReasonSsh ??
+            'Authenticate to open SSH Terminal',
+      );
+      if (!mounted) return;
+      if (gate.isVerified) {
+        setState(() {
+          _hasBiometricGrant = true;
+          _isAuthorized = true;
+        });
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isAuthorizing = false);
+      }
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    super.didChangeAppLifecycleState(state);
+    final appState = ref.read(appStateProvider);
+    final disposition = AppLifecycleCoordinator.classify(
+      state,
+      isBiometricAuthenticating: BiometricGateHelper.isAuthenticating(appState),
+    );
+    if (disposition == AppLifecycleDisposition.trueBackgroundOrLock) {
+      _promptCancelTrigger.cancel();
+      _attachedController?.handleAppBackground();
+    } else if (disposition == AppLifecycleDisposition.resumed) {
+      unawaited(_attachedController?.handleAppResume() ?? Future.value());
+    }
   }
 
   @override
   void dispose() {
+    _promptCancelTrigger.cancel();
+    _attachedController?.detachForegroundHandlers();
+    unawaited(_attachedController?.retireActiveSession() ?? Future.value());
+    _attachedController = null;
+    _attachedRouterId = null;
+    _promptCancelTrigger.dispose();
     WidgetsBinding.instance.removeObserver(this);
     _terminalFocusNode.removeListener(_onFocusChange);
     _terminalFocusNode.dispose();
@@ -859,9 +939,12 @@ class _SshConsoleScreenState extends ConsumerState<SshConsoleScreen>
       PlatformFile? pickedFile;
       bool pickerAttempted = false;
       try {
-        pickedFile = await FilePicker.pickFile(
-          type: FileType.custom,
-          allowedExtensions: ['json'],
+        pickedFile = await AppLifecycleCoordinator.runWithTransientUi(
+          TransientSystemUiKind.filePicker,
+          () => FilePicker.pickFile(
+            type: FileType.custom,
+            allowedExtensions: ['json'],
+          ),
         );
         pickerAttempted = true;
       } catch (e, stack) {
@@ -870,7 +953,10 @@ class _SshConsoleScreenState extends ConsumerState<SshConsoleScreen>
 
       if (!pickerAttempted) {
         try {
-          pickedFile = await FilePicker.pickFile(type: FileType.any);
+          pickedFile = await AppLifecycleCoordinator.runWithTransientUi(
+            TransientSystemUiKind.filePicker,
+            () => FilePicker.pickFile(type: FileType.any),
+          );
         } catch (e, stack) {
           Logger.exception('FilePicker any fallback failed', e, stack);
           return;
@@ -957,20 +1043,201 @@ class _SshConsoleScreenState extends ConsumerState<SshConsoleScreen>
     }
   }
 
+  void _syncControllerHandlers(
+    String routerId,
+    SshConsoleController controller,
+  ) {
+    if (_attachedController == controller && _attachedRouterId == routerId) {
+      return;
+    }
+    if (_attachedController != null && _attachedController != controller) {
+      _promptCancelTrigger.cancel();
+      _attachedController!.detachForegroundHandlers();
+      unawaited(_attachedController!.retireActiveSession());
+    }
+    _attachedController = controller;
+    _attachedRouterId = routerId;
+
+    bool isScopeValid() {
+      if (!mounted || !_isAuthorized) return false;
+      final appState = ref.read(appStateProvider);
+      if (appState.reviewerModeEnabled) return true;
+      return appState.selectedRouter?.id == routerId;
+    }
+
+    controller.attachForegroundHandlers(
+      onPassphrasePrompt: (keySummary, isAttemptValid) {
+        return showSshPassphrasePromptDialog(
+          context,
+          keySummary: keySummary,
+          isStillValid: () => isScopeValid() && isAttemptValid(),
+          cancelTrigger: _promptCancelTrigger,
+        );
+      },
+      onKeyboardInteractive: (request, isAttemptValid) {
+        return showSshKeyboardInteractiveDialog(
+          context,
+          request: request,
+          isStillValid: () => isScopeValid() && isAttemptValid(),
+          cancelTrigger: _promptCancelTrigger,
+        );
+      },
+      onCancelPendingPrompts: _promptCancelTrigger.cancel,
+    );
+  }
+
+  Future<void> _openConfigure(
+    String routerId,
+    SshConsoleController controller,
+  ) async {
+    if (_isOpeningConfig || !mounted) return;
+    final appState = ref.read(appStateProvider);
+    if (routerId.isEmpty && !appState.reviewerModeEnabled) return;
+    _isOpeningConfig = true;
+    try {
+      final saved = await BiometricGateHelper.openSshConfig(
+        context,
+        appState: appState,
+        expectedRouterId: routerId,
+        alreadyVerified:
+            _isAuthorized &&
+            (_hasBiometricGrant ||
+                !appState.biometricPreferences.requireForSsh),
+      );
+      if (!mounted) return;
+      final latestState = ref.read(appStateProvider);
+      final currentRouterId = latestState.selectedRouter?.id ?? '';
+      if (saved == true &&
+          (currentRouterId == routerId ||
+              (latestState.reviewerModeEnabled && routerId.isEmpty))) {
+        await controller.reconnect();
+      }
+    } finally {
+      _isOpeningConfig = false;
+    }
+  }
+
+  String _subtitleText(
+    String routerName,
+    String statusLabel,
+    SshTerminalState state,
+  ) {
+    final buffer = StringBuffer('$routerName • $statusLabel');
+    if (state.activePort != null) {
+      final sourceLabel = switch (state.portSource) {
+        SshPortResolutionSource.custom => 'Custom',
+        SshPortResolutionSource.detected => 'Auto',
+        SshPortResolutionSource.confirmedAbsent ||
+        SshPortResolutionSource.explicitlyDisabled ||
+        SshPortResolutionSource.unavailable ||
+        SshPortResolutionSource.preLoginDefault => 'Default',
+        SshPortResolutionSource.mock => 'Demo',
+        null => '',
+      };
+      if (sourceLabel.isNotEmpty) {
+        buffer.write(' • :${state.activePort} ($sourceLabel)');
+      } else {
+        buffer.write(' • :${state.activePort}');
+      }
+    }
+    return buffer.toString();
+  }
+
   @override
   Widget build(BuildContext context) {
+    ref.listen<String>(
+      appStateProvider.select((s) => s.selectedRouter?.id ?? ''),
+      (prev, next) {
+        if (prev != null && prev != next) {
+          _promptCancelTrigger.cancel();
+          _attachedController?.detachForegroundHandlers();
+          unawaited(
+            _attachedController?.retireActiveSession() ?? Future.value(),
+          );
+          _attachedController = null;
+          _attachedRouterId = null;
+        }
+      },
+    );
+    ref.listen<bool>(
+      appStateProvider.select((s) => s.biometricPreferences.requireForSsh),
+      (_, requireForSsh) {
+        if (requireForSsh && !_hasBiometricGrant && _isAuthorized) {
+          _promptCancelTrigger.cancel();
+          _attachedController?.detachForegroundHandlers();
+          unawaited(
+            _attachedController?.retireActiveSession() ?? Future.value(),
+          );
+          _attachedController = null;
+          _attachedRouterId = null;
+          if (mounted) {
+            setState(() => _isAuthorized = false);
+          }
+        }
+      },
+    );
+
     final router = ref.watch(appStateProvider.select((s) => s.selectedRouter));
     final routerId = router?.id ?? '';
     final l10n = AppLocalizations.of(context);
     final theme = Theme.of(context);
 
+    if (!_isAuthorized) {
+      return Scaffold(
+        appBar: AppBar(title: Text(l10n?.sshTerminalTitle ?? 'SSH Terminal')),
+        body: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  Icons.lock_outline_rounded,
+                  size: 48,
+                  color: theme.colorScheme.primary,
+                ),
+                const SizedBox(height: 16),
+                Text(
+                  l10n?.biometricSshTitle ?? 'SSH Terminal',
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  l10n?.biometricSshLockedMessage ??
+                      'Authenticate to unlock and connect the interactive SSH terminal.',
+                  textAlign: TextAlign.center,
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: 20),
+                FilledButton.icon(
+                  onPressed: _isAuthorizing ? null : _authenticateDirectEntry,
+                  icon: const Icon(Icons.lock_open_rounded),
+                  label: Text(
+                    l10n?.biometricSshUnlockBtn ?? 'Unlock SSH Terminal',
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
     final state = ref.watch(sshConsoleControllerProvider(routerId));
     final controller = ref.read(
       sshConsoleControllerProvider(routerId).notifier,
     );
+    _syncControllerHandlers(routerId, controller);
 
     final statusColor = _statusColor(state.sessionStatus);
     final statusLabel = _statusLabel(state.sessionStatus, l10n);
+    final hasSessionError =
+        state.sessionStatus == SshSessionStatus.authFailed ||
+        state.sessionStatus == SshSessionStatus.connectionFailed;
 
     return Scaffold(
       appBar: AppBar(
@@ -979,12 +1246,23 @@ class _SshConsoleScreenState extends ConsumerState<SshConsoleScreen>
           children: [
             Text(l10n?.sshTerminalTitle ?? 'SSH Terminal'),
             Text(
-              '${router?.displayName ?? 'Router'} • $statusLabel',
+              _subtitleText(
+                router?.displayName ?? 'Router',
+                statusLabel,
+                state,
+              ),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
               style: theme.textTheme.labelSmall?.copyWith(color: statusColor),
             ),
           ],
         ),
         actions: [
+          IconButton(
+            icon: const Icon(Icons.tune_rounded),
+            tooltip: l10n?.sshConfigureBtn ?? 'Configure',
+            onPressed: () => unawaited(_openConfigure(routerId, controller)),
+          ),
           Badge(
             isLabelVisible: state.savedCommands.isNotEmpty,
             label: Text('${state.savedCommands.length}'),
@@ -1035,6 +1313,66 @@ class _SshConsoleScreenState extends ConsumerState<SshConsoleScreen>
                   IconButton(
                     icon: const Icon(Icons.close, size: 16),
                     onPressed: () => setState(() => _noteDismissed = true),
+                  ),
+                ],
+              ),
+            ),
+
+          if (hasSessionError)
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              color: theme.colorScheme.errorContainer,
+              child: Row(
+                children: [
+                  Icon(
+                    Icons.error_outline_rounded,
+                    size: 18,
+                    color: theme.colorScheme.onErrorContainer,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      state.lastErrorMessage?.isNotEmpty == true
+                          ? state.lastErrorMessage!
+                          : statusLabel,
+                      style: theme.textTheme.labelMedium?.copyWith(
+                        color: theme.colorScheme.onErrorContainer,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  TextButton(
+                    onPressed: () => controller.reconnect(),
+                    style: TextButton.styleFrom(
+                      foregroundColor: theme.colorScheme.onErrorContainer,
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    child: Text(l10n?.sshTerminalReconnect ?? 'Reconnect'),
+                  ),
+                  if (state.isLocalNetworkDenied) ...[
+                    const SizedBox(width: 4),
+                    TextButton.icon(
+                      onPressed: () => unawaited(
+                        LocalNetworkPermissionService.openAppSettings(),
+                      ),
+                      icon: const Icon(Icons.settings_rounded, size: 16),
+                      label: const Text('Open Settings'),
+                      style: TextButton.styleFrom(
+                        foregroundColor: theme.colorScheme.onErrorContainer,
+                        visualDensity: VisualDensity.compact,
+                      ),
+                    ),
+                  ],
+                  const SizedBox(width: 4),
+                  FilledButton.tonalIcon(
+                    onPressed: () =>
+                        unawaited(_openConfigure(routerId, controller)),
+                    icon: const Icon(Icons.tune_rounded, size: 16),
+                    label: Text(l10n?.sshConfigureBtn ?? 'Configure'),
+                    style: FilledButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                    ),
                   ),
                 ],
               ),
@@ -1303,6 +1641,15 @@ class _SshConsoleScreenState extends ConsumerState<SshConsoleScreen>
                         label: Text(l10n?.sshTerminalReconnect ?? 'Reconnect'),
                         onPressed: () => controller.reconnect(),
                       ),
+                      if (hasSessionError) ...[
+                        const SizedBox(width: 4),
+                        TextButton.icon(
+                          icon: const Icon(Icons.tune_rounded, size: 16),
+                          label: Text(l10n?.sshConfigureBtn ?? 'Configure'),
+                          onPressed: () =>
+                              unawaited(_openConfigure(routerId, controller)),
+                        ),
+                      ],
                     ],
                   ],
                 ),

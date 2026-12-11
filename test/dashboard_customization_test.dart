@@ -134,4 +134,144 @@ void main() {
       },
     );
   });
+
+  group('Quick Actions Order Preferences', () {
+    test('defaultQuickActions and defaultQuickActionsOrder exclude logout', () {
+      expect(
+        DashboardPreferences.defaultQuickActions,
+        equals(const {'reboot', 'flush_dns', 'guest_wifi', 'vpn', 'refresh'}),
+      );
+      expect(
+        DashboardPreferences.defaultQuickActionsOrder,
+        equals(<String>['reboot', 'flush_dns', 'guest_wifi', 'vpn', 'refresh']),
+      );
+
+      final prefs = DashboardPreferences();
+      expect(prefs.enabledQuickActions, isNot(contains('logout')));
+      expect(
+        prefs.quickActionsOrder,
+        equals(DashboardPreferences.defaultQuickActionsOrder),
+      );
+    });
+
+    test('quickActionsOrder serializes and deserializes round-trip', () {
+      const customOrder = <String>[
+        'refresh',
+        'vpn',
+        'guest_wifi',
+        'flush_dns',
+        'reboot',
+      ];
+      final original = DashboardPreferences(
+        enabledQuickActions: const {'refresh', 'reboot'},
+        quickActionsOrder: customOrder,
+      );
+
+      final json = original.toJson();
+      expect(json['quickActionsOrder'], equals(customOrder));
+
+      final restored = DashboardPreferences.fromJson(json);
+      expect(restored.quickActionsOrder, equals(customOrder));
+      expect(restored.enabledQuickActions, equals(const {'refresh', 'reboot'}));
+    });
+
+    test(
+      'copyWith updates quickActionsOrder and sanitizes invalid/duplicate IDs',
+      () {
+        final prefs = DashboardPreferences();
+        final updated = prefs.copyWith(
+          quickActionsOrder: const [
+            'refresh',
+            'logout',
+            'unknown_action',
+            'refresh',
+            'vpn',
+          ],
+        );
+
+        expect(
+          updated.quickActionsOrder,
+          equals(<String>[
+            'refresh',
+            'vpn',
+            'reboot',
+            'flush_dns',
+            'guest_wifi',
+          ]),
+        );
+
+        // Omitting quickActionsOrder preserves previous custom order
+        final toggled = updated.copyWith(showQuickActions: true);
+        expect(toggled.quickActionsOrder, equals(updated.quickActionsOrder));
+        expect(toggled.showQuickActions, isTrue);
+      },
+    );
+
+    test(
+      'fromJson falls back cleanly for legacy JSON without quickActionsOrder and strips removed logout ID',
+      () {
+        final legacyJson = <String, dynamic>{
+          'showQuickActions': true,
+          'enabledQuickActions': ['reboot', 'vpn', 'logout'],
+          'quickActionsOrder': ['logout', 'vpn', 'refresh'],
+        };
+
+        final restored = DashboardPreferences.fromJson(legacyJson);
+        expect(restored.enabledQuickActions, equals(const {'reboot', 'vpn'}));
+        expect(
+          restored.quickActionsOrder,
+          equals(<String>[
+            'vpn',
+            'refresh',
+            'reboot',
+            'flush_dns',
+            'guest_wifi',
+          ]),
+        );
+      },
+    );
+
+    test(
+      'fromJson appends missing actions and deduplicates partial quickActionsOrder and cardOrder',
+      () {
+        final partialJson = <String, dynamic>{
+          'cardOrder': [
+            'system_modules',
+            'bogus_card',
+            'system_modules',
+            'quick_actions',
+          ],
+          'quickActionsOrder': [
+            'refresh',
+            'bogus_action',
+            'refresh',
+            'guest_wifi',
+          ],
+        };
+
+        final restored = DashboardPreferences.fromJson(partialJson);
+        expect(restored.cardOrder.first, equals('system_modules'));
+        expect(restored.cardOrder[1], equals('quick_actions'));
+        expect(
+          restored.cardOrder.length,
+          equals(DashboardPreferences.defaultCardOrder.length),
+        );
+        expect(
+          restored.cardOrder,
+          containsAll(DashboardPreferences.defaultCardOrder),
+        );
+
+        expect(
+          restored.quickActionsOrder,
+          equals(<String>[
+            'refresh',
+            'guest_wifi',
+            'reboot',
+            'flush_dns',
+            'vpn',
+          ]),
+        );
+      },
+    );
+  });
 }

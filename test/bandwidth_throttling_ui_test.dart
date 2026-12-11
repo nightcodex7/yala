@@ -31,9 +31,8 @@ class _ThrottlingFakeApiService extends MockApiService {
   checkBandwidthThrottlingPrerequisites(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async {
+    bool useHttps,
+  ) async {
     prereqProbeCount++;
     return prereqsToReturn;
   }
@@ -45,7 +44,6 @@ class _ThrottlingFakeApiService extends MockApiService {
     bool useHttps, {
     required List<ClientSpeedLimit> limits,
     required RouterCapabilities capabilities,
-    BuildContext? context,
   }) async {
     applyCallCount++;
     if (!applyResultToReturn.isSuccess) {
@@ -57,7 +55,6 @@ class _ThrottlingFakeApiService extends MockApiService {
       useHttps,
       limits: limits,
       capabilities: capabilities,
-      context: context,
     );
   }
 
@@ -68,7 +65,6 @@ class _ThrottlingFakeApiService extends MockApiService {
     bool useHttps, {
     required List<ClientSpeedLimit> limits,
     required RouterCapabilities capabilities,
-    BuildContext? context,
   }) async {
     final res = await applyClientSpeedLimitsDetailed(
       ipAddress,
@@ -76,7 +72,6 @@ class _ThrottlingFakeApiService extends MockApiService {
       useHttps,
       limits: limits,
       capabilities: capabilities,
-      context: context,
     );
     return res.isSuccess;
   }
@@ -89,7 +84,6 @@ class _ThrottlingFakeApiService extends MockApiService {
     required String config,
     required String section,
     required Map<String, dynamic> values,
-    BuildContext? context,
   }) async {
     if (config == 'firewall' &&
         values['flow_offloading'] == '0' &&

@@ -27,17 +27,15 @@ class _NoNlbwmonMockApiService extends MockApiService {
   Future<bool> checkNlbwmonInstalled(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async => installed;
+    bool useHttps,
+  ) async => installed;
 
   @override
   Future<List<String>> fetchNlbwmonPeriods(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async => installed ? const ['2026-11-01'] : const [];
+    bool useHttps,
+  ) async => installed ? const ['2026-11-01'] : const [];
 
   @override
   Future<NlbwmonReport?> fetchNlbwmonData(
@@ -46,16 +44,14 @@ class _NoNlbwmonMockApiService extends MockApiService {
     bool useHttps, {
     String groupBy = 'mac',
     String? period,
-    BuildContext? context,
   }) async => null;
 
   @override
   Future<List<ConntrackFlow>?> fetchConntrackFlows(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  }) async => const <ConntrackFlow>[];
+    bool useHttps,
+  ) async => const <ConntrackFlow>[];
 }
 
 class _StubAuthService implements IAuthService {

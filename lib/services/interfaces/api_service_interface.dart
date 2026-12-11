@@ -2,7 +2,6 @@
 // Copyright (C) 2025-2026 cogwheel0
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import 'package:flutter/material.dart';
 import 'package:yet_another_luci_app/modules/parental_controls/models/parental_profile.dart';
 import 'package:yet_another_luci_app/modules/services_system/models/ddns_info.dart';
 import 'package:yet_another_luci_app/modules/sqm/models/sqm_queue.dart';
@@ -22,20 +21,118 @@ import 'package:yet_another_luci_app/models/rpc_result.dart';
 import 'package:yet_another_luci_app/models/router_capabilities.dart';
 import 'package:yet_another_luci_app/modules/firewall_security/models/firewall_info.dart';
 
-enum AuthStatus { success, invalidCredentials, unreachable, unknownError }
+enum AuthStatus {
+  success,
+  invalidCredentials,
+  unreachable,
+  missingUbusEndpoint,
+  tlsError,
+  unknownError,
+}
+
+enum AuthFailureCause {
+  invalidCredentials,
+  missingUbusEndpoint,
+  tlsCertificateRejected,
+  tlsHandshakeFailed,
+  proxyError,
+  timeout,
+  serverError,
+  httpsRequired,
+  unsafeRedirect,
+  hostUnreachable,
+}
+
+enum AuthErrorHint {
+  none,
+  connectionRefused,
+  permissionBlocked,
+  hostTimeout,
+  proxyGateway,
+  tlsUnsupportedCurve,
+  tlsKeyUsage,
+  tlsCertificateUntrusted,
+  httpsRedirectRequired,
+  unsafeRedirectDowngrade,
+  unsafeRedirectCrossHost,
+  unsafeRedirectTooManyHops,
+}
+
+/// Sanitizes technical failure tokens so passwords, full URLs, IP addresses,
+/// hostnames, and session secrets can never reach UI, logs, exports, or clipboard.
+class AuthDiagnosticsSanitizer {
+  const AuthDiagnosticsSanitizer._();
+
+  static final RegExp _safeTokenRegex = RegExp(r'^[A-Z0-9_.-]{1,48}$');
+  static final RegExp _ipv4Regex = RegExp(r'\b\d{1,3}(?:\.\d{1,3}){3}\b');
+  static final RegExp _ipv6Regex = RegExp(r'[0-9a-fA-F:]{3,}:[0-9a-fA-F:]*');
+  static final RegExp _sensitiveWordRegex = RegExp(
+    r'(password|passwd|secret|sysauth|stok|cookie|authorization|bearer|username|user=|pass=|http://|https://|://|@)',
+    caseSensitive: false,
+  );
+
+  /// Validates and canonicalizes [raw] into a short diagnostic token (e.g.
+  /// `TLS_HANDSHAKE_FAILED`, `ECONNREFUSED`, `EPERM`), returning `null` if it
+  /// looks unsafe, too long, or contains sensitive data.
+  static String? sanitizeTechnicalDetail(String? raw) {
+    if (raw == null) return null;
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return null;
+    if (_sensitiveWordRegex.hasMatch(trimmed) ||
+        _ipv4Regex.hasMatch(trimmed) ||
+        _ipv6Regex.hasMatch(trimmed)) {
+      return null;
+    }
+    final upper = trimmed.toUpperCase();
+    if (!_safeTokenRegex.hasMatch(upper)) {
+      return null;
+    }
+    return upper;
+  }
+
+  /// Redacts URLs, IPv4/IPv6 literals, credentials, and query/token values from
+  /// freeform strings before logging, exporting, or copying diagnostics.
+  static String redactSensitiveText(String raw) {
+    if (raw.isEmpty) return raw;
+    var out = raw.replaceAll(
+      RegExp(r'https?://[^\s,;)\]]+', caseSensitive: false),
+      '[REDACTED_URL]',
+    );
+    out = out.replaceAll(
+      RegExp(
+        r'\b(password|passwd|secret|sysauth|stok|cookie|authorization|username)\b\s*[:=]\s*[^\s,;&)]+',
+        caseSensitive: false,
+      ),
+      r'$1=[REDACTED]',
+    );
+    out = out.replaceAll(_ipv4Regex, '[REDACTED_IP]');
+    out = out.replaceAll(_ipv6Regex, '[REDACTED_IP]');
+    return out;
+  }
+}
 
 class AuthResult {
   final AuthStatus status;
   final String? token;
   final bool actualUseHttps;
   final String? errorMessage;
+  final AuthFailureCause? failureCause;
+  final AuthErrorHint errorHint;
+  final String? technicalDetail;
 
   const AuthResult({
     required this.status,
     this.token,
     this.actualUseHttps = false,
     this.errorMessage,
+    this.failureCause,
+    this.errorHint = AuthErrorHint.none,
+    this.technicalDetail,
   });
+
+  /// Returns [technicalDetail] only if it strictly passes sanitization.
+  String? get sanitizedTechnicalDetail =>
+      AuthDiagnosticsSanitizer.sanitizeTechnicalDetail(technicalDetail);
 
   factory AuthResult.success(String token, {bool actualUseHttps = false}) =>
       AuthResult(
@@ -47,13 +144,53 @@ class AuthResult {
   factory AuthResult.invalidCredentials([String? message]) => AuthResult(
     status: AuthStatus.invalidCredentials,
     errorMessage: message ?? 'Invalid username or password',
+    failureCause: AuthFailureCause.invalidCredentials,
   );
 
-  factory AuthResult.unreachable([String? message]) => AuthResult(
+  factory AuthResult.unreachable([
+    String? message,
+    AuthFailureCause failureCause = AuthFailureCause.hostUnreachable,
+    AuthErrorHint errorHint = AuthErrorHint.none,
+    String? technicalDetail,
+  ]) => AuthResult(
     status: AuthStatus.unreachable,
     errorMessage:
         message ??
         'Router unreachable. Check network connection and IP address.',
+    failureCause: failureCause,
+    errorHint: errorHint,
+    technicalDetail: AuthDiagnosticsSanitizer.sanitizeTechnicalDetail(
+      technicalDetail,
+    ),
+  );
+
+  factory AuthResult.tlsError({
+    AuthFailureCause failureCause = AuthFailureCause.tlsHandshakeFailed,
+    AuthErrorHint errorHint = AuthErrorHint.none,
+    String? message,
+    String? technicalDetail,
+  }) => AuthResult(
+    status: AuthStatus.tlsError,
+    errorMessage:
+        message ??
+        'Secure HTTPS connection failed. The router TLS handshake or certificate could not be verified.',
+    failureCause: failureCause,
+    errorHint: errorHint,
+    technicalDetail: AuthDiagnosticsSanitizer.sanitizeTechnicalDetail(
+      technicalDetail,
+    ),
+  );
+
+  factory AuthResult.missingUbusEndpoint({
+    bool actualUseHttps = false,
+    String? message,
+  }) => AuthResult(
+    status: AuthStatus.missingUbusEndpoint,
+    actualUseHttps: actualUseHttps,
+    errorMessage:
+        message ??
+        'LuCI login succeeded, but no HTTP /ubus RPC endpoint was found. Install the "uhttpd-mod-ubus" package on the router.',
+    failureCause: AuthFailureCause.missingUbusEndpoint,
   );
 
   factory AuthResult.unknownError(String message) =>
@@ -98,16 +235,14 @@ abstract class IApiService {
     String ipAddress,
     String username,
     String password,
-    bool useHttps, {
-    BuildContext? context,
-  });
+    bool useHttps,
+  );
   Future<String> login(
     String ipAddress,
     String username,
     String password,
-    bool useHttps, {
-    BuildContext? context,
-  });
+    bool useHttps,
+  );
   Future<dynamic> call(
     String ipAddress,
     String sysauth,
@@ -115,7 +250,6 @@ abstract class IApiService {
     required String object,
     required String method,
     Map<String, dynamic>? params,
-    BuildContext? context,
   });
   // Simplified call method for reviewer mode
   Future<dynamic> callSimple(
@@ -123,18 +257,12 @@ abstract class IApiService {
     String method,
     Map<String, dynamic> params,
   );
-  Future<bool> reboot(
-    String ipAddress,
-    String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  });
+  Future<bool> reboot(String ipAddress, String sysauth, bool useHttps);
   Future<Map<String, dynamic>?> fetchWireGuardPeers({
     required String ipAddress,
     required String sysauth,
     required bool useHttps,
     required String interface,
-    BuildContext? context,
   });
   Future<Map<String, Set<String>>> fetchAssociatedStations();
   Future<List<String>> fetchAssociatedStationsWithContext({
@@ -142,26 +270,22 @@ abstract class IApiService {
     required String sysauth,
     required bool useHttps,
     required String interface,
-    BuildContext? context,
   });
   Future<Map<String, Set<String>>> fetchAllAssociatedWirelessMacsWithContext({
     required String ipAddress,
     required String sysauth,
     required bool useHttps,
-    BuildContext? context,
   });
   Future<Map<String, List<Map<String, dynamic>>>>
   fetchAllAssociatedWirelessStationsWithDetailsContext({
     required String ipAddress,
     required String sysauth,
     required bool useHttps,
-    BuildContext? context,
   });
   Future<Map<String, Map<String, dynamic>>> fetchHostHintsWithContext({
     required String ipAddress,
     required String sysauth,
     required bool useHttps,
-    BuildContext? context,
   });
   Future<dynamic> uciSet(
     String ipAddress,
@@ -170,27 +294,23 @@ abstract class IApiService {
     required String config,
     required String section,
     required Map<String, String> values,
-    BuildContext? context,
   });
   Future<List<String>> fetchNetworkInterfaces({
     required String ipAddress,
     required String sysauth,
     required bool useHttps,
-    BuildContext? context,
   });
   Future<dynamic> uciCommit(
     String ipAddress,
     String sysauth,
     bool useHttps, {
     required String config,
-    BuildContext? context,
   });
   Future<dynamic> uciRevert(
     String ipAddress,
     String sysauth,
     bool useHttps, {
     required String config,
-    BuildContext? context,
   });
   Future<bool> uciApply(
     String ipAddress,
@@ -212,7 +332,6 @@ abstract class IApiService {
     String sysauth,
     bool useHttps, {
     required String command,
-    BuildContext? context,
   });
   bool execSucceeded(dynamic res);
   Future<bool> disconnectWirelessClient(
@@ -222,7 +341,6 @@ abstract class IApiService {
     required String macAddress,
     String? iface,
     int banTimeSeconds = 300,
-    BuildContext? context,
   });
   Future<bool> setSsidEnabled(
     String ipAddress,
@@ -230,7 +348,6 @@ abstract class IApiService {
     bool useHttps, {
     required String ifaceSection,
     required bool enabled,
-    BuildContext? context,
   });
   Future<bool> toggleWirelessRadio(
     String ipAddress,
@@ -238,7 +355,6 @@ abstract class IApiService {
     bool useHttps, {
     required String radioName,
     required bool enabled,
-    BuildContext? context,
   });
   Future<bool> updateWirelessInterfaceConfig(
     String ipAddress,
@@ -247,7 +363,6 @@ abstract class IApiService {
     required String sectionName,
     required Map<String, String> values,
     List<String>? deleteOptions,
-    BuildContext? context,
   });
   Future<bool> revertWirelessInterfaceConfig(
     String ipAddress,
@@ -255,7 +370,6 @@ abstract class IApiService {
     bool useHttps, {
     required String sectionName,
     required Map<String, String> priorValues,
-    BuildContext? context,
   });
   Future<bool> updateWirelessRadioConfig(
     String ipAddress,
@@ -264,7 +378,6 @@ abstract class IApiService {
     required String sectionName,
     required Map<String, String> values,
     List<String>? deleteOptions,
-    BuildContext? context,
   });
   Future<bool> revertWirelessRadioConfig(
     String ipAddress,
@@ -272,7 +385,6 @@ abstract class IApiService {
     bool useHttps, {
     required String sectionName,
     required Map<String, String> priorValues,
-    BuildContext? context,
   });
   Future<bool> addWirelessInterface(
     String ipAddress,
@@ -284,14 +396,12 @@ abstract class IApiService {
     required String key,
     required String network,
     Map<String, String>? extraOptions,
-    BuildContext? context,
   });
   Future<bool> deleteWirelessInterface(
     String ipAddress,
     String sysauth,
     bool useHttps, {
     required String sectionName,
-    BuildContext? context,
   });
   Future<bool> updateInterfaceDhcpConfig(
     String ipAddress,
@@ -299,7 +409,6 @@ abstract class IApiService {
     bool useHttps, {
     required String interface,
     required Map<String, dynamic> values,
-    BuildContext? context,
   });
   Future<bool> provisionGuestNetwork(
     String ipAddress,
@@ -335,7 +444,6 @@ abstract class IApiService {
     // MAC filtering
     String? macfilter,
     List<String>? maclist,
-    BuildContext? context,
   });
   Future<bool> setWifiAccessControl(
     String ipAddress,
@@ -343,35 +451,30 @@ abstract class IApiService {
     bool useHttps, {
     required Map<String, List<String>> maclistByIface,
     required Map<String, String> macfilterByIface,
-    BuildContext? context,
   });
   Future<bool> confirmWifiAccessControl(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  });
+    bool useHttps,
+  );
   Future<bool> revertWifiAccessControl(
     String ipAddress,
     String sysauth,
     bool useHttps, {
     required Map<String, List<String>> maclistByIface,
     required Map<String, String> macfilterByIface,
-    BuildContext? context,
   });
   Future<bool> autoFixPermissions(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  });
+    bool useHttps,
+  );
   Future<bool> manageServiceAction(
     String ipAddress,
     String sysauth,
     bool useHttps, {
     required String serviceName,
     required String action,
-    BuildContext? context,
   });
   Future<bool> pauseClientInternet(
     String ipAddress,
@@ -379,49 +482,42 @@ abstract class IApiService {
     bool useHttps, {
     required String macAddress,
     required bool pause,
-    BuildContext? context,
   });
   Future<bool> addFirewallPortForward(
     String ipAddress,
     String sysauth,
     bool useHttps, {
     required FirewallPortForwarding portForward,
-    BuildContext? context,
   });
   Future<bool> updateFirewallPortForward(
     String ipAddress,
     String sysauth,
     bool useHttps, {
     required FirewallPortForwarding portForward,
-    BuildContext? context,
   });
   Future<bool> deleteFirewallPortForward(
     String ipAddress,
     String sysauth,
     bool useHttps, {
     required String sectionKey,
-    BuildContext? context,
   });
   Future<bool> addFirewallCustomRule(
     String ipAddress,
     String sysauth,
     bool useHttps, {
     required FirewallCustomRule rule,
-    BuildContext? context,
   });
   Future<bool> updateFirewallCustomRule(
     String ipAddress,
     String sysauth,
     bool useHttps, {
     required FirewallCustomRule rule,
-    BuildContext? context,
   });
   Future<bool> deleteFirewallCustomRule(
     String ipAddress,
     String sysauth,
     bool useHttps, {
     required String sectionKey,
-    BuildContext? context,
   });
   Future<bool> reorderFirewallCustomRules(
     String ipAddress,
@@ -430,7 +526,6 @@ abstract class IApiService {
     required String targetSectionKey,
     required String siblingSectionKey,
     required List<String> expectedRuleOrder,
-    BuildContext? context,
   });
   Future<bool> applyPerDeviceNetworkAccessPolicy(
     String ipAddress,
@@ -438,7 +533,6 @@ abstract class IApiService {
     bool useHttps, {
     required NetworkAccessPolicy policy,
     required RouterCapabilities capabilities,
-    BuildContext? context,
   });
   Future<bool> applyClientSpeedLimits(
     String ipAddress,
@@ -446,7 +540,6 @@ abstract class IApiService {
     bool useHttps, {
     required List<ClientSpeedLimit> limits,
     required RouterCapabilities capabilities,
-    BuildContext? context,
   });
 
   /// Detailed version of [applyClientSpeedLimits] that returns a structured
@@ -462,7 +555,6 @@ abstract class IApiService {
     bool useHttps, {
     required List<ClientSpeedLimit> limits,
     required RouterCapabilities capabilities,
-    BuildContext? context,
   });
 
   /// Probes the router for bandwidth throttling prerequisites concurrently:
@@ -476,9 +568,8 @@ abstract class IApiService {
   checkBandwidthThrottlingPrerequisites(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  });
+    bool useHttps,
+  );
 
   /// Read-only runtime probe for hardware/software flow offloading support
   /// (`luci.getFeatures`, MediaTek PPE debugfs, `wed_enable`, active `fw4`
@@ -486,15 +577,13 @@ abstract class IApiService {
   Future<FlowOffloadingRuntimeProbe> probeFlowOffloadingRuntime(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  });
+    bool useHttps,
+  );
   Future<Set<int>> discoverManagementPorts(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  });
+    bool useHttps,
+  );
   Future<bool> banWirelessClient(
     String ipAddress,
     String sysauth,
@@ -502,22 +591,19 @@ abstract class IApiService {
     required String macAddress,
     String? iface,
     int banTimeSeconds = 300,
-    BuildContext? context,
   });
   Future<bool> unbanWirelessClient(
     String ipAddress,
     String sysauth,
     bool useHttps, {
     required String macAddress,
-    BuildContext? context,
   });
   Future<Map<String, List<Map<String, dynamic>>>>
   fetchRestrictedAndBannedClientsLive(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  });
+    bool useHttps,
+  );
   Future<bool> addStaticLease(
     String ipAddress,
     String sysauth,
@@ -528,7 +614,6 @@ abstract class IApiService {
     String? targetIp6,
     String? duid,
     String? leaseTime,
-    BuildContext? context,
   });
   Future<bool> deleteStaticLease(
     String ipAddress,
@@ -538,89 +623,76 @@ abstract class IApiService {
     String? targetIp,
     String? hostname,
     String? duid,
-    BuildContext? context,
   });
   Future<bool> refreshClientConnection(
     String ipAddress,
     String sysauth,
     bool useHttps, {
     required String macAddress,
-    BuildContext? context,
   });
   Future<int> deleteUnusedDhcpLeases(
     String ipAddress,
     String sysauth,
     bool useHttps, {
     required List<String> macsToFlush,
-    BuildContext? context,
   });
   Future<Map<String, String?>> fetchPublicIps(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  });
+    bool useHttps,
+  );
   Future<bool> forceRefreshDhcpLeases(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  });
+    bool useHttps,
+  );
   Future<bool> saveCronJobs(
     String ipAddress,
     String sysauth,
     bool useHttps, {
     required List<String> cronLines,
-    BuildContext? context,
   });
   Future<bool> saveDdnsInstance(
     String ipAddress,
     String sysauth,
     bool useHttps, {
     required DdnsInstance instance,
-    BuildContext? context,
   });
   Future<bool> deleteDdnsInstance(
     String ipAddress,
     String sysauth,
     bool useHttps, {
     required String instanceName,
-    BuildContext? context,
   });
   Future<DdnsValidationResult> testDdnsConfiguration(
     String ipAddress,
     String sysauth,
     bool useHttps, {
     required DdnsInstance instance,
-    BuildContext? context,
   });
   Future<bool> toggleGlobalDdns(
     String ipAddress,
     String sysauth,
     bool useHttps, {
     required bool enable,
-    BuildContext? context,
   });
   Future<bool> saveSqmQueue(
     String ipAddress,
     String sysauth,
     bool useHttps, {
     required SqmQueue queue,
-    BuildContext? context,
   });
   Future<bool> deleteSqmQueue(
     String ipAddress,
     String sysauth,
     bool useHttps, {
     required String sectionName,
-    BuildContext? context,
   });
   Future<bool> toggleSqmService(
     String ipAddress,
     String sysauth,
     bool useHttps, {
     required bool enable,
-    BuildContext? context,
   });
 
   /// Fetches hardware-supported encryptions and ciphers from iwinfo for a wireless device
@@ -631,7 +703,6 @@ abstract class IApiService {
     required String ipAddress,
     required String sysauth,
     required bool useHttps,
-    BuildContext? context,
   });
 
   /// Fetches physical radio hardware capabilities (countrylist, freqlist, htmodelist, txpowerlist) from iwinfo for a wireless radio
@@ -640,15 +711,13 @@ abstract class IApiService {
     required String ipAddress,
     required String sysauth,
     required bool useHttps,
-    BuildContext? context,
   });
 
   Future<int> migrateAnonymousWirelessSections(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  });
+    bool useHttps,
+  );
 
   Future<bool> applyParentalProfileDns(
     String ipAddress,
@@ -657,22 +726,19 @@ abstract class IApiService {
     required String profileId,
     required List<String> macAddresses,
     required List<String>? dnsServers,
-    BuildContext? context,
   });
 
   Future<List<ParentalProfile>?> fetchParentalProfiles(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  });
+    bool useHttps,
+  );
 
   Future<bool> saveParentalProfile(
     String ipAddress,
     String sysauth,
     bool useHttps, {
     required ParentalProfile profile,
-    BuildContext? context,
   });
 
   Future<bool> deleteParentalProfile(
@@ -680,16 +746,14 @@ abstract class IApiService {
     String sysauth,
     bool useHttps, {
     required String profileId,
-    BuildContext? context,
   });
 
   /// Installs the native lightweight OpenWrt temperature RPC handler and ACL rule
   Future<bool> installNativeTemperatureHandler(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  });
+    bool useHttps,
+  );
 
   /// Executes ping command on router via rpcd file.exec
   Future<PingResult> executePing(
@@ -700,7 +764,6 @@ abstract class IApiService {
     int count = 3,
     int timeoutSec = 2,
     bool isIpv6 = false,
-    BuildContext? context,
   });
 
   /// Executes traceroute on router via rpcd file.exec
@@ -712,7 +775,6 @@ abstract class IApiService {
     int maxHops = 15,
     int timeoutSec = 1,
     bool isIpv6 = false,
-    BuildContext? context,
   });
 
   /// Executes DNS resolution check via rpcd file.exec (nslookup)
@@ -722,40 +784,35 @@ abstract class IApiService {
     bool useHttps, {
     required String host,
     String? server,
-    BuildContext? context,
   });
 
   /// Tests router WAN internet reachability (gateway, public DNS, and DNS lookup)
   Future<InternetReachability> testInternetReachability(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  });
+    bool useHttps,
+  );
 
   /// Fetches the kernel routing table via ip -4 route
   Future<List<RouteEntry>> fetchRoutingTable(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  });
+    bool useHttps,
+  );
 
   /// Fetches the ARP neighbor table via ip -4 neigh
   Future<List<NeighborEntry>> fetchNeighborTable(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  });
+    bool useHttps,
+  );
 
   /// Fetches conntrack table count and max
   Future<ConntrackInfo?> fetchConntrackInfo(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  });
+    bool useHttps,
+  );
 
   /// Fetches parsed connection-tracking 5-tuple flow entries from
   /// `/proc/net/nf_conntrack` (or `/proc/net/ip_conntrack` / CGI fallback).
@@ -764,33 +821,29 @@ abstract class IApiService {
   Future<List<ConntrackFlow>?> fetchConntrackFlows(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  });
+    bool useHttps,
+  );
 
   /// Generates a full diagnostic report bundle
   Future<DiagnosticReport> generateFullDiagnosticReport(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  });
+    bool useHttps,
+  );
 
   /// Flushes DNS resolver cache (dnsmasq / unbound / smartdns) and reloads local hosts
   Future<FlushDnsResult> flushDns(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  });
+    bool useHttps,
+  );
 
   /// Reloads the dnsmasq service (DHCP & DNS) to apply configuration changes and refresh service state.
   Future<DnsmasqServiceResult> reloadDnsmasq(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  });
+    bool useHttps,
+  );
 
   /// Fetches system log entries (logread / syslog) from the router.
   Future<LogFetchResult> fetchSyslog(
@@ -798,7 +851,6 @@ abstract class IApiService {
     String sysauth,
     bool useHttps, {
     int lines = 200,
-    BuildContext? context,
   });
 
   /// Fetches kernel log entries (dmesg ring buffer) from the router.
@@ -807,7 +859,6 @@ abstract class IApiService {
     String sysauth,
     bool useHttps, {
     int lines = 200,
-    BuildContext? context,
   });
 
   /// Executes a system command directly via LuCI's streaming CGI endpoint (/cgi-bin/cgi-exec)
@@ -819,7 +870,6 @@ abstract class IApiService {
     required String command,
     List<String>? params,
     int stderr = 0,
-    BuildContext? context,
   });
 
   /// Fetches native time-series traffic stats from LuCI's luci-bwc daemon
@@ -830,16 +880,14 @@ abstract class IApiService {
     bool useHttps, {
     required String mode,
     String? device,
-    BuildContext? context,
   });
 
   /// Checks if nlbwmon (Netlink Bandwidth Monitor) is installed and available
   Future<bool> checkNlbwmonInstalled(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  });
+    bool useHttps,
+  );
 
   /// Fetches persistent per-client traffic accounting from nlbwmon
   Future<NlbwmonReport?> fetchNlbwmonData(
@@ -848,33 +896,29 @@ abstract class IApiService {
     bool useHttps, {
     String groupBy = 'mac',
     String? period,
-    BuildContext? context,
   });
 
   /// Fetches list of available historical database periods from nlbwmon
   Future<List<String>> fetchNlbwmonPeriods(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  });
+    bool useHttps,
+  );
 
   /// Sets the router system hostname in UCI (/etc/config/system) and applies changes.
   Future<bool> setRouterHostname(
     String ipAddress,
     String sysauth,
     bool useHttps,
-    String newHostname, {
-    BuildContext? context,
-  });
+    String newHostname,
+  );
 
   /// Retrieves the list of globally blocked domains in dnsmasq via UCI (`dhcp.@dnsmasq[*].address`).
   Future<List<String>> getDnsmasqBlockedDomains(
     String ipAddress,
     String sysauth,
-    bool useHttps, {
-    BuildContext? context,
-  });
+    bool useHttps,
+  );
 
   /// Adds a domain to the global blocked list in dnsmasq via UCI (`dhcp.@dnsmasq.address`).
   ///
@@ -884,9 +928,8 @@ abstract class IApiService {
     String ipAddress,
     String sysauth,
     bool useHttps,
-    String domain, {
-    BuildContext? context,
-  });
+    String domain,
+  );
 
   /// Removes a domain from the global blocked list in dnsmasq via UCI (`dhcp.@dnsmasq.address`).
   ///
@@ -896,7 +939,6 @@ abstract class IApiService {
     String ipAddress,
     String sysauth,
     bool useHttps,
-    String domain, {
-    BuildContext? context,
-  });
+    String domain,
+  );
 }

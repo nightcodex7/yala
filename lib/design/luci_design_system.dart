@@ -6,7 +6,8 @@ import 'dart:ui' show DisplayFeatureType;
 import 'package:dynamic_color/dynamic_color.dart';
 export 'package:dynamic_color/dynamic_color.dart';
 import 'package:flutter/material.dart';
-import 'package:google_fonts/google_fonts.dart';
+import 'package:yet_another_luci_app/design/luci_theme_resolver.dart';
+export 'package:yet_another_luci_app/design/luci_theme_resolver.dart';
 
 /// Standardized color tokens for throughput and data streams
 class LuciColors {
@@ -55,6 +56,10 @@ class LuciColors {
   /// WCAG AA contrast across light and dark card surfaces.
   static Color accessibleRx(BuildContext context) {
     final theme = Theme.of(context);
+    final tokens = theme.extension<LuciAppearanceTokens>();
+    if (tokens != null && tokens.isEnhancedPath) {
+      return tokens.rxData;
+    }
     final base = theme.brightness == Brightness.dark
         ? const Color(0xFFFB923C)
         : const Color(0xFFC2410C);
@@ -65,6 +70,10 @@ class LuciColors {
   /// WCAG AA contrast across light and dark card surfaces.
   static Color accessibleTx(BuildContext context) {
     final theme = Theme.of(context);
+    final tokens = theme.extension<LuciAppearanceTokens>();
+    if (tokens != null && tokens.isEnhancedPath) {
+      return tokens.txData;
+    }
     final base = theme.brightness == Brightness.dark
         ? const Color(0xFF60A5FA)
         : const Color(0xFF1D4ED8);
@@ -96,45 +105,64 @@ class LuciStatusColors {
   /// Info status color
   static const Color info = Color(0xFF3B82F6);
 
+  static LuciAppearanceTokens? _enhancedTokens(BuildContext context) {
+    final tokens = Theme.of(context).extension<LuciAppearanceTokens>();
+    return (tokens != null && tokens.isEnhancedPath) ? tokens : null;
+  }
+
   /// Dynamically harmonized connected color
   static Color connectedColor(BuildContext context) =>
+      _enhancedTokens(context)?.success.accent ??
       connected.harmonizeWith(Theme.of(context).colorScheme.primary);
 
   /// Dynamically harmonized connection dot color
   static Color connectionDotColor(BuildContext context) =>
+      _enhancedTokens(context)?.success.accent ??
       connectionDot.harmonizeWith(Theme.of(context).colorScheme.primary);
 
   /// Dynamically harmonized warning color
   static Color warningColor(BuildContext context) =>
+      _enhancedTokens(context)?.warning.accent ??
       warning.harmonizeWith(Theme.of(context).colorScheme.primary);
 
   /// Error color from dynamic theme
   static Color errorColor(BuildContext context) =>
+      _enhancedTokens(context)?.error.accent ??
       Theme.of(context).colorScheme.error;
 
   /// Dynamically harmonized info color
   static Color infoColor(BuildContext context) =>
+      _enhancedTokens(context)?.info.accent ??
       info.harmonizeWith(Theme.of(context).colorScheme.primary);
 
   /// Inactive color from dynamic theme outline
   static Color inactiveColor(BuildContext context) =>
+      _enhancedTokens(context)?.controlOutline ??
       Theme.of(context).colorScheme.outline;
 
   static Color successBg(BuildContext context) =>
+      _enhancedTokens(context)?.success.background ??
       connectedColor(context).withValues(alpha: 0.15);
   static Color successBorder(BuildContext context) =>
+      _enhancedTokens(context)?.success.border ??
       connectedColor(context).withValues(alpha: 0.4);
   static Color successText(BuildContext context) {
+    final enhanced = _enhancedTokens(context);
+    if (enhanced != null) return enhanced.success.foreground;
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final base = isDark ? const Color(0xFF4ADE80) : const Color(0xFF15803D);
     return base.harmonizeWith(Theme.of(context).colorScheme.primary);
   }
 
   static Color errorBg(BuildContext context) =>
+      _enhancedTokens(context)?.error.background ??
       Theme.of(context).colorScheme.error.withValues(alpha: 0.15);
   static Color errorBorder(BuildContext context) =>
+      _enhancedTokens(context)?.error.border ??
       Theme.of(context).colorScheme.error.withValues(alpha: 0.4);
   static Color errorText(BuildContext context) {
+    final enhanced = _enhancedTokens(context);
+    if (enhanced != null) return enhanced.error.foreground;
     final isDark = Theme.of(context).brightness == Brightness.dark;
     return isDark
         ? const Color(0xFFF87171)
@@ -142,20 +170,28 @@ class LuciStatusColors {
   }
 
   static Color warningBg(BuildContext context) =>
+      _enhancedTokens(context)?.warning.background ??
       warningColor(context).withValues(alpha: 0.15);
   static Color warningBorder(BuildContext context) =>
+      _enhancedTokens(context)?.warning.border ??
       warningColor(context).withValues(alpha: 0.4);
   static Color warningText(BuildContext context) {
+    final enhanced = _enhancedTokens(context);
+    if (enhanced != null) return enhanced.warning.foreground;
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final base = isDark ? const Color(0xFFFCD34D) : const Color(0xFFB45309);
+    final base = isDark ? const Color(0xFFFCD34D) : const Color(0xFF8A4B08);
     return base.harmonizeWith(Theme.of(context).colorScheme.primary);
   }
 
   static Color infoBg(BuildContext context) =>
+      _enhancedTokens(context)?.info.background ??
       infoColor(context).withValues(alpha: 0.15);
   static Color infoBorder(BuildContext context) =>
+      _enhancedTokens(context)?.info.border ??
       infoColor(context).withValues(alpha: 0.4);
   static Color infoText(BuildContext context) {
+    final enhanced = _enhancedTokens(context);
+    if (enhanced != null) return enhanced.info.foreground;
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final base = isDark ? const Color(0xFF60A5FA) : const Color(0xFF1D4ED8);
     return base.harmonizeWith(Theme.of(context).colorScheme.primary);
@@ -277,23 +313,37 @@ class LuciTextStyles {
 /// (IP addresses, config values, RPC output, SSH logs, etc.) instead of
 /// raw `fontFamily: 'monospace'` strings.
 class LuciTypography {
+  static const List<String> _monoFallbacks = [
+    'Roboto Mono',
+    'Noto Sans Mono',
+    'monospace',
+  ];
+  static const List<String> _uiFallbacks = [
+    'Noto Sans',
+    'Roboto',
+    'Arial',
+    'sans-serif',
+  ];
+
   /// Returns a [TextStyle] using Geist Mono with optional overrides and font fallbacks.
   /// This is the single source of truth for all mono text in the app.
   static TextStyle monoStyle({
-    double fontSize = 12,
+    double? fontSize = 12,
     FontWeight fontWeight = FontWeight.w400,
     Color? color,
     double? letterSpacing,
     double? height,
+    TextDecoration? decoration,
   }) {
-    return GoogleFonts.geistMono(
+    return TextStyle(
+      fontFamily: 'GeistMono',
+      fontFamilyFallback: _monoFallbacks,
       fontSize: fontSize,
       fontWeight: fontWeight,
       color: color,
       letterSpacing: letterSpacing,
       height: height,
-    ).copyWith(
-      fontFamilyFallback: const ['Roboto Mono', 'Noto Sans Mono', 'monospace'],
+      decoration: decoration,
     );
   }
 
@@ -304,13 +354,13 @@ class LuciTypography {
     Color? color,
     double? letterSpacing,
   }) {
-    return GoogleFonts.geist(
+    return TextStyle(
+      fontFamily: 'Geist',
+      fontFamilyFallback: _uiFallbacks,
       fontSize: fontSize,
       fontWeight: fontWeight,
       color: color,
       letterSpacing: letterSpacing,
-    ).copyWith(
-      fontFamilyFallback: const ['Noto Sans', 'Roboto', 'Arial', 'sans-serif'],
     );
   }
 }
@@ -345,21 +395,29 @@ class LuciCardStyles {
     bool isElevated = false,
     bool isSelected = false,
   }) {
-    final colorScheme = Theme.of(context).colorScheme;
-    final cardColor = Theme.of(context).cardTheme.color ?? colorScheme.surface;
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    final tokens = theme.extension<LuciAppearanceTokens>();
+    final isAmoled = tokens?.isAmoled ?? false;
+    final isEnhanced = tokens?.isEnhancedPath ?? false;
+    final cardColor = theme.cardTheme.color ?? colorScheme.surface;
     return BoxDecoration(
       color: cardColor,
       borderRadius: standardRadius,
       border: Border.all(
         color: isSelected
-            ? colorScheme.primary.withValues(alpha: 0.3)
-            : colorScheme.outlineVariant.withValues(alpha: 0.2),
-        width: isSelected ? 2 : 1,
+            ? colorScheme.primary.withValues(
+                alpha: (tokens?.highContrast ?? false) ? 1.0 : 0.45,
+              )
+            : (isEnhanced
+                  ? tokens!.subtleBorder
+                  : colorScheme.outlineVariant.withValues(alpha: 0.2)),
+        width: isSelected ? 2 : ((tokens?.highContrast ?? false) ? 1.5 : 1),
       ),
-      boxShadow: isElevated
+      boxShadow: isElevated && !isAmoled
           ? [
               BoxShadow(
-                color: Theme.of(context).shadowColor.withValues(alpha: 0.1),
+                color: theme.shadowColor.withValues(alpha: 0.1),
                 blurRadius: 8,
                 offset: const Offset(0, 2),
               ),

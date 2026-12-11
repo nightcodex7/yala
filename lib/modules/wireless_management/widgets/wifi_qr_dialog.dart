@@ -3,11 +3,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import 'package:flutter/material.dart';
-import 'package:google_fonts/google_fonts.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:qr_flutter/qr_flutter.dart';
+import 'package:yet_another_luci_app/design/luci_design_system.dart';
 import 'package:yet_another_luci_app/main.dart';
+import 'package:yet_another_luci_app/widgets/biometric_gate_helper.dart';
 import 'package:yet_another_luci_app/widgets/luci_toast.dart';
 import '../models/wireless_info.dart';
 
@@ -24,18 +25,105 @@ class WifiQrDialog extends ConsumerStatefulWidget {
   ConsumerState<WifiQrDialog> createState() => _WifiQrDialogState();
 }
 
-class _WifiQrDialogState extends ConsumerState<WifiQrDialog> {
+class _WifiQrDialogState extends ConsumerState<WifiQrDialog>
+    with WidgetsBindingObserver {
   bool _showPassword = false;
+  bool _isBiometricUnlocked = false;
+  bool _isUnlocking = false;
   String? _passphrase;
   bool _isFetchingPassphrase = false;
 
   @override
   void initState() {
     super.initState();
-    _passphrase = widget.interface.key;
-    if ((_passphrase == null || _passphrase!.isEmpty) &&
-        widget.interface.securityMode != WifiSecurityMode.open) {
-      _fetchPassphraseLive();
+    WidgetsBinding.instance.addObserver(this);
+    final appState = ref.read(appStateProvider);
+    final requiresGate =
+        widget.interface.securityMode != WifiSecurityMode.open &&
+        appState.biometricPreferences.requireForWifiPasswords;
+
+    if (!requiresGate) {
+      _isBiometricUnlocked = true;
+      _passphrase = widget.interface.key;
+      if ((_passphrase == null || _passphrase!.isEmpty) &&
+          widget.interface.securityMode != WifiSecurityMode.open) {
+        _fetchPassphraseLive();
+      }
+    } else {
+      _isBiometricUnlocked = false;
+      _passphrase = null;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        _unlockQrAndPassphrase();
+      });
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    super.didChangeAppLifecycleState(state);
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
+      final appState = ref.read(appStateProvider);
+      if (BiometricGateHelper.isAuthenticating(appState)) return;
+      final requiresGate =
+          widget.interface.securityMode != WifiSecurityMode.open &&
+          appState.biometricPreferences.requireForWifiPasswords;
+      if (requiresGate && (_isBiometricUnlocked || _showPassword)) {
+        setState(() {
+          _isBiometricUnlocked = false;
+          _showPassword = false;
+          _passphrase = null;
+        });
+      } else if (_showPassword) {
+        setState(() {
+          _showPassword = false;
+        });
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _passphrase = null;
+    _showPassword = false;
+    _isBiometricUnlocked = false;
+    super.dispose();
+  }
+
+  Future<void> _unlockQrAndPassphrase() async {
+    if (_isUnlocking || _isBiometricUnlocked) return;
+    final appState = ref.read(appStateProvider);
+    final l10n = AppLocalizations.of(context);
+    setState(() => _isUnlocking = true);
+    try {
+      final gate = await BiometricGateHelper.verify(
+        context,
+        appState: appState,
+        localizedReason:
+            l10n?.biometricPromptReasonWifiPassword ??
+            'Authenticate to view Wi-Fi password and QR code',
+      );
+      if (!mounted) return;
+      if (gate.wasWiped) {
+        Navigator.pop(context);
+        return;
+      }
+      if (!gate.isVerified) return;
+
+      setState(() {
+        _isBiometricUnlocked = true;
+        _passphrase = widget.interface.key;
+      });
+      if (_passphrase == null || _passphrase!.isEmpty) {
+        await _fetchPassphraseLive();
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isUnlocking = false);
+      }
     }
   }
 
@@ -86,11 +174,21 @@ class _WifiQrDialogState extends ConsumerState<WifiQrDialog> {
     final theme = Theme.of(context);
     final l10n = AppLocalizations.of(context);
     final iface = widget.interface;
-    final payload = _qrPayload;
+    final appState = ref.watch(appStateProvider);
+    final requiresGate =
+        iface.securityMode != WifiSecurityMode.open &&
+        appState.biometricPreferences.requireForWifiPasswords;
+    final isLocked = requiresGate && !_isBiometricUnlocked;
+    final payload = isLocked ? '' : _qrPayload;
     final hasPassword =
+        !isLocked &&
         iface.securityMode != WifiSecurityMode.open &&
         _passphrase != null &&
         _passphrase!.isNotEmpty;
+    final clipboardNote = requiresGate
+        ? (l10n?.biometricClipboardExposureNote ??
+              'Copied to clipboard (OS clipboard contents are not protected by biometrics)')
+        : null;
 
     return Dialog(
       child: ConstrainedBox(
@@ -126,49 +224,108 @@ class _WifiQrDialogState extends ConsumerState<WifiQrDialog> {
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      // High-contrast container to guarantee QR scanning in Dark/Light themes
-                      GestureDetector(
-                        onTap: () {
-                          Clipboard.setData(ClipboardData(text: payload));
-                          context.showToastSuccess(
-                            l10n?.toastPayloadCopied ??
-                                'WIFI QR Payload copied to clipboard',
-                          );
-                        },
-                        child: Tooltip(
-                          message:
-                              l10n?.tapQrCodeToCopyPayload ??
-                              'Tap QR code to copy full WIFI payload',
-                          child: Container(
-                            padding: const EdgeInsets.all(16),
-                            decoration: BoxDecoration(
-                              color: Colors.white,
-                              borderRadius: BorderRadius.circular(16),
-                              boxShadow: [
-                                BoxShadow(
-                                  color: Colors.black.withValues(alpha: 0.1),
-                                  blurRadius: 10,
-                                  offset: const Offset(0, 4),
-                                ),
-                              ],
+                      if (isLocked)
+                        Container(
+                          key: const ValueKey('wifi_qr_locked_placeholder'),
+                          width: double.infinity,
+                          padding: const EdgeInsets.all(20),
+                          decoration: BoxDecoration(
+                            color: theme.colorScheme.surfaceContainerHighest
+                                .withValues(alpha: 0.45),
+                            borderRadius: BorderRadius.circular(16),
+                            border: Border.all(
+                              color: theme.colorScheme.outlineVariant,
                             ),
-                            child: QrImageView(
-                              data: payload,
-                              version: QrVersions.auto,
-                              size: 200.0,
-                              backgroundColor: Colors.white,
-                              eyeStyle: const QrEyeStyle(
-                                eyeShape: QrEyeShape.square,
-                                color: Colors.black,
+                          ),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.lock_outline_rounded,
+                                size: 40,
+                                color: theme.colorScheme.primary,
                               ),
-                              dataModuleStyle: const QrDataModuleStyle(
-                                dataModuleShape: QrDataModuleShape.square,
-                                color: Colors.black,
+                              const SizedBox(height: 12),
+                              Text(
+                                l10n?.biometricQrLockedTitle ??
+                                    'Wi-Fi QR & Passphrase Locked',
+                                textAlign: TextAlign.center,
+                                style: theme.textTheme.titleSmall?.copyWith(
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              const SizedBox(height: 6),
+                              Text(
+                                l10n?.biometricQrLockedDesc ??
+                                    'Authenticate with biometrics to display the Wi-Fi QR code and reveal or copy the passphrase.',
+                                textAlign: TextAlign.center,
+                                style: theme.textTheme.bodySmall?.copyWith(
+                                  color: theme.colorScheme.onSurfaceVariant,
+                                ),
+                              ),
+                              const SizedBox(height: 14),
+                              FilledButton.tonalIcon(
+                                key: const ValueKey('wifi_qr_unlock_btn'),
+                                onPressed: _isUnlocking
+                                    ? null
+                                    : _unlockQrAndPassphrase,
+                                icon: const Icon(
+                                  Icons.fingerprint_rounded,
+                                  size: 18,
+                                ),
+                                label: Text(
+                                  l10n?.biometricQrUnlockBtn ??
+                                      'Unlock QR & Password',
+                                ),
+                              ),
+                            ],
+                          ),
+                        )
+                      else
+                        // High-contrast container to guarantee QR scanning in Dark/Light themes
+                        GestureDetector(
+                          onTap: () {
+                            Clipboard.setData(ClipboardData(text: payload));
+                            context.showToastSuccess(
+                              l10n?.toastPayloadCopied ??
+                                  'WIFI QR Payload copied to clipboard',
+                              subtitle: clipboardNote,
+                            );
+                          },
+                          child: Tooltip(
+                            message:
+                                l10n?.tapQrCodeToCopyPayload ??
+                                'Tap QR code to copy full WIFI payload',
+                            child: Container(
+                              padding: const EdgeInsets.all(16),
+                              decoration: BoxDecoration(
+                                color: Colors.white,
+                                borderRadius: BorderRadius.circular(16),
+                                boxShadow: [
+                                  BoxShadow(
+                                    color: Colors.black.withValues(alpha: 0.1),
+                                    blurRadius: 10,
+                                    offset: const Offset(0, 4),
+                                  ),
+                                ],
+                              ),
+                              child: QrImageView(
+                                data: payload,
+                                version: QrVersions.auto,
+                                size: 200.0,
+                                backgroundColor: Colors.white,
+                                eyeStyle: const QrEyeStyle(
+                                  eyeShape: QrEyeShape.square,
+                                  color: Colors.black,
+                                ),
+                                dataModuleStyle: const QrDataModuleStyle(
+                                  dataModuleShape: QrDataModuleShape.square,
+                                  color: Colors.black,
+                                ),
                               ),
                             ),
                           ),
                         ),
-                      ),
                       const SizedBox(height: 16),
                       Text(
                         iface.ssid,
@@ -250,7 +407,7 @@ class _WifiQrDialogState extends ConsumerState<WifiQrDialog> {
                                 child: Text(
                                   _showPassword ? _passphrase! : '••••••••••••',
                                   style: _showPassword
-                                      ? GoogleFonts.geistMono(
+                                      ? LuciTypography.monoStyle(
                                           fontWeight: FontWeight.w600,
                                           fontSize: 13,
                                         )
@@ -263,8 +420,8 @@ class _WifiQrDialogState extends ConsumerState<WifiQrDialog> {
                               IconButton(
                                 icon: Icon(
                                   _showPassword
-                                      ? Icons.visibility_off
-                                      : Icons.visibility,
+                                      ? Icons.visibility
+                                      : Icons.visibility_off,
                                   size: 18,
                                 ),
                                 onPressed: () => setState(
@@ -289,7 +446,7 @@ class _WifiQrDialogState extends ConsumerState<WifiQrDialog> {
                             color: theme.colorScheme.onSurfaceVariant,
                           ),
                         ),
-                      ] else ...[
+                      ] else if (!isLocked) ...[
                         Container(
                           width: double.infinity,
                           padding: const EdgeInsets.all(12),
@@ -343,6 +500,7 @@ class _WifiQrDialogState extends ConsumerState<WifiQrDialog> {
                                         currentContext.showToastSuccess(
                                           l10n?.wifiPassphraseCopied ??
                                               'Passphrase copied to clipboard',
+                                          subtitle: clipboardNote,
                                         );
                                       }
                                     } else if (mounted &&
@@ -375,29 +533,64 @@ class _WifiQrDialogState extends ConsumerState<WifiQrDialog> {
                       ],
 
                       const SizedBox(height: 16),
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 8,
-                        children: [
-                          if (hasPassword)
+                      if (!isLocked)
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            if (hasPassword)
+                              SizedBox(
+                                width: double.infinity,
+                                child: FilledButton.icon(
+                                  onPressed: () {
+                                    Clipboard.setData(
+                                      ClipboardData(text: _passphrase!),
+                                    );
+                                    context.showToastSuccess(
+                                      l10n?.wifiPassphraseCopied ??
+                                          'Passphrase copied to clipboard',
+                                      subtitle: clipboardNote,
+                                    );
+                                  },
+                                  icon: const Icon(
+                                    Icons.copy_rounded,
+                                    size: 16,
+                                  ),
+                                  label: Text(
+                                    l10n?.wifiCopyPassword ?? 'Copy Password',
+                                    style: const TextStyle(fontSize: 12),
+                                  ),
+                                  style: FilledButton.styleFrom(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 10,
+                                      vertical: 10,
+                                    ),
+                                    visualDensity: VisualDensity.compact,
+                                  ),
+                                ),
+                              ),
                             SizedBox(
                               width: double.infinity,
-                              child: FilledButton.icon(
+                              child: OutlinedButton.icon(
                                 onPressed: () {
                                   Clipboard.setData(
-                                    ClipboardData(text: _passphrase!),
+                                    ClipboardData(text: payload),
                                   );
                                   context.showToastSuccess(
-                                    l10n?.wifiPassphraseCopied ??
-                                        'Passphrase copied to clipboard',
+                                    l10n?.wifiPayloadCopied ??
+                                        'WIFI QR Payload copied to clipboard',
+                                    subtitle: clipboardNote,
                                   );
                                 },
-                                icon: const Icon(Icons.copy_rounded, size: 16),
+                                icon: const Icon(
+                                  Icons.qr_code_2_rounded,
+                                  size: 16,
+                                ),
                                 label: Text(
-                                  l10n?.wifiCopyPassword ?? 'Copy Password',
+                                  l10n?.wifiCopyQrPayload ?? 'Copy QR Payload',
                                   style: const TextStyle(fontSize: 12),
                                 ),
-                                style: FilledButton.styleFrom(
+                                style: OutlinedButton.styleFrom(
                                   padding: const EdgeInsets.symmetric(
                                     horizontal: 10,
                                     vertical: 10,
@@ -406,35 +599,8 @@ class _WifiQrDialogState extends ConsumerState<WifiQrDialog> {
                                 ),
                               ),
                             ),
-                          SizedBox(
-                            width: double.infinity,
-                            child: OutlinedButton.icon(
-                              onPressed: () {
-                                Clipboard.setData(ClipboardData(text: payload));
-                                context.showToastSuccess(
-                                  l10n?.wifiPayloadCopied ??
-                                      'WIFI QR Payload copied to clipboard',
-                                );
-                              },
-                              icon: const Icon(
-                                Icons.qr_code_2_rounded,
-                                size: 16,
-                              ),
-                              label: Text(
-                                l10n?.wifiCopyQrPayload ?? 'Copy QR Payload',
-                                style: const TextStyle(fontSize: 12),
-                              ),
-                              style: OutlinedButton.styleFrom(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 10,
-                                  vertical: 10,
-                                ),
-                                visualDensity: VisualDensity.compact,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
+                          ],
+                        ),
                     ],
                   ),
                 ),

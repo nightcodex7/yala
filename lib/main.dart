@@ -2,7 +2,8 @@
 // Copyright (C) 2025-2026 cogwheel0
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import 'package:dynamic_color/dynamic_color.dart';
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -25,10 +26,14 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:yet_another_luci_app/widgets/luci_toast.dart';
+import 'package:yet_another_luci_app/utils/http_client_manager.dart';
 import 'package:yet_another_luci_app/utils/logger.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+
+  // Ensure accepted TLS certificate fingerprints are loaded before any network calls
+  await HttpClientManager().ensureInitialized();
 
   // Prevent runtime font fetching from Google servers (e.g. fonts.gstatic.com)
   // Ensures 100% offline self-containment for F-Droid builds.
@@ -84,8 +89,8 @@ void main() async {
   runApp(const ProviderScope(child: LuCIApp()));
 }
 
-/// Standardized scroll behavior ensuring native long/autoscroll screenshot engine compatibility
-/// across all Android OEMs (Xiaomi MIUI/HyperOS, Samsung OneUI, Oppo ColorOS, Vivo FuntouchOS, Stock Android 12+).
+/// Standardized scroll behavior delivering constrained elastic overscroll
+/// with spring-back physics and consistent anchor behavior across platforms.
 class LuciScrollBehavior extends MaterialScrollBehavior {
   const LuciScrollBehavior();
 
@@ -101,11 +106,6 @@ class LuciScrollBehavior extends MaterialScrollBehavior {
 
   @override
   ScrollPhysics getScrollPhysics(BuildContext context) {
-    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.iOS) {
-      return const BouncingScrollPhysics(
-        parent: AlwaysScrollableScrollPhysics(),
-      );
-    }
     return const ClampingScrollPhysics(parent: AlwaysScrollableScrollPhysics());
   }
 
@@ -115,9 +115,11 @@ class LuciScrollBehavior extends MaterialScrollBehavior {
     Widget child,
     ScrollableDetails details,
   ) {
-    // Disable stretching overscroll effect so OEM screenshot stitching engines
-    // (Xiaomi HyperOS/MIUI, Samsung OneUI, ColorOS) do not encounter pixel warping/distortion at boundaries.
-    return child;
+    return StretchingOverscrollIndicator(
+      axisDirection: details.direction,
+      clipBehavior: details.decorationClipBehavior ?? Clip.hardEdge,
+      child: child,
+    );
   }
 }
 
@@ -129,93 +131,178 @@ final routerCapabilitiesProvider = Provider<RouterCapabilities?>((ref) {
   return ref.watch(appStateProvider).capabilities;
 });
 
-class LuCIApp extends ConsumerWidget {
+class LuCIApp extends ConsumerStatefulWidget {
   const LuCIApp({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final themeMode = ref.watch(appStateProvider.select((s) => s.themeMode));
-    final themePalette = ref.watch(
-      appStateProvider.select((s) => s.themePalette),
+  ConsumerState<LuCIApp> createState() => _LuCIAppState();
+}
+
+class _LuCIAppState extends ConsumerState<LuCIApp> {
+  late final AppLifecycleListener _lifecycleListener;
+  Brightness? _lastEffectiveBrightness;
+  bool? _lastEffectiveAmoled;
+  bool? _lastHighContrast;
+
+  @override
+  void initState() {
+    super.initState();
+    _lifecycleListener = AppLifecycleListener(
+      onResume: () {
+        unawaited(AppState.instance.refreshDynamicColors());
+      },
+    );
+  }
+
+  @override
+  void dispose() {
+    _lifecycleListener.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final appearance = ref.watch(appStateProvider.select((s) => s.appearance));
+    final dynamicPair = ref.watch(
+      appStateProvider.select((s) => s.dynamicColorPair),
     );
     final appLocale = ref.watch(appStateProvider.select((s) => s.locale));
-    final preloadedLight = ref.watch(
-      appStateProvider.select((s) => s.preloadedLightDynamic),
+
+    final platformBrightness =
+        MediaQuery.maybePlatformBrightnessOf(context) ??
+        WidgetsBinding.instance.platformDispatcher.platformBrightness;
+    final effectiveBrightness = switch (appearance.themeMode) {
+      ThemeMode.light => Brightness.light,
+      ThemeMode.dark => Brightness.dark,
+      ThemeMode.system => platformBrightness,
+    };
+    final effectiveAmoled =
+        effectiveBrightness == Brightness.dark && appearance.amoledPitchBlack;
+    final disableAnimations =
+        MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+    final highContrast = MediaQuery.maybeHighContrastOf(context) ?? false;
+
+    final brightnessChanged =
+        _lastEffectiveBrightness != null &&
+        _lastEffectiveBrightness != effectiveBrightness;
+    final amoledChanged =
+        _lastEffectiveAmoled != null && _lastEffectiveAmoled != effectiveAmoled;
+    final highContrastChanged =
+        _lastHighContrast != null && _lastHighContrast != highContrast;
+    _lastEffectiveBrightness = effectiveBrightness;
+    _lastEffectiveAmoled = effectiveAmoled;
+    _lastHighContrast = highContrast;
+
+    final skipThemeInterpolation =
+        disableAnimations ||
+        brightnessChanged ||
+        amoledChanged ||
+        highContrastChanged;
+
+    final useDynamicTheme = appearance.palette == AppThemePalette.dynamicTheme;
+    final effectiveLightDynamic =
+        dynamicPair.light ?? LuciTheme.fallbackDynamicLight;
+    final effectiveDarkDynamic =
+        dynamicPair.dark ?? LuciTheme.fallbackDynamicDark;
+    final customSeed = appearance.effectiveCustomAccentColor;
+
+    final lightTheme = LuciTheme.buildLightTheme(
+      dynamicColorScheme: useDynamicTheme ? effectiveLightDynamic : null,
+      palette: appearance.palette,
+      customAccentSeed: customSeed,
+      amoledPitchBlack: appearance.amoledPitchBlack,
     );
-    final preloadedDark = ref.watch(
-      appStateProvider.select((s) => s.preloadedDarkDynamic),
+    final darkTheme = LuciTheme.buildDarkTheme(
+      dynamicColorScheme: useDynamicTheme ? effectiveDarkDynamic : null,
+      palette: appearance.palette,
+      customAccentSeed: customSeed,
+      amoledPitchBlack: appearance.amoledPitchBlack,
     );
-    final useDynamicTheme = themePalette == AppThemePalette.dynamicTheme;
 
-    return DynamicColorBuilder(
-      builder: (ColorScheme? lightDynamic, ColorScheme? darkDynamic) {
-        final effectiveLightDynamic =
-            preloadedLight ?? lightDynamic ?? LuciTheme.fallbackDynamicLight;
-        final effectiveDarkDynamic =
-            preloadedDark ?? darkDynamic ?? LuciTheme.fallbackDynamicDark;
+    final enableHighContrastLight = appearance.hasEnhancedAppearanceFor(
+      Brightness.light,
+    );
+    final enableHighContrastDark = appearance.hasEnhancedAppearanceFor(
+      Brightness.dark,
+    );
+    final highContrastLight = enableHighContrastLight
+        ? LuciTheme.buildLightTheme(
+            dynamicColorScheme: useDynamicTheme ? effectiveLightDynamic : null,
+            palette: appearance.palette,
+            customAccentSeed: customSeed,
+            amoledPitchBlack: appearance.amoledPitchBlack,
+            highContrast: true,
+          )
+        : null;
+    final highContrastDark = enableHighContrastDark
+        ? LuciTheme.buildDarkTheme(
+            dynamicColorScheme: useDynamicTheme ? effectiveDarkDynamic : null,
+            palette: appearance.palette,
+            customAccentSeed: customSeed,
+            amoledPitchBlack: appearance.amoledPitchBlack,
+            highContrast: true,
+          )
+        : null;
 
-        final lightTheme = LuciTheme.buildLightTheme(
-          dynamicColorScheme: useDynamicTheme ? effectiveLightDynamic : null,
-          palette: themePalette,
+    return MaterialApp(
+      navigatorKey: LuciToastManager.navigatorKey,
+      title: 'Yet Another LuCI App',
+      debugShowCheckedModeBanner: false,
+      scrollBehavior: const LuciScrollBehavior(),
+      theme: lightTheme,
+      darkTheme: darkTheme,
+      highContrastTheme: highContrastLight,
+      highContrastDarkTheme: highContrastDark,
+      themeMode: appearance.themeMode,
+      themeAnimationStyle: skipThemeInterpolation
+          ? AnimationStyle.noAnimation
+          : const AnimationStyle(
+              duration: Duration(milliseconds: 200),
+              curve: Curves.easeInOut,
+            ),
+      builder: (context, child) {
+        final mediaQuery = MediaQuery.of(context);
+        // Accessibility large font support: Clamping minimum to 0.85 to avoid microscopic text,
+        // while supporting full Android accessibility scaling (up to 2.5x+) without arbitrary low caps.
+        final effectiveTextScaler = mediaQuery.textScaler.clamp(
+          minScaleFactor: 0.85,
+          maxScaleFactor: 2.5,
         );
-        final darkTheme = LuciTheme.buildDarkTheme(
-          dynamicColorScheme: useDynamicTheme ? effectiveDarkDynamic : null,
-          palette: themePalette,
+        return MediaQuery(
+          data: mediaQuery.copyWith(textScaler: effectiveTextScaler),
+          child: child ?? const SizedBox.shrink(),
         );
-
-        return MaterialApp(
-          navigatorKey: LuciToastManager.navigatorKey,
-          title: 'Yet Another LuCI App',
-          debugShowCheckedModeBanner: false,
-          scrollBehavior: const LuciScrollBehavior(),
-          theme: lightTheme,
-          darkTheme: darkTheme,
-          themeMode: themeMode,
-          builder: (context, child) {
-            final mediaQuery = MediaQuery.of(context);
-            // Accessibility large font support: Clamping minimum to 0.85 to avoid microscopic text,
-            // while supporting full Android accessibility scaling (up to 2.5x+) without arbitrary low caps.
-            final effectiveTextScaler = mediaQuery.textScaler.clamp(
-              minScaleFactor: 0.85,
-              maxScaleFactor: 2.5,
-            );
-            return MediaQuery(
-              data: mediaQuery.copyWith(textScaler: effectiveTextScaler),
-              child: child ?? const SizedBox.shrink(),
-            );
-          },
-          locale: appLocale,
-          localizationsDelegates: AppLocalizations.localizationsDelegates,
-          supportedLocales: AppLocalizations.supportedLocales,
-          localeResolutionCallback: (locale, supportedLocales) {
-            if (locale == null) return const Locale('en');
-            if (locale.languageCode == 'pt') {
-              if (locale.countryCode == 'BR') {
-                return const Locale('pt', 'BR');
-              }
-              return const Locale('pt');
-            }
-            if (locale.languageCode == 'zh') {
-              return const Locale('zh');
-            }
-            for (final supported in supportedLocales) {
-              if (supported.languageCode == locale.languageCode &&
-                  supported.countryCode == null) {
-                return supported;
-              }
-            }
-            // English is the fallback as well as base
-            return const Locale('en');
-          },
-          initialRoute: '/splash',
-          routes: {
-            '/splash': (context) => const SplashScreen(),
-            '/onboarding': (context) => const OnboardingScreen(),
-            '/login': (context) => const LoginScreen(),
-            '/': (context) => const MainScreen(),
-            '/settings': (context) => const SettingsScreen(),
-          },
-        );
+      },
+      locale: appLocale,
+      localizationsDelegates: AppLocalizations.localizationsDelegates,
+      supportedLocales: AppLocalizations.supportedLocales,
+      localeResolutionCallback: (locale, supportedLocales) {
+        if (locale == null) return const Locale('en');
+        if (locale.languageCode == 'pt') {
+          if (locale.countryCode == 'BR') {
+            return const Locale('pt', 'BR');
+          }
+          return const Locale('pt');
+        }
+        if (locale.languageCode == 'zh') {
+          return const Locale('zh');
+        }
+        for (final supported in supportedLocales) {
+          if (supported.languageCode == locale.languageCode &&
+              supported.countryCode == null) {
+            return supported;
+          }
+        }
+        // English is the fallback as well as base
+        return const Locale('en');
+      },
+      initialRoute: '/splash',
+      routes: {
+        '/splash': (context) => const SplashScreen(),
+        '/onboarding': (context) => const OnboardingScreen(),
+        '/login': (context) => const LoginScreen(),
+        '/': (context) => const MainScreen(),
+        '/settings': (context) => const SettingsScreen(),
       },
     );
   }
@@ -389,6 +476,70 @@ distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.''',
+    );
+  });
+
+  // Register AndroidX Biometric, AppCompat, and Fragment Apache-2.0 licenses —
+  // native Android support dependencies used for OS biometric prompts.
+  LicenseRegistry.addLicense(() async* {
+    yield const LicenseEntryWithLineBreaks(
+      ['androidx.biometric', 'androidx.appcompat', 'androidx.fragment'],
+      '''Apache License
+Version 2.0, January 2004
+http://www.apache.org/licenses/
+
+Copyright (c) The Android Open Source Project
+https://developer.android.com/jetpack/androidx/releases/biometric
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.''',
+    );
+  });
+
+  // Register local_auth federated plugin BSD-3-Clause license.
+  LicenseRegistry.addLicense(() async* {
+    yield const LicenseEntryWithLineBreaks(
+      [
+        'local_auth',
+        'local_auth_android',
+        'local_auth_darwin',
+        'local_auth_platform_interface',
+        'flutter_plugin_android_lifecycle',
+      ],
+      '''Copyright 2013 The Flutter Authors
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+    * Redistributions of source code must retain the above copyright
+      notice, this list of conditions and the following disclaimer.
+    * Redistributions in binary form must reproduce the above
+      copyright notice, this list of conditions and the following
+      disclaimer in the documentation and/or other materials provided
+      with the distribution.
+    * Neither the name of Google Inc. nor the names of its
+      contributors may be used to endorse or promote products derived
+      from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.''',
     );
   });
 }

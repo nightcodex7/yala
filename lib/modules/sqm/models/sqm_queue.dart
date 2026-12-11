@@ -1,7 +1,10 @@
 // Copyright (C) 2026 @nightcodex7
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import 'package:flutter/foundation.dart';
+
 /// Represents a single SQM queue configuration instance in OpenWrt (/etc/config/sqm).
+@immutable
 class SqmQueue {
   final String name;
   final bool enabled;
@@ -55,6 +58,20 @@ class SqmQueue {
 
   /// Whether this queue has non-zero shaping bandwidth configured
   bool get isConfigured => download > 0 || upload > 0;
+
+  /// Whether this queue is enabled in UCI while both download and upload are 0,
+  /// causing OpenWrt `sqm-scripts` to tear down shaping qdiscs rather than shape.
+  bool get isZeroBandwidthEnabled => enabled && !isConfigured;
+
+  /// Computes the OpenWrt IFB ingress device name for [iface], matching
+  /// `ifb_name()` in `/usr/lib/sqm/functions.sh` (IFNAMSIZ 15-char ceiling).
+  static String ifbDeviceName(String iface) {
+    final candidate = 'ifb4$iface';
+    return candidate.length > 15 ? candidate.substring(0, 15) : candidate;
+  }
+
+  /// Expected IFB companion interface used by `sqm-scripts` for ingress shaping.
+  String get expectedIfbDevice => ifbDeviceName(interface);
 
   /// Whether this queue represents an OpenWrt default template or anonymous section
   bool get isDefaultTemplate =>
@@ -175,4 +192,46 @@ class SqmQueue {
 
     return params;
   }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is SqmQueue &&
+          runtimeType == other.runtimeType &&
+          name == other.name &&
+          enabled == other.enabled &&
+          interface == other.interface &&
+          download == other.download &&
+          upload == other.upload &&
+          qdisc == other.qdisc &&
+          script == other.script &&
+          linklayer == other.linklayer &&
+          overhead == other.overhead &&
+          qdiscAdvanced == other.qdiscAdvanced &&
+          squashDscp == other.squashDscp &&
+          squashIngress == other.squashIngress &&
+          ingressEcn == other.ingressEcn &&
+          egressEcn == other.egressEcn &&
+          debugLogging == other.debugLogging &&
+          verbosity == other.verbosity;
+
+  @override
+  int get hashCode => Object.hash(
+    name,
+    enabled,
+    interface,
+    download,
+    upload,
+    qdisc,
+    script,
+    linklayer,
+    overhead,
+    qdiscAdvanced,
+    squashDscp,
+    squashIngress,
+    ingressEcn,
+    egressEcn,
+    debugLogging,
+    verbosity,
+  );
 }

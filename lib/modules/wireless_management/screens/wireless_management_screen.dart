@@ -10,6 +10,7 @@ import 'package:yet_another_luci_app/state/app_state.dart';
 import 'package:yet_another_luci_app/utils/os_platform_integration.dart';
 import 'package:yet_another_luci_app/modules/dhcp_dns/models/dhcp_dns_info.dart';
 import 'package:yet_another_luci_app/widgets/luci_app_bar.dart';
+import 'package:yet_another_luci_app/widgets/luci_refresh_components.dart';
 import 'package:yet_another_luci_app/widgets/luci_collapsible_card.dart';
 import 'package:yet_another_luci_app/widgets/luci_toast.dart';
 import 'package:yet_another_luci_app/design/luci_design_system.dart';
@@ -18,6 +19,7 @@ import '../widgets/wireless_interface_card.dart';
 import '../widgets/edit_radio_dialog.dart';
 import '../widgets/add_ssid_dialog.dart';
 import 'package:yet_another_luci_app/widgets/luci_guardrail.dart';
+import 'package:yet_another_luci_app/widgets/logout_dialog_helper.dart';
 import '../widgets/wireless_rollback_banner.dart';
 import 'wifi_access_control_screen.dart';
 import 'guest_wifi_management_screen.dart';
@@ -149,8 +151,22 @@ class _WirelessManagementScreenState
   @override
   Widget build(BuildContext context) {
     super.build(context);
-    final appState = ref.watch(appStateProvider);
-    final currentRouterId = appState.selectedRouter?.id;
+    final currentRouterId = ref.watch(
+      appStateProvider.select((s) => s.selectedRouter?.id),
+    );
+    final dashboardData = ref.watch(
+      appStateProvider.select((s) => s.dashboardData),
+    );
+    final reviewerModeEnabled = ref.watch(
+      appStateProvider.select((s) => s.reviewerModeEnabled),
+    );
+    final customGuestSections = ref.watch(
+      appStateProvider.select((s) => s.customGuestSections),
+    );
+    final excludedGuestSections = ref.watch(
+      appStateProvider.select((s) => s.excludedGuestSections),
+    );
+    final appState = ref.read(appStateProvider);
     if (currentRouterId != _lastSelectedRouterId) {
       _lastSelectedRouterId = currentRouterId;
       _lastRenderedWidget = null;
@@ -163,8 +179,8 @@ class _WirelessManagementScreenState
     WirelessOverview overview;
     try {
       overview = WirelessOverview.fromDashboardData(
-        appState.dashboardData,
-        isReviewerMode: appState.reviewerModeEnabled,
+        dashboardData,
+        isReviewerMode: reviewerModeEnabled,
       );
     } catch (e, stack) {
       Logger.exception('Error parsing WirelessOverview in build', e, stack);
@@ -180,10 +196,8 @@ class _WirelessManagementScreenState
 
     final hasGuestNetworks = overview.radios.any(
       (radio) => radio.interfaces.any(
-        (iface) => iface.isGuestInterface(
-          appState.customGuestSections,
-          appState.excludedGuestSections,
-        ),
+        (iface) =>
+            iface.isGuestInterface(customGuestSections, excludedGuestSections),
       ),
     );
 
@@ -194,12 +208,15 @@ class _WirelessManagementScreenState
       appBar: LuciAppBar(
         title: l10n?.wirelessTitle ?? 'Wireless',
         showBack: effectiveShowBack,
+        actions: effectiveShowBack
+            ? null
+            : [LogoutDialogHelper.buildAppBarAction(context, appState)],
       ),
       body: Column(
         children: [
           const WirelessRollbackBanner(),
           Expanded(
-            child: RefreshIndicator(
+            child: LuciPullToRefresh(
               onRefresh: () async {
                 await appState.fetchDashboardData();
               },

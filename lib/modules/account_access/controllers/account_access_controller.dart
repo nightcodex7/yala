@@ -108,8 +108,13 @@ class AccountAccessController extends StateNotifier<AccountAccessState> {
     }
   }
 
-  /// Manually forces a fresh re-inspection.
+  /// Manually forces a fresh re-inspection (and clears cached Dropbear state on explicit refresh).
   Future<void> refresh() async {
+    final appState = ref.read(appStateProvider);
+    final routerId = appState.selectedRouter?.id;
+    if (routerId != null && routerId.isNotEmpty) {
+      appState.invalidateSshDiscovery(routerId: routerId);
+    }
     await inspect(force: true);
   }
 }
@@ -122,9 +127,15 @@ final accountAccessControllerProvider =
     >((ref) {
       final apiService = ServiceContainer.instance.factory.createApiService();
       final sshService = ServiceContainer.instance.factory.createSshService();
+      final appState = ref.read(appStateProvider);
       final inspector = AccountAccessInspector(
         apiService: apiService,
         sshService: sshService,
+        resolveSshConnection: ({String? routerId, bool forceRefresh = false}) =>
+            appState.resolveSshConnection(
+              expectedRouterId: routerId,
+              forceRefreshDiscovery: forceRefresh,
+            ),
       );
       return AccountAccessController(ref: ref, inspector: inspector);
     });

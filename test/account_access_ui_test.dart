@@ -276,7 +276,12 @@ void main() {
 
         // 3. Verify existing Settings screen controls still exist
         expect(find.text('Settings'), findsOneWidget);
-        expect(find.text('Appearance'), findsOneWidget);
+        expect(find.text('Appearance'), findsAtLeastNWidgets(1));
+        expect(find.text('Themes'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('settings_appearance_tile')),
+          findsOneWidget,
+        );
 
         // 4. Tap the Account & Access icon button
         await tester.tap(accountIconFinder);

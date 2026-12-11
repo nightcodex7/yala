@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:yet_another_luci_app/design/luci_design_system.dart';
 import 'package:yet_another_luci_app/main.dart';
+import 'package:yet_another_luci_app/services/api_service.dart';
 import 'package:yet_another_luci_app/widgets/luci_toast.dart';
 import 'package:yet_another_luci_app/l10n/app_localizations.dart';
 import '../models/router_temperature.dart';
@@ -39,22 +40,8 @@ class _AddRpcHandlerDialogState extends ConsumerState<AddRpcHandlerDialog> {
   bool _showManualCommand = false;
   String? _errorMessage;
 
-  static const String _setupCommand =
-      'mkdir -p /usr/libexec/rpcd /usr/share/rpcd/acl.d && '
-      'cat << \'EOF\' > /usr/libexec/rpcd/luci.temp-status\n'
-      '#!/bin/sh\n'
-      'case "\$1" in\n'
-      'list) echo \'{"getSensors":{}}\' ;;\n'
-      'call) case "\$2" in getSensors)\n'
-      'hw=""; for h in /sys/class/hwmon/hwmon*; do [ -d "\$h" ] || continue; n=\$(cat "\$h/name" 2>/dev/null || echo hwmon); s=""; for t in "\$h"/temp*_input; do [ -f "\$t" ] || continue; v=\$(cat "\$t" 2>/dev/null); [ -n "\$v" ] || continue; l=\$(cat "\${t%_input}_label" 2>/dev/null); i="\${t##*/}"; [ -n "\$s" ] && s="\$s," || true; s="\$s{\\"item\\":\\"\$i\\",\\"label\\":\\"\$l\\",\\"temp\\":\$v}"; done; [ -n "\$s" ] && { [ -n "\$hw" ] && hw="\$hw," || true; hw="\$hw{\\"title\\":\\"\$n\\",\\"item\\":\\"\${h##*/}\\",\\"sources\\":[\$s]}"; }; done\n'
-      'tz=""; for z in /sys/class/thermal/thermal_zone*; do [ -d "\$z" ] || continue; v=\$(cat "\$z/temp" 2>/dev/null); [ -n "\$v" ] || continue; y=\$(cat "\$z/type" 2>/dev/null || echo tz); [ -n "\$tz" ] && tz="\$tz," || true; tz="\$tz{\\"title\\":\\"\$y\\",\\"item\\":\\"\${z##*/}\\",\\"sources\\":[{\\"item\\":\\"temp\\",\\"label\\":\\"\$y\\",\\"temp\\":\$v}]}"; done\n'
-      'printf \'{"sensors":{"0":[%s],"1":[%s]}}\\n\' "\$hw" "\$tz" ;; esac ;; esac\n'
-      'EOF\n'
-      'chmod +x /usr/libexec/rpcd/luci.temp-status && '
-      'cat << \'EOF\' > /usr/share/rpcd/acl.d/luci-app-temp-status.json\n'
-      '{"luci-app-temp-status":{"description":"Native Temperature RPC Handler","read":{"ubus":{"luci.temp-status":["getSensors"]}}}}\n'
-      'EOF\n'
-      '/etc/init.d/rpcd reload';
+  static String get _setupCommand =>
+      ApiService.getNativeTemperatureHandlerScript();
 
   Future<void> _handleAutomaticInstall() async {
     setState(() {
@@ -77,7 +64,6 @@ class _AddRpcHandlerDialogState extends ConsumerState<AddRpcHandlerDialog> {
               'Native RPC handler installed successfully!',
         );
         Navigator.of(context).pop();
-        await appState.fetchDashboardData();
       } else {
         setState(() {
           _isInstalling = false;
@@ -85,7 +71,7 @@ class _AddRpcHandlerDialogState extends ConsumerState<AddRpcHandlerDialog> {
           _errorMessage =
               l10n?.addRpcHandlerPermDenied ??
               'The router\'s RPC execution policy restricts remote script installation. '
-                  'You can easily enable it by running this 1-line command once via SSH:';
+                  'You can easily enable it by running this command once via SSH:';
         });
       }
     } catch (e) {
@@ -104,7 +90,7 @@ class _AddRpcHandlerDialogState extends ConsumerState<AddRpcHandlerDialog> {
     final l10n = AppLocalizations.of(context);
     final appState = ref.read(appStateProvider);
     try {
-      await appState.fetchDashboardData();
+      await appState.fetchDashboardData(force: true);
     } catch (_) {}
 
     if (!mounted) return;
@@ -239,7 +225,7 @@ class _AddRpcHandlerDialogState extends ConsumerState<AddRpcHandlerDialog> {
                 alignment: Alignment.centerRight,
                 child: OutlinedButton.icon(
                   onPressed: () {
-                    Clipboard.setData(const ClipboardData(text: _setupCommand));
+                    Clipboard.setData(ClipboardData(text: _setupCommand));
                     context.showToastSuccess(
                       l10n?.addRpcHandlerCommandCopied ??
                           'Command copied to clipboard!',
