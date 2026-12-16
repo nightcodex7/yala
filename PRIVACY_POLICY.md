@@ -1,7 +1,7 @@
 # Privacy Policy
 
 **Yet Another LuCI App**
-Last updated: December 11, 2026
+Last updated: December 16, 2026
 
 I am committed to protecting your privacy. This Privacy Policy explains how Yet Another LuCI App ("App") handles your information when you use the App to manage your OpenWrt/LuCI routers and local AdGuard Home instances.
 
